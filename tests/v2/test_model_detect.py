@@ -36,9 +36,139 @@ def _completed(returncode=0, stdout=b"", stderr=b""):
     return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr=stderr)
 
 
+class ApiModelDetectionTests(unittest.TestCase):
+    def setUp(self):
+        fixture = TemporaryDirectory(prefix="mah-api-detect-")
+        self.addCleanup(fixture.cleanup)
+        self.root = Path(fixture.name)
+        self.path = self.root / "harness.local.toml"
+        self.path.write_text('''[paths]
+state_dir = "state"
+[adapters]
+enabled = ["openai-api"]
+[api.providers.studio]
+kind = "lmstudio"
+base_url = "http://127.0.0.1:1234/v1"
+[api.providers.second]
+kind = "lmstudio"
+base_url = "http://127.0.0.1:1235/v1"
+[api.providers.ollama]
+kind = "ollama"
+base_url = "http://127.0.0.1:11434/v1"
+''', encoding="utf-8")
+        self.cfg = load_config(self.path)
+        self.now = datetime(2026, 12, 2, tzinfo=UTC)
+        self.ids = {"studio": ["qwen:7b"], "second": ["qwen:7b"], "ollama": ["other"]}
+
+    def request(self, provider, method, path, **kwargs):
+        from mah.adapters.api_transport import TransportResult
+        self.assertEqual(method, "GET")
+        self.assertEqual(path, "/v1/models")
+        return TransportResult("done", "exited", None, 200, {},
+                               json.dumps({"data": [{"id": mid} for mid in self.ids[provider.name]]}).encode(),
+                               False, False, None, 1)
+
+    def test_api_models_without_catalog_route_and_loopback_never_cached(self):
+        with patch("mah.adapters.api_transport.execute_request", side_effect=self.request) as request:
+            first = models_report(self.cfg, include_all=True, now=self.now)
+            self.ids["studio"] = ["changed"]
+            second = models_report(self.cfg, include_all=True, now=self.now)
+        self.assertIn("openai-api", first["detection"])
+        self.assertEqual(request.call_count, 6)
+        self.assertEqual(second["detection"]["openai-api"]["providers"]["studio"]["unclassified"], ["studio:changed"])
+        from mah.model_detect import read_routing_cache
+        self.assertNotIn("openai-api", read_routing_cache(cache_path(self.cfg))["detect"])
+
+    def test_api_models_expand_all_providers_and_isolate_unknown(self):
+        from mah.model_detect import DetectionRecord, _format_models_section
+        catalog = load_repo_catalog(FIXTURES / "api-local.toml")
+        good = DetectionRecord("openai-api", "ok", "live", ids=("studio:qwen:7b",))
+        record = DetectionRecord("openai-api", "unknown", "live", ids=good.ids, by_provider={
+            "studio": good, "second": DetectionRecord("openai-api", "unknown", "live"),
+            "ollama": DetectionRecord("openai-api", "ok", "live", ids=("ollama:other",)),
+        })
+        route_spec = catalog.model_by_key("qwen").routes[0]
+        self.assertEqual(record.route_model_status(route_spec, "medium", config=self.cfg, provider="studio"), "available")
+        self.assertEqual(record.route_model_status(route_spec, "medium", config=self.cfg, provider="second"), "unknown")
+        records = {"openai-api": record}
+        models = _format_models_section(catalog, records, {}, max_effort="high", config=self.cfg)
+        self.assertEqual([r["ids"] for r in models[0]["routes"]], [["second:qwen:7b"], ["studio:qwen:7b"]])
+        record.by_provider["studio"] = DetectionRecord("openai-api", "ok", "live", ids=())
+        self.assertEqual(record.route_model_status(route_spec, "medium", config=self.cfg, provider="studio"), "missing")
+        # An unknown provider must not turn a healthy provider's absent ID into available either.
+        self.assertEqual(record.route_model_status(route_spec, "medium", config=self.cfg, provider="second"), "unknown")
+
+    def test_api_cloud_cache_is_per_provider_and_doctor_never_connects_cloud(self):
+        from dataclasses import replace
+        from mah.model_detect import read_routing_cache
+        configured = self.cfg.values["api"]["providers"]
+        for name, provider in list(configured.items()):
+            configured[name] = replace(provider, local=False, base_url=f"https://{name}.invalid/v1")
+
+        def lister(config, *, providers, **kwargs):
+            return {name: ListResult("ok", ids=(f"{name}:qwen",)) for name in providers}
+
+        with patch.dict(registry.MODEL_LISTERS, {"openai-api": unittest.mock.Mock(side_effect=lister)}):
+            listed = registry.MODEL_LISTERS["openai-api"]
+            report = models_report(self.cfg, now=self.now)
+            listed.assert_not_called()
+            self.assertEqual(report["detection"]["openai-api"]["status"], "unknown")
+            first = detect_adapters(self.cfg, ["openai-api"], refresh=True, now=self.now)["openai-api"]
+            self.assertEqual(len(first.ids), 3)
+            entries = read_routing_cache(cache_path(self.cfg))["detect"]["openai-api"]["providers"]
+            self.assertEqual(set(entries), {"studio", "second", "ollama"})
+            self.assertNotIn("base_url", json.dumps(entries))
+            listed.reset_mock()
+            cached = detect_adapters(self.cfg, ["openai-api"], now=self.now)["openai-api"]
+            listed.assert_not_called()
+            self.assertTrue(all(r.source == "cache" for r in cached.by_provider.values()))
+            configured["studio"] = replace(configured["studio"], base_url="https://changed.invalid/v1")
+            cached = detect_adapters(self.cfg, ["openai-api"], now=self.now)["openai-api"]
+            self.assertEqual(cached.by_provider["studio"].status, "unknown")
+            self.assertEqual(cached.by_provider["second"].status, "ok")
+            listed.assert_not_called()
+            detect_adapters(self.cfg, ["openai-api"], now=self.now, providers=("studio",), allow_cloud=True)
+            self.assertEqual(listed.call_args.kwargs["providers"], ["studio"])
+
+    def test_api_disabled_no_network_invalid_ids_and_secret_scan(self):
+        from mah.adapters.api_providers import list_provider_models
+        from mah.model_detect import read_routing_cache
+        self.cfg.values["adapters"]["enabled"] = []
+        with patch("mah.adapters.api_transport.execute_request", side_effect=AssertionError("network")):
+            self.assertEqual(detect_adapters(self.cfg, ["openai-api"])["openai-api"].status, "disabled")
+        self.cfg.values["adapters"]["enabled"] = ["openai-api"]
+        from dataclasses import replace
+        providers = self.cfg.values["api"]["providers"]
+        providers["studio"] = replace(providers["studio"], api_key_env="TEST_DETECT_KEY")
+        secret = "sk-offline-private-123"
+        self.ids["studio"] += ["bad@id", secret]
+        with patch.dict(os.environ, {"TEST_DETECT_KEY": secret}), patch(
+                "mah.adapters.api_transport.execute_request", side_effect=self.request):
+            listed = list_provider_models(self.cfg, providers=("studio",))
+            report = models_report(self.cfg, include_all=True, now=self.now)
+        self.assertEqual(listed["studio"].undispatchable, ("studio:bad@id",))
+        self.assertEqual(report["detection"]["openai-api"]["providers"]["studio"]["undispatchable"], ["studio:bad@id"])
+        self.assertNotIn(secret, json.dumps(report) + json.dumps(read_routing_cache(cache_path(self.cfg))))
+        for path in self.root.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(secret.encode(), path.read_bytes())
+
+    def test_api_models_quota_filters_local_and_disabled_api(self):
+        from mah.catalog import load_catalog
+        from dataclasses import replace
+        catalog = load_repo_catalog(FIXTURES / "api-local.toml")
+        cloud_route = replace(catalog.models[0].routes[0], quota="api:custom")
+        cloud_model = replace(catalog.models[0], routes=(cloud_route,))
+        catalog = replace(catalog, models=(*catalog.models, cloud_model))
+        self.cfg.values["adapters"]["enabled"] = []
+        with patch("mah.model_detect.load_catalog", return_value=(catalog, [])):
+            report = models_report(self.cfg, now=self.now)
+        self.assertFalse(any(p.startswith(("api:", "local:")) for p in report["quota"]))
+
+
 class ModelListerRegistryTests(unittest.TestCase):
-    def test_registry_model_listers_registered_for_agy_and_codex_only(self):
-        self.assertEqual(set(registry.MODEL_LISTERS), {"agy-print", "codex-exec"})
+    def test_registry_model_listers_include_api_without_executable(self):
+        self.assertEqual(set(registry.MODEL_LISTERS), {"agy-print", "codex-exec", "openai-api"})
         self.assertIsNotNone(registry.model_lister("agy-print"))
         self.assertIsNotNone(registry.model_lister("codex-exec"))
         self.assertIsNone(registry.model_lister("claude-print"))

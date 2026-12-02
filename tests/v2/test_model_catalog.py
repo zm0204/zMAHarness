@@ -389,39 +389,44 @@ picks = [
             ("low", "medium", "high"),
         )
 
-    def test_openai_api_route_is_refused_in_4a_1(self):
-        path = self.write("openai_api_route.toml", """
+    def test_api_catalog_validation_and_atomic_local_override(self):
+        base = '''
 schema_version = 1
-updated = "2026-11-01"
-
+updated = "2026-12-02"
 [[models]]
 key = "local-qwen"
-display = "Local Qwen"
+display = "Qwen"
 family = "qwen"
 status = "selectable"
 billing = "local"
 efforts = ["medium"]
-routes = [{ adapter = "openai-api", id = "lmstudio/qwen", quota = "local:lmstudio" }]
-""")
-        with self.assertRaisesRegex(CatalogError, "openai-api 的目錄路由在 4a-2 才支援"):
-            load_repo_catalog(path)
-        local_path = self.write("openai_api_local.toml", """
-schema_version = 1
-
-[[models]]
-key = "local-qwen"
-display = "Local Qwen"
-family = "qwen"
-status = "selectable"
-billing = "local"
-efforts = ["medium"]
-routes = [{ adapter = "openai-api", id = "lmstudio/qwen", quota = "local:lmstudio" }]
-""")
-        catalog, warnings = load_catalog(local_path=local_path, repo_path=REPO_CATALOG_PATH)
-        self.assertIsNotNone(catalog)
-        self.assertFalse(catalog.local_overrides)
-        self.assertEqual(len(warnings), 1)
-        self.assertIn("openai-api 的目錄路由在 4a-2 才支援", warnings[0])
+alias_effort = "medium"
+routes = [{ adapter = "openai-api", provider_kind = "lmstudio", id = "qwen", quota = "local:lmstudio" }]
+'''
+        invalid = [
+            base.replace('provider_kind = "lmstudio", ', ''),
+            base.replace('provider_kind = "lmstudio"', 'provider_kind = "bogus"'),
+            base.replace('adapter = "openai-api"', 'adapter = "codex-exec"'),
+            base.replace('id = "qwen"', 'id = "qwen-{effort}"'),
+            base.replace('billing = "local"', 'billing = "subscription"'),
+            base.replace('alias_effort = "medium"', 'alias_effort = "card"'),
+            base.replace('alias_effort = "medium"', 'alias_effort = "high"'),
+        ]
+        for index, text in enumerate(invalid):
+            with self.subTest(index=index):
+                path = self.write(f"api-invalid-{index}.toml", text)
+                with self.assertRaises(CatalogError):
+                    load_repo_catalog(path)
+                catalog, warnings = load_catalog(local_path=path)
+                self.assertFalse(catalog.local_overrides)
+                self.assertIsNone(catalog.model_by_key("local-qwen"))
+                self.assertEqual(len(warnings), 1)
+        valid = load_repo_catalog(self.write("api-valid.toml", base))
+        self.assertEqual(valid.adapter_id_map("openai-api")["qwen"][0].key, "local-qwen")
+        self.assertEqual(valid.classify_adapter_id("openai-api", "studio:qwen")[0], "known")
+        self.assertEqual(valid.classify_adapter_id("openai-api", "studio:other")[0], "unclassified")
+        from mah.catalog import adapter_efforts
+        self.assertEqual(adapter_efforts("openai-api"), {"low", "medium", "high"})
 
 
 if __name__ == "__main__":

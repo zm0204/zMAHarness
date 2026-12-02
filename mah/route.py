@@ -5,6 +5,7 @@ from pathlib import Path
 
 from . import process_tree
 from .adapters import registry
+from .adapters.api_providers import configured_providers, expand_route_id, route_providers
 from .catalog import (
     EFFORT_RANK,
     Catalog,
@@ -33,6 +34,8 @@ POOL_LABELS = {
     "agy:claude": "agy Claude",
     "claude": "Claude",
     "chatgpt": "ChatGPT",
+    "local:lmstudio": "本機 LM Studio",
+    "local:ollama": "本機 Ollama",
 }
 
 
@@ -44,6 +47,15 @@ class _Candidate:
     effort: str
     route: object  # RouteSpec
     model_id: str
+    provider: object = None
+
+    @property
+    def billing(self):
+        return self.provider.billing() if self.provider is not None else self.model.billing
+
+    @property
+    def billing_notice(self):
+        return self.provider.billing_notice() if self.provider is not None else None
 
     @property
     def display(self):
@@ -82,6 +94,8 @@ def _stale_phrase(qstate):
 
 
 def _eval_quota(quota_states, pool, *, model_hint, tight_percent, now):
+    if pool.startswith("local:"):
+        return "ok", None, None, None
     qstate = quota_states.get(pool)
     if qstate is None:
         return "unknown", None, None, None
@@ -135,7 +149,7 @@ def _build_note(option2, top_unconstrained, quota_states, *, tight_percent, now)
                 bits.append(stale)
             detail = f"（{'、'.join(bits)}）" if bits else ""
             note = f"{label} 額度剩不多{detail}，改推 {option2.display}。"
-        elif option2.model.billing != "subscription":
+        elif option2.billing != "subscription":
             note = f"其他 Worker 目前不可用，改推 {option2.display}。"
             return note, {"kind": "non_subscription", "pool": None, "until": None, "used_percent": None}
         else:
@@ -169,7 +183,7 @@ def _build_note(option2, top_unconstrained, quota_states, *, tight_percent, now)
             data["age_seconds"] = qstate.age_seconds
         return note, data
 
-    if option2.model.billing != "subscription":
+    if option2.billing != "subscription":
         return f"其他 Worker 目前不可用，改推 {option2.display}。", {
             "kind": "non_subscription", "pool": None, "until": None, "used_percent": None,
         }
@@ -208,7 +222,34 @@ def _override_quota_note(model_id, pool, model_hint, quota_states, *, tight_perc
     return note, data
 
 
-def _expand_picks(catalog, picks):
+def _candidate(config, index, pick, model, route, effort, *, provider_name=None):
+    target = expand_route_id(config, route, effort, provider=provider_name)
+    provider = configured_providers(config).get(target.split(":", 1)[0]) if route.adapter == "openai-api" and target else None
+    return _Candidate(index, pick, model, effort, route, target or route.expand_id(effort), provider)
+
+
+def _provider_reasons(candidate, report):
+    if candidate.route.adapter != "openai-api":
+        return ()
+    if candidate.provider is None:
+        return (f"provider_missing:{candidate.route.provider_kind}",)
+    if candidate.effort not in candidate.provider.allowed_efforts():
+        return (f"provider {candidate.provider.name} 不支援思考程度 {candidate.effort}",)
+    checks = report.provider_checks
+    checked = checks.by_provider.get(candidate.provider.name) if checks is not None else None
+    if checked is None:
+        return (f"provider {candidate.provider.name} 尚未完成可用性檢查",)
+    return checked.reasons if not checked.ok else ()
+
+
+def _billing_warnings(candidates):
+    return list(dict.fromkeys(
+        f"模型 {c.model.key} 的目錄 billing={c.model.billing} 與 provider {c.provider.name} 主機不符，採用 {c.billing}"
+        for c in candidates if c.provider is not None and c.model.billing != c.billing
+    ))
+
+
+def _expand_picks(catalog, picks, config=None):
     expanded = []
     for index, pick in enumerate(picks):
         model = catalog.model_by_key(pick.model)
@@ -217,8 +258,7 @@ def _expand_picks(catalog, picks):
         for route in model.routes:
             if route.id_template is None:
                 continue
-            model_id = route.expand_id(pick.effort)
-            expanded.append(_Candidate(index, pick, model, pick.effort, route, model_id))
+            expanded.append(_candidate(config, index, pick, model, route, pick.effort))
     return expanded
 
 
@@ -235,6 +275,10 @@ def _passes_static(candidate, *, config, mode, excluded_family, max_effort, skip
         return reject(f"same_family:{excluded_family}")
     if not adapter_enabled(config, candidate.route.adapter):
         return reject("adapter_disabled")
+    if candidate.route.adapter == "openai-api" and candidate.provider is None:
+        return reject(f"provider_missing:{candidate.route.provider_kind}")
+    if candidate.provider is not None and candidate.effort not in candidate.provider.allowed_efforts():
+        return reject(f"effort_not_allowed:{candidate.effort}")
     if mode not in registry.workspace_support(candidate.route.adapter):
         return reject(f"mode_unsupported:{mode}")
     if candidate.effort not in effective_efforts(candidate.model, candidate.route, max_effort=max_effort):
@@ -245,10 +289,10 @@ def _passes_static(candidate, *, config, mode, excluded_family, max_effort, skip
 
 
 def _parallel_probe(config, catalog, adapters, pools, *, repo_root, refresh, now,
-                    overall_timeout=OVERALL_TIMEOUT_SECONDS):
+                    overall_timeout=OVERALL_TIMEOUT_SECONDS, providers=()):
     """Run only needed adapter checks, model detections, and quota queries in parallel within `overall_timeout`."""
     unique_adapters = tuple(dict.fromkeys(adapters))
-    unique_pools = tuple(dict.fromkeys(pools))
+    unique_pools = tuple(p for p in dict.fromkeys(pools) if not p.startswith("local:"))
     ttl_hours = catalog.routing.detect_ttl_hours if catalog is not None else 12
     exclude_roots = (repo_root,) if repo_root else ()
 
@@ -256,12 +300,14 @@ def _parallel_probe(config, catalog, adapters, pools, *, repo_root, refresh, now
     for adapter in unique_adapters:
         # check_codex_quota=False avoids a duplicate app-server call; quota_states handles ChatGPT quota.
         tasks[f"check:{adapter}"] = (
-            lambda a=adapter: adapter_checks(config, a, repo_root, check_codex_quota=False)
+            lambda a=adapter: adapter_checks(config, a, repo_root, check_codex_quota=False,
+                                            **({"providers": providers} if a == "openai-api" else {}))
         )
         tasks[f"detect:{adapter}"] = (
             lambda a=adapter: detect_adapters(
                 config, [a], ttl_hours=ttl_hours, refresh=refresh, now=now,
                 exclude_roots=exclude_roots, overall_timeout=overall_timeout,
+                **({"providers": providers, "allow_cloud": True} if a == "openai-api" else {}),
             )[a]
         )
     agy_pools = [p for p in unique_pools if p.startswith("agy:")]
@@ -400,29 +446,35 @@ def _legacy_defaults(common, task, mode, *, excluded_family, catalog=None, warni
 
 
 def _recommended_dict(candidate):
-    return {
+    result = {
         "adapter": candidate.route.adapter,
         "model": candidate.model_id,
         "effort": candidate.effort,
         "display": candidate.display,
         "family": candidate.model.family,
-        "billing": candidate.model.billing,
+        "billing": candidate.billing,
         "status": candidate.model.status,
     }
+    if candidate.route.adapter == "openai-api":
+        result["billing_notice"] = candidate.billing_notice
+    return result
 
 
 def _alternate_dict(candidate, purpose):
-    return {
+    result = {
         "adapter": candidate.route.adapter,
         "model": candidate.model_id,
         "effort": candidate.effort,
         "display": candidate.display,
         "purpose": purpose,
     }
+    if candidate.route.adapter == "openai-api":
+        result.update(billing=candidate.billing, billing_notice=candidate.billing_notice)
+    return result
 
 
-def _verbose_payload(detected, quota_states, skipped):
-    return {
+def _verbose_payload(detected, quota_states, skipped, config=None):
+    result = {
         "detection": {
             adapter: {"status": rec.status, "source": rec.source, "fetched_at": rec.fetched_at}
             for adapter, rec in detected.items()
@@ -430,6 +482,16 @@ def _verbose_payload(detected, quota_states, skipped):
         "quota": {pool: state.to_dict() for pool, state in quota_states.items()},
         "skipped": skipped,
     }
+    api = detected.get("openai-api")
+    if api is not None:
+        configured = configured_providers(config)
+        kinds = {configured[name].kind for name in api.by_provider if name in configured}
+        result["provider_selection"] = {
+            kind: {"names": sorted(p.name for p in configured.values() if p.kind == kind),
+                   "rule": "同 kind provider 依名稱排序取第一個；完整 ID 覆寫保留指定 provider"}
+            for kind in sorted(kinds)
+        }
+    return result
 
 
 def _refused_override_reason(catalog, text, adapter_hint=None):
@@ -459,7 +521,7 @@ def _refused_override_reason(catalog, text, adapter_hint=None):
     return None
 
 
-def _match_catalog_override(catalog, text, adapter_hint=None):
+def _match_catalog_override(catalog, text, adapter_hint=None, config=None):
     """Return list of (ModelSpec, implied_effort_or_None, route_or_None) matching `text`."""
     # 1. Exact full expanded model ID (case-sensitive, then case-insensitive).
     for case_insensitive in (False, True):
@@ -481,8 +543,9 @@ def _match_catalog_override(catalog, text, adapter_hint=None):
                             seen_keys.add((model.key, effort))
                             matches.append((model, effort, route))
                 else:
-                    eq = (route.id_template.casefold() == text.casefold()
-                          if case_insensitive else route.id_template == text)
+                    ids = ([f"{p.name}:{route.id_template}" for p in route_providers(config, route)]
+                           if route.adapter == "openai-api" else [route.id_template])
+                    eq = any(mid.casefold() == text.casefold() if case_insensitive else mid == text for mid in ids)
                     if eq and (model.key, None) not in seen_keys:
                         seen_keys.add((model.key, None))
                         matches.append((model, None, route))
@@ -570,7 +633,7 @@ def _route_override(common, catalog, *, task, level, mode, controller, override,
         }
 
     # Step 2: match in catalog.
-    matches = _match_catalog_override(catalog, text, adapter_hint=adapter_hint)
+    matches = _match_catalog_override(catalog, text, adapter_hint=adapter_hint, config=config)
     distinct_models = list({m.key: (m, imp, rt) for m, imp, rt in matches}.values())
     if len(distinct_models) > 1:
         choices = [{"key": m.key, "display": m.display, "aliases": list(m.aliases)} for m, _, _ in distinct_models]
@@ -622,16 +685,24 @@ def _route_override(common, catalog, *, task, level, mode, controller, override,
 
         probe_adapters = [r.adapter for r in routes]
         probe_pools = [r.quota for r in routes]
+        explicit_provider = text.split(":", 1)[0] if matched_route and matched_route.adapter == "openai-api" else None
+        if explicit_provider is not None:
+            explicit_provider = next((p.name for p in route_providers(config, matched_route)
+                                      if p.name.casefold() == explicit_provider.casefold()), explicit_provider)
+        candidates = [_candidate(config, 0, PickSpec(model.key, chosen_effort), model, r, chosen_effort,
+                                 provider_name=explicit_provider) for r in routes]
         adapter_reports, detected, quota_states, quota_warnings = _parallel_probe(
             config, catalog, probe_adapters, probe_pools,
             repo_root=common.repo_root, refresh=refresh, now=now, overall_timeout=overall_timeout,
+            providers=tuple(dict.fromkeys(c.provider.name for c in candidates if c.provider is not None)),
         )
-        all_warnings = [*warnings, *quota_warnings]
+        all_warnings = [*warnings, *quota_warnings, *_billing_warnings(candidates)]
 
         selected = None
         failure_reasons = []
         skipped = []
-        for route in routes:
+        for candidate in candidates:
+            route = candidate.route
             if mode not in registry.workspace_support(route.adapter):
                 msg = f"{route.adapter} 不支援 {mode} 模式"
                 failure_reasons.append(msg)
@@ -643,17 +714,29 @@ def _route_override(common, catalog, *, task, level, mode, controller, override,
                 skipped.append({"model": model.key, "adapter": route.adapter, "reason": msg})
                 continue
             report = adapter_reports[route.adapter]
+            if route.adapter == "openai-api" and candidate.provider is None and report.enabled:
+                msg = f"provider_missing:{route.provider_kind}"
+                failure_reasons.append(msg)
+                skipped.append({"model": model.key, "adapter": route.adapter, "reason": msg})
+                continue
             if not report.ok:
                 failure_reasons.extend(report.reasons)
                 skipped.append({"model": model.key, "adapter": route.adapter, "reason": "; ".join(report.reasons)})
                 continue
+            if provider_reasons := _provider_reasons(candidate, report):
+                failure_reasons.extend(provider_reasons)
+                skipped.append({"model": model.key, "adapter": route.adapter, "reason": "; ".join(provider_reasons)})
+                continue
             rec = detected.get(route.adapter)
-            if rec is not None and rec.route_model_status(route, chosen_effort) == "missing":
-                msg = f"帳號在 {route.adapter} 未回報 {route.expand_id(chosen_effort)}"
+            if rec is not None and rec.route_model_status(route, chosen_effort, **(
+                    {"config": config, "provider": candidate.provider.name if candidate.provider else None}
+                    if route.adapter == "openai-api" else {})) == "missing":
+                msg = f"帳號在 {route.adapter} 未回報 {candidate.model_id}"
                 failure_reasons.append(msg)
                 skipped.append({"model": model.key, "adapter": route.adapter, "reason": msg})
                 continue
             selected = route
+            selected_candidate = candidate
             break
 
         if selected is None:
@@ -664,10 +747,10 @@ def _route_override(common, catalog, *, task, level, mode, controller, override,
                 "warnings": all_warnings,
             }
             if verbose:
-                out.update(_verbose_payload(detected, quota_states, skipped))
+                out.update(_verbose_payload(detected, quota_states, skipped, config))
             return out
 
-        model_id = selected.expand_id(chosen_effort)
+        model_id = selected_candidate.model_id
         if (refused_expanded := registry.refused_model_reason(selected.adapter, model_id)) is not None:
             return {
                 **base_meta, "ok": False, "card": False, "resolved": True,
@@ -680,15 +763,11 @@ def _route_override(common, catalog, *, task, level, mode, controller, override,
         )
         out = {
             **base_meta, "ok": True, "card": True, "resolved": True, "reasons": [],
-            "recommended": {
-                "adapter": selected.adapter, "model": model_id, "effort": chosen_effort,
-                "display": f"{model_id} · {chosen_effort}", "family": model.family,
-                "billing": model.billing, "status": model.status,
-            },
+            "recommended": _recommended_dict(selected_candidate),
             "alternate": None, "note": note, "note_data": note_data, "warnings": all_warnings,
         }
         if verbose:
-            out.update(_verbose_payload(detected, quota_states, skipped))
+            out.update(_verbose_payload(detected, quota_states, skipped, config))
         return out
 
     # Step 3: Not in catalog -> must at least match TARGET_ID.
@@ -704,15 +783,18 @@ def _route_override(common, catalog, *, task, level, mode, controller, override,
     lister_adapters = [
         a for a in registry.MODEL_LISTERS
         if adapter_enabled(config, a) and (not adapter_hint or a == adapter_hint)
+        and (a != "openai-api" or ":" in text)
     ]
     exclude_roots = (common.repo_root,) if common.repo_root else ()
     detected = detect_adapters(
         config, lister_adapters, ttl_hours=catalog.routing.detect_ttl_hours,
         refresh=refresh, now=now, exclude_roots=exclude_roots, overall_timeout=overall_timeout,
+        **({"providers": (text.split(":", 1)[0],), "allow_cloud": True}
+           if "openai-api" in lister_adapters else {}),
     ) if lister_adapters else {}
     detected_hits = [
         adapter for adapter, rec in detected.items()
-        if rec.status == "ok" and text in rec.ids
+        if text in rec.ids and (rec.status == "ok" or adapter == "openai-api")
     ]
 
     if len(detected_hits) > 1:
@@ -762,6 +844,11 @@ def _route_override(common, catalog, *, task, level, mode, controller, override,
     chosen_effort = effort or (
         _infer_effort_from_id(text) if target_adapter == "agy-print" else None
     ) or card_effort or "medium"
+    api_provider = None
+    if target_adapter == "openai-api":
+        api_provider = configured_providers(config).get(text.split(":", 1)[0]) if ":" in text else None
+        if api_provider is not None and effort is None and chosen_effort not in api_provider.allowed_efforts():
+            chosen_effort = "medium"
     if chosen_effort not in EFFORT_RANK or chosen_effort not in adapter_efforts(target_adapter):
         return {
             **base_meta, "ok": False, "card": False, "resolved": True,
@@ -782,11 +869,19 @@ def _route_override(common, catalog, *, task, level, mode, controller, override,
         else ("chatgpt" if target_adapter == "codex-exec"
               else ("claude" if target_adapter == "claude-print" else None))
     )
-    checked = adapter_checks(config, target_adapter, common.repo_root, check_codex_quota=False)
-    if not checked.ok:
+    checked = adapter_checks(config, target_adapter, common.repo_root, check_codex_quota=False,
+                             **({"model": text} if target_adapter == "openai-api" else {}))
+    check_reasons = list(checked.reasons)
+    if target_adapter == "openai-api":
+        if checked.provider_checks is not None:
+            for provider_check in checked.provider_checks.by_provider.values():
+                check_reasons.extend(provider_check.reasons)
+        if api_provider is not None and chosen_effort not in api_provider.allowed_efforts():
+            check_reasons.append(f"provider {api_provider.name} 不支援思考程度 {chosen_effort}")
+    if check_reasons:
         return {
             **base_meta, "ok": False, "card": False, "resolved": True,
-            "reasons": list(checked.reasons), "recommended": None, "alternate": None,
+            "reasons": check_reasons, "recommended": None, "alternate": None,
             "note": None, "note_data": None, "warnings": list(warnings),
         }
     quota_states, quota_warnings = get_quota_states(
@@ -801,13 +896,15 @@ def _route_override(common, catalog, *, task, level, mode, controller, override,
         "recommended": {
             "adapter": target_adapter, "model": text, "effort": chosen_effort,
             "display": f"{text} · {chosen_effort}", "family": None,
-            "billing": "subscription", "status": "unclassified",
+            "billing": api_provider.billing() if api_provider is not None else "subscription", "status": "unclassified",
         },
         "alternate": None, "note": note, "note_data": note_data,
         "warnings": [*warnings, *quota_warnings],
     }
+    if target_adapter == "openai-api" and api_provider is not None:
+        out["recommended"]["billing_notice"] = api_provider.billing_notice()
     if verbose:
-        out.update(_verbose_payload(detected, quota_states, []))
+        out.update(_verbose_payload(detected, quota_states, [], config))
     return out
 
 
@@ -836,7 +933,7 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
 
     skipped = []
     static_cell = [
-        c for c in _expand_picks(catalog, cell_picks)
+        c for c in _expand_picks(catalog, cell_picks, config)
         if _passes_static(c, config=config, mode=mode, excluded_family=excluded_family,
                           max_effort=max_effort, skipped=skipped)
     ]
@@ -848,7 +945,7 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
     possible_opt3_picks.extend(catalog.option3.get("save", ()))
     possible_opt3_picks.extend(catalog.option3.get("upgrade", ()))
     static_opt3 = [
-        c for c in _expand_picks(catalog, possible_opt3_picks)
+        c for c in _expand_picks(catalog, possible_opt3_picks, config)
         if _passes_static(c, config=config, mode=mode, excluded_family=excluded_family, max_effort=max_effort)
     ]
 
@@ -861,7 +958,7 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
             "warnings": list(warnings),
         }
         if verbose:
-            out.update(_verbose_payload({}, {}, skipped))
+            out.update(_verbose_payload({}, {}, skipped, config))
         return out
 
     # Only query adapters and quota pools actually needed after static filtering (spec §5.2 & §9.1).
@@ -870,8 +967,9 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
     adapter_reports, detected, quota_states, quota_warnings = _parallel_probe(
         config, catalog, needed_adapters, needed_pools,
         repo_root=common.repo_root, refresh=refresh, now=now, overall_timeout=overall_timeout,
+        providers=tuple(dict.fromkeys(c.provider.name for c in (*static_cell, *static_opt3) if c.provider is not None)),
     )
-    all_warnings = list(dict.fromkeys([*warnings, *quota_warnings]))
+    all_warnings = list(dict.fromkeys([*warnings, *quota_warnings, *_billing_warnings((*static_cell, *static_opt3))]))
 
     def route_ready(candidate):
         if not adapter_reports[candidate.route.adapter].ok:
@@ -879,8 +977,14 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
                             "effort": candidate.effort,
                             "reason": "; ".join(adapter_reports[candidate.route.adapter].reasons)})
             return False
+        if reasons := _provider_reasons(candidate, adapter_reports[candidate.route.adapter]):
+            skipped.append({"model": candidate.model.key, "adapter": candidate.route.adapter,
+                            "effort": candidate.effort, "reason": "; ".join(reasons)})
+            return False
         rec = detected.get(candidate.route.adapter)
-        if rec is not None and rec.route_model_status(candidate.route, candidate.effort) == "missing":
+        if rec is not None and rec.route_model_status(candidate.route, candidate.effort, **(
+                {"config": config, "provider": candidate.provider.name if candidate.provider else None}
+                if candidate.route.adapter == "openai-api" else {})) == "missing":
             skipped.append({"model": candidate.model.key, "adapter": candidate.route.adapter,
                             "effort": candidate.effort, "reason": "not_in_account_models"})
             return False
@@ -895,8 +999,12 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
     def usable(candidate):
         if not adapter_reports[candidate.route.adapter].ok:
             return False
+        if _provider_reasons(candidate, adapter_reports[candidate.route.adapter]):
+            return False
         rec = detected.get(candidate.route.adapter)
-        if rec is not None and rec.route_model_status(candidate.route, candidate.effort) == "missing":
+        if rec is not None and rec.route_model_status(candidate.route, candidate.effort, **(
+                {"config": config, "provider": candidate.provider.name if candidate.provider else None}
+                if candidate.route.adapter == "openai-api" else {})) == "missing":
             return False
         return q_state_of(candidate) not in ("exhausted", "cooling")
 
@@ -919,7 +1027,7 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
 
     # Rule 3 (non-tight before tight) and Rule 6 (subscription before non-subscription).
     def rank_key(candidate):
-        non_sub = 0 if candidate.model.billing == "subscription" else 1
+        non_sub = 0 if candidate.billing == "subscription" else 1
         is_tight = 1 if q_state_of(candidate) == "tight" else 0
         return (non_sub, is_tight)
 
@@ -947,7 +1055,7 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
                 "warnings": all_warnings,
             }
         if verbose:
-            out.update(_verbose_payload(detected, quota_states, skipped))
+            out.update(_verbose_payload(detected, quota_states, skipped, config))
         return out
 
     # Option 3 selection (§5.2 & §5.3 & Appendix C D7).
@@ -961,7 +1069,7 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
 
     for cand_purpose, picks in lists:
         pool_candidates = [
-            c for c in _expand_picks(catalog, picks)
+            c for c in _expand_picks(catalog, picks, config)
             if _passes_static(c, config=config, mode=mode, excluded_family=excluded_family, max_effort=max_effort)
             and usable(c)
             and not (c.model.key == option2.model.key and c.effort == option2.effort)
@@ -988,7 +1096,7 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
         "note": note, "note_data": note_data, "warnings": all_warnings,
     }
     if verbose:
-        out.update(_verbose_payload(detected, quota_states, skipped))
+        out.update(_verbose_payload(detected, quota_states, skipped, config))
     return out
 
 
@@ -1010,28 +1118,38 @@ def route(repo, *, task, level, mode, controller, config_path=None, override=Non
             "catalog": {"updated": None, "local_overrides": False},
         }
 
+    def finish(result):
+        # API-disabled JSON must retain its exact pre-4a-2 shape.
+        if adapter_enabled(common.config, "openai-api"):
+            for key in ("recommended", "alternate"):
+                candidate = result.get(key)
+                if candidate is not None:
+                    candidate.setdefault("billing", "subscription")
+                    candidate.setdefault("billing_notice", None)
+        return result
+
     catalog = None
     try:
         catalog, warnings = load_catalog(local_path=local_catalog_path(common.config), repo_path=repo_catalog_path)
         if catalog is None:
-            return _legacy_defaults(common, task, mode, excluded_family=excluded_family, warnings=warnings)
+            return finish(_legacy_defaults(common, task, mode, excluded_family=excluded_family, warnings=warnings))
         exclude_roots = (common.repo_root,) if common.repo_root else ()
         drift_warnings = cached_cli_version_warnings(common.config, catalog, exclude_roots=exclude_roots)
         warnings = list(dict.fromkeys([*warnings, *drift_warnings]))
         if override is not None:
-            return _route_override(
+            return finish(_route_override(
                 common, catalog, task=task, level=level, mode=mode, controller=controller,
                 override=override, effort=effort, card_effort=card_effort, adapter_hint=adapter,
                 refresh=refresh, verbose=verbose, now=moment, warnings=warnings,
                 overall_timeout=overall_timeout,
-            )
-        return _route_normal(
+            ))
+        return finish(_route_normal(
             common, catalog, task=task, level=level, mode=mode, controller=controller,
             refresh=refresh, verbose=verbose, now=moment, warnings=warnings,
             overall_timeout=overall_timeout,
-        )
+        ))
     except Exception as exc:
-        return _legacy_defaults(
+        return finish(_legacy_defaults(
             common, task, mode, excluded_family=excluded_family, catalog=catalog,
             warnings=[f"路由發生非預期錯誤，已退回本機預設設定：{type(exc).__name__}: {exc}"],
-        )
+        ))

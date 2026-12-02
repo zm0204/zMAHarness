@@ -164,6 +164,8 @@ class Catalog:
 
     def classify_adapter_id(self, adapter, model_id):
         """Classify a detected ID for `adapter` as ('refused'|'known'|'unclassified', model, effort, route)."""
+        if adapter == "openai-api" and ":" in model_id:
+            model_id = model_id.split(":", 1)[1]
         lowered = model_id.lower()
         for prefix, model, route in self.adapter_refused_prefixes(adapter):
             if lowered.startswith(prefix.lower()):
@@ -177,6 +179,8 @@ class Catalog:
 
 def adapter_efforts(adapter):
     """Efforts supported by the given Adapter (lazy-imported to avoid loading worker modules early)."""
+    if adapter == "openai-api":
+        return frozenset({"low", "medium", "high"})
     if adapter == "agy-print":
         from .adapters.agy_print import AGY_EFFORTS
         return frozenset(AGY_EFFORTS)
@@ -254,8 +258,6 @@ def _parse_routing(raw, base=None):
 def _parse_route(raw, *, model_key, status, efforts):
     _check_keys(raw, ROUTE_KEYS, f"models[{model_key}].routes")
     adapter = _single_line(raw.get("adapter"), f"models[{model_key}].routes.adapter")
-    if adapter == "openai-api":
-        raise CatalogError("openai-api 的目錄路由在 4a-2 才支援")
     if not registry.is_registered(adapter):
         raise CatalogError(f"models[{model_key}] 的 Adapter 尚未註冊：{adapter}")
     quota = _single_line(raw.get("quota"), f"models[{model_key}].routes.quota")
@@ -264,6 +266,14 @@ def _parse_route(raw, *, model_key, status, efforts):
     provider_kind = None
     if "provider_kind" in raw:
         provider_kind = _single_line(raw["provider_kind"], f"models[{model_key}].routes.provider_kind")
+    if adapter == "openai-api":
+        from .adapters.api_providers import PROVIDER_KINDS_4A, CLOUD_KINDS_4B
+        if provider_kind not in PROVIDER_KINDS_4A | CLOUD_KINDS_4B:
+            raise CatalogError(f"models[{model_key}].routes.provider_kind 必填且必須是已知 kind")
+        if isinstance(raw.get("id"), str) and "{effort}" in raw["id"]:
+            raise CatalogError(f"models[{model_key}] 的 openai-api id 不可含 {{effort}}")
+    elif "provider_kind" in raw:
+        raise CatalogError(f"models[{model_key}] 的 {adapter} 不得有 provider_kind")
 
     has_id = "id" in raw
     has_prefix = "prefix" in raw
@@ -352,6 +362,11 @@ def _parse_model(raw):
     if type(raw_routes) is not list or not raw_routes:
         raise CatalogError(f"models[{key}].routes 必須是非空陣列")
     routes = tuple(_parse_route(item, model_key=key, status=status, efforts=efforts) for item in raw_routes)
+    if any(route.adapter == "openai-api" for route in routes):
+        if billing == "subscription":
+            raise CatalogError(f"models[{key}] 的 openai-api 禁止 billing = subscription")
+        if len(efforts) == 1 and alias_effort != efforts[0]:
+            raise CatalogError(f"models[{key}] 的單一 effort 必須設定相同 alias_effort")
 
     return ModelSpec(
         key=key, display=display, family=family, status=status, cost=cost, billing=billing,

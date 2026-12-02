@@ -148,7 +148,13 @@ EXECUTABLE_LOOKUPS = {"agy-print": _agy_print_executable, "claude-print": _claud
                       "codex-exec": _codex_exec_executable}
 # lister(config, executable) -> ListResult(status, ids, efforts, detail); optional account model listing.
 # claude-print uses server-side aliases and intentionally has no lister.
-MODEL_LISTERS = {"agy-print": _agy_print_model_lister, "codex-exec": _codex_exec_model_lister}
+def _openai_api_model_lister(config, *, providers, refresh, allow_cloud):
+    from .api_providers import list_provider_models
+    return list_provider_models(config, providers=providers, refresh=refresh, allow_cloud=allow_cloud)
+
+
+MODEL_LISTERS = {"agy-print": _agy_print_model_lister, "codex-exec": _codex_exec_model_lister,
+                 "openai-api": _openai_api_model_lister}
 # check(config, *, model=None, providers=None) -> ProviderChecks; optional provider-granular preflight check.
 PREFLIGHT_CHECKS = {"openai-api": _openai_api_preflight_check}
 # Supported workspace modes per Adapter (safety property owned by code, not the catalog).

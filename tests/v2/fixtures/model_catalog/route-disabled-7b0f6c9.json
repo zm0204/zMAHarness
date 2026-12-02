@@ -1,0 +1,51 @@
+[
+  {
+    "args": {
+      "task": "review",
+      "level": "standard",
+      "mode": "bundle",
+      "controller": "codex"
+    },
+    "stdout": "{\"alternate\": {\"adapter\": \"agy-print\", \"display\": \"gemini-3.8-flash-low · low\", \"effort\": \"low\", \"model\": \"gemini-3.8-flash-low\", \"purpose\": \"save\"}, \"card\": true, \"catalog\": {\"local_overrides\": false, \"updated\": \"2026-11-19\"}, \"fallback\": null, \"needs_unsandboxed_dispatch\": false, \"note\": null, \"note_data\": null, \"ok\": true, \"reasons\": [], \"recommended\": {\"adapter\": \"agy-print\", \"billing\": \"subscription\", \"display\": \"gemini-4-neon-medium · medium\", \"effort\": \"medium\", \"family\": \"gemini\", \"model\": \"gemini-4-neon-medium\", \"status\": \"recommended\"}, \"warnings\": []}\n"
+  },
+  {
+    "args": {
+      "task": "review",
+      "level": "deep",
+      "mode": "worktree",
+      "controller": "gemini",
+      "verbose": true
+    },
+    "stdout": "{\"alternate\": {\"adapter\": \"claude-print\", \"display\": \"sonnet · low\", \"effort\": \"low\", \"model\": \"sonnet\", \"purpose\": \"save\"}, \"card\": true, \"catalog\": {\"local_overrides\": false, \"updated\": \"2026-11-19\"}, \"detection\": {\"agy-print\": {\"fetched_at\": \"2026-11-19T08:00:00+00:00\", \"source\": \"cache\", \"status\": \"ok\"}, \"claude-print\": {\"fetched_at\": null, \"source\": \"alias\", \"status\": \"alias\"}}, \"fallback\": null, \"needs_unsandboxed_dispatch\": false, \"note\": null, \"note_data\": null, \"ok\": true, \"quota\": {\"agy:claude\": {\"source\": \"none\", \"state\": \"unknown\"}, \"claude\": {\"fetched_at\": \"2026-11-19T08:00:00+00:00\", \"source\": \"claude_usage\", \"state\": \"ok\"}}, \"reasons\": [], \"recommended\": {\"adapter\": \"claude-print\", \"billing\": \"subscription\", \"display\": \"opus · high\", \"effort\": \"high\", \"family\": \"claude\", \"model\": \"opus\", \"status\": \"recommended\"}, \"skipped\": [{\"adapter\": \"codex-exec\", \"effort\": \"medium\", \"model\": \"gpt-6.2-sol\", \"reason\": \"mode_unsupported:worktree\"}, {\"adapter\": \"agy-print\", \"effort\": \"high\", \"model\": \"gemini-4-neon\", \"reason\": \"same_family:gemini\"}], \"warnings\": []}\n"
+  },
+  {
+    "args": {
+      "task": "research",
+      "level": "light",
+      "mode": "bundle",
+      "controller": "other"
+    },
+    "stdout": "{\"alternate\": {\"adapter\": \"agy-print\", \"display\": \"gemini-4-neon-high · high\", \"effort\": \"high\", \"model\": \"gemini-4-neon-high\", \"purpose\": \"upgrade\"}, \"card\": true, \"catalog\": {\"local_overrides\": false, \"updated\": \"2026-11-19\"}, \"fallback\": null, \"needs_unsandboxed_dispatch\": false, \"note\": null, \"note_data\": null, \"ok\": true, \"reasons\": [], \"recommended\": {\"adapter\": \"agy-print\", \"billing\": \"subscription\", \"display\": \"gemini-3.8-flash-low · low\", \"effort\": \"low\", \"family\": \"gemini\", \"model\": \"gemini-3.8-flash-low\", \"status\": \"recommended\"}, \"warnings\": []}\n"
+  },
+  {
+    "args": {
+      "task": "review",
+      "level": "standard",
+      "mode": "bundle",
+      "controller": "gpt",
+      "override": "sonnet"
+    },
+    "stdout": "{\"alternate\": null, \"card\": true, \"catalog\": {\"local_overrides\": false, \"updated\": \"2026-11-19\"}, \"fallback\": null, \"needs_unsandboxed_dispatch\": false, \"note\": null, \"note_data\": null, \"ok\": true, \"reasons\": [], \"recommended\": {\"adapter\": \"claude-print\", \"billing\": \"subscription\", \"display\": \"sonnet · low\", \"effort\": \"low\", \"family\": \"claude\", \"model\": \"sonnet\", \"status\": \"recommended\"}, \"resolved\": true, \"warnings\": []}\n"
+  },
+  {
+    "args": {
+      "task": "review",
+      "level": "standard",
+      "mode": "bundle",
+      "controller": "claude",
+      "override": "custom-model",
+      "adapter": "agy-print"
+    },
+    "stdout": "{\"alternate\": null, \"card\": true, \"catalog\": {\"local_overrides\": false, \"updated\": \"2026-11-19\"}, \"fallback\": null, \"needs_unsandboxed_dispatch\": false, \"note\": null, \"note_data\": null, \"ok\": true, \"reasons\": [], \"recommended\": {\"adapter\": \"agy-print\", \"billing\": \"subscription\", \"display\": \"custom-model · medium\", \"effort\": \"medium\", \"family\": null, \"model\": \"custom-model\", \"status\": \"unclassified\"}, \"resolved\": true, \"warnings\": []}\n"
+  }
+]

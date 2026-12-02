@@ -244,6 +244,74 @@ def split_provider_model(model: str) -> tuple[str, str]:
     return provider_name, raw_model
 
 
+def configured_providers(config):
+    return config.values.get("api", {}).get("providers", {}) if config else {}
+
+
+def route_providers(config, route):
+    """Stable expansion order; catalog metadata never depends on local configuration."""
+    return tuple(p for name, p in sorted(configured_providers(config).items()) if p.kind == route.provider_kind)
+
+
+def expand_route_id(config, route, effort, *, provider=None):
+    if route.adapter != "openai-api":
+        return route.expand_id(effort)
+    matches = route_providers(config, route)
+    selected = next((p for p in matches if p.name == provider), None) if provider else next(iter(matches), None)
+    return f"{selected.name}:{route.expand_id(effort)}" if selected else None
+
+
+def list_provider_models(config, *, providers=None, refresh=False, allow_cloud=False):
+    """Read-only, no inference. Return independent results, never exception bodies or secrets."""
+    from ..model_detect import ListResult
+    from .. import process_tree
+    from .api_transport import execute_request
+
+    configured = configured_providers(config)
+
+    def probe(name):
+        provider = configured.get(name)
+        if provider is None or (not provider.local and not (allow_cloud or refresh)):
+            return ListResult("unknown", detail="provider_not_queried")
+        key_ok, _reason = check_api_key_env(provider.api_key_env)
+        if not key_ok:
+            return ListResult("unknown", detail="auth_missing")
+        secret = os.environ.get(provider.api_key_env) if provider.api_key_env else None
+        response = execute_request(provider, "GET", provider.models_path(), body=None, secret=secret,
+                                   total_timeout_s=5.0)
+        if response.stage != "done" or response.http_status != 200 or response.response_too_large:
+            return ListResult("unknown", detail="models_request_failed")
+        try:
+            data = _json(response.body.decode("utf-8-sig"))
+            items = data.get("data") if isinstance(data, dict) else None
+            if not isinstance(items, list):
+                raise ValueError("missing data")
+        except (ValueError, UnicodeError, RecursionError):
+            return ListResult("unknown", detail="models_invalid_json")
+        ids, rejected = [], []
+        for item in items:
+            raw = item.get("id") if isinstance(item, dict) else None
+            if not isinstance(raw, str) or not raw:
+                continue
+            target = f"{name}:{raw}"
+            # A server may echo the authorization token; never publish it even as a model ID.
+            if secret and secret in target:
+                continue
+            if not valid_id(TARGET_ID, raw) or not valid_id(TARGET_ID, target):
+                rejected.append(target)
+            elif target not in ids:
+                ids.append(target)
+        return ListResult("ok", ids=tuple(ids),
+                          efforts={mid: tuple(sorted(provider.allowed_efforts())) for mid in ids},
+                          undispatchable=tuple(rejected))
+
+    names = tuple(dict.fromkeys(providers if providers is not None else configured))
+    done, _errors, _timeouts = process_tree.run_parallel_with_deadline(
+        {name: (lambda n=name: probe(n)) for name in names}, timeout=6.0,
+    )
+    return {name: done.get(name, ListResult("unknown", detail="models_request_failed")) for name in names}
+
+
 def check_api_key_env(api_key_env: str | None) -> tuple[bool, str | None]:
     """Validate that api_key_env exists in os.environ and has only visible ASCII header chars.
     Never returns or embeds the key value in the reason string.
