@@ -334,7 +334,7 @@ if ($python -and -not $pathsFailed) {
 
     # 檢查模型目錄與帳號偵測／額度摘要（不推論）；偵測失敗或有警告顯示「需人工驗證」，不算失敗（spec §7.5）。
     try {
-        $modelsQuery = 'import json, sys; sys.path.insert(0, sys.argv[1]); from mah.config import load_config; from mah.model_detect import models_report; print(json.dumps(models_report(load_config(None))))'
+        $modelsQuery = 'import json, sys; sys.path.insert(0, sys.argv[1]); from mah.config import adapter_enabled, load_config; from mah.model_detect import models_report; c = load_config(None); r = models_report(c); r[''openai_api_enabled''] = adapter_enabled(c, ''openai-api''); print(json.dumps(r))'
         $modelsRaw = & (Get-HarnessPathPython) -I -B -c $modelsQuery $PSScriptRoot
         if ($LASTEXITCODE -ne 0) { throw '無法執行模型目錄與偵測檢查。' }
         $modelsInfo = ($modelsRaw -join "`n") | ConvertFrom-Json
@@ -365,6 +365,8 @@ if ($python -and -not $pathsFailed) {
             foreach ($prop in $modelsInfo.quota.PSObject.Properties) {
                 $qName = $prop.Name
                 $qVal = $prop.Value
+                if ($qName -like 'local:*') { continue }
+                if ($qName -like 'api:*' -and -not $modelsInfo.openai_api_enabled) { continue }
                 if ($qName -like 'agy:*' -and $qVal.state -eq 'unknown') { continue }
                 $pctText = ''
                 if ($qVal.windows) {

@@ -340,6 +340,28 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual((rep_found["billing"], rep_found["billing_notice"]), ("local", None))
 
 
+class ApiDoctorQuotaTests(unittest.TestCase):
+    def test_doctor_quota_filter_preserves_disabled_baseline_and_skips_local(self):
+        # Execute the actual Doctor quota-summary block with deterministic input.
+        source = (Path(__file__).resolve().parents[2] / "doctor.ps1").read_text(encoding="utf-8-sig")
+        start = source.index("$quotaParts = New-Object System.Collections.Generic.List[string]")
+        block = source[start:source.index("$summaryParts =", start)]
+        for enabled in (False, True):
+            data = {"openai_api_enabled": enabled, "quota": {
+                "chatgpt": {"state": "ok"}, "claude": {"state": "unknown"},
+                "agy:gemini": {"state": "unknown"}, "local:lmstudio": {"state": "unknown"},
+                "local:ollama": {"state": "ok"}, "api:custom": {"state": "unknown"},
+            }}
+            script = "$modelsInfo = '" + json.dumps(data) + "' | ConvertFrom-Json\n" + block
+            script += "\nConvertTo-Json -Compress -InputObject @($quotaParts)"
+            result = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                                    capture_output=True, text=True, timeout=30, check=True)
+            expected = ["chatgpt ok", "claude unknown"]
+            if enabled:
+                expected.append("api:custom unknown")
+            self.assertEqual(json.loads(result.stdout), expected)
+
+
 class GitClassificationTests(unittest.TestCase):
     """Only a certain cause gets its own advice; anything else is reported as a Git failure."""
 

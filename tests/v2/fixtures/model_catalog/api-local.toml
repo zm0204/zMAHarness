@@ -1,0 +1,33 @@
+schema_version = 1
+updated = "2026-12-02"
+
+[[models]]
+key = "qwen"
+display = "Qwen"
+family = "qwen"
+status = "recommended"
+cost = "economy"
+billing = "local"
+efforts = ["medium"]
+alias_effort = "medium"
+aliases = ["local-qwen"]
+routes = [{ adapter = "openai-api", provider_kind = "lmstudio", id = "qwen:7b", quota = "local:lmstudio" }]
+
+[[models]]
+key = "other"
+display = "Other"
+family = "other"
+status = "recommended"
+cost = "premium"
+billing = "local"
+efforts = ["medium"]
+alias_effort = "medium"
+routes = [{ adapter = "openai-api", provider_kind = "ollama", id = "other", quota = "local:ollama" }]
+
+[[cells]]
+task = "review"
+level = "standard"
+picks = [{ model = "qwen", effort = "medium" }, { model = "other", effort = "medium" }]
+
+[option3]
+upgrade = [{ model = "other", effort = "medium" }]

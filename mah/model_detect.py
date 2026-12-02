@@ -3,6 +3,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 import json
+from hashlib import sha256
 import os
 from pathlib import Path
 import re
@@ -47,6 +48,7 @@ class ListResult:
     ids: tuple[str, ...] = ()
     efforts: dict[str, tuple[str, ...]] = field(default_factory=dict)
     detail: str | None = None
+    undispatchable: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -59,9 +61,22 @@ class DetectionRecord:
     efforts: dict[str, tuple[str, ...]] = field(default_factory=dict)
     executable_found: bool | None = None
     detail: str | None = None
+    by_provider: dict[str, "DetectionRecord"] = field(default_factory=dict)
+    undispatchable: tuple[str, ...] = ()
 
-    def route_model_status(self, route, effort):
+    def route_model_status(self, route, effort, *, config=None, provider=None):
         """Return 'available', 'missing', or 'unknown' for a concrete (route, effort) pair."""
+        if route.adapter == "openai-api":
+            from .adapters.api_providers import expand_route_id
+            target = expand_route_id(config, route, effort, provider=provider)
+            if target is None:
+                return "unknown"
+            name = target.split(":", 1)[0]
+            record = self.by_provider.get(name)
+            if record is None or record.status != "ok":
+                return "unknown"
+            supported = record.efforts.get(target)
+            return "available" if target in record.ids and (supported is None or effort in supported) else "missing"
         if self.status == "alias":
             return "available"
         if self.status != "ok":
@@ -316,8 +331,61 @@ def _resolve_executable(config, adapter, exclude_roots):
     return executable, None
 
 
+def _detect_api(config, lister, cached, *, providers, refresh, allow_cloud, now, ttl_hours):
+    from .adapters.api_providers import configured_providers
+    configured = configured_providers(config)
+    names = tuple(dict.fromkeys(providers if providers is not None else sorted(configured)))
+    cached_providers = cached.get("providers", {}) if isinstance(cached, dict) else {}
+    if not isinstance(cached_providers, dict):
+        cached_providers = {}
+    records, pending, fingerprints = {}, [], {}
+    # Drop stale local entries too: loopback IDs are never persisted or reused.
+    updates = {name: entry for name, entry in cached_providers.items()
+               if name in configured and not configured[name].local}
+    for name in names:
+        provider = configured.get(name)
+        if provider is None:
+            records[name] = DetectionRecord("openai-api", "unknown", "none", detail="provider_missing")
+            continue
+        fingerprint = sha256(json.dumps([name, provider.kind, provider.base_url],
+                                        ensure_ascii=False).encode("utf-8")).hexdigest()
+        fingerprints[name] = fingerprint
+        entry = cached_providers.get(name, {})
+        if not isinstance(entry, dict):
+            entry = {}
+        fetched = _parse_iso(entry.get("fetched_at")) if isinstance(entry, dict) else None
+        ids = entry.get("ids") if isinstance(entry, dict) else None
+        if (not provider.local and not refresh and entry.get("fingerprint") == fingerprint
+                and fetched is not None and now - fetched <= timedelta(hours=ttl_hours)
+                and fetched <= now + FUTURE_SKEW_TOLERANCE and isinstance(ids, list)
+                and all(isinstance(mid, str) and mid.startswith(name + ":") and valid_id(TARGET_ID, mid)
+                        for mid in ids)):
+            records[name] = DetectionRecord("openai-api", "ok", "cache", fetched_at=entry["fetched_at"],
+                                            ids=tuple(ids), efforts={mid: tuple(provider.allowed_efforts()) for mid in ids})
+        elif provider.local or refresh or allow_cloud:
+            pending.append(name)
+        else:
+            records[name] = DetectionRecord("openai-api", "unknown", "none", detail="cache_miss")
+    listed = lister(config, providers=pending, refresh=refresh, allow_cloud=allow_cloud) if pending else {}
+    for name in pending:
+        result = listed.get(name, ListResult("unknown", detail="models_request_failed"))
+        fetched = _iso_utc(now) if result.status == "ok" else None
+        records[name] = DetectionRecord("openai-api", result.status, "live", fetched_at=fetched,
+                                        ids=tuple(result.ids), efforts=dict(result.efforts), detail=result.detail,
+                                        undispatchable=result.undispatchable)
+        if result.status == "ok" and not configured[name].local:
+            updates[name] = {"fingerprint": fingerprints[name], "fetched_at": fetched, "ids": list(result.ids)}
+    combined = DetectionRecord(
+        "openai-api", "ok" if records and all(r.status == "ok" for r in records.values()) else "unknown", "live",
+        ids=tuple(mid for record in records.values() for mid in record.ids),
+        efforts={mid: effs for record in records.values() for mid, effs in record.efforts.items()},
+        by_provider=records,
+    )
+    return combined, {"providers": updates} if updates != cached_providers else None
+
+
 def detect_adapters(config, adapters, *, ttl_hours=12, refresh=False, now=None, exclude_roots=(),
-                    overall_timeout=OVERALL_TIMEOUT_SECONDS):
+                    overall_timeout=OVERALL_TIMEOUT_SECONDS, providers=None, allow_cloud=False):
     """Detect available account models for `adapters` in parallel using registry.MODEL_LISTERS."""
     moment = now or datetime.now(UTC)
     cpath = cache_path(config)
@@ -332,6 +400,9 @@ def detect_adapters(config, adapters, *, ttl_hours=12, refresh=False, now=None, 
             return DetectionRecord(adapter=adapter, status="disabled", source="none",
                                    executable_found=None, detail="adapter_disabled"), None
         lister = registry.model_lister(adapter)
+        if adapter == "openai-api" and lister is not None:
+            return _detect_api(config, lister, detect_cache.get(adapter, {}), providers=providers,
+                               refresh=refresh, allow_cloud=allow_cloud, now=moment, ttl_hours=ttl_hours)
         executable, problem = _resolve_executable(config, adapter, exclude_roots)
         if lister is None:
             return DetectionRecord(adapter=adapter, status="alias", source="alias",
@@ -442,6 +513,15 @@ def _format_detection_section(catalog, records, claude_info, *, include_all):
             section[adapter] = {"status": "alias"}
             continue
         entry = {"status": record.status, "source": record.source}
+        if adapter == "openai-api" and record.by_provider:
+            entry["providers"] = {
+                name: _format_detection_section(catalog, {"openai-api": sub}, {}, include_all=include_all)["openai-api"]
+                for name, sub in record.by_provider.items()
+            }
+        if record.undispatchable:
+            entry["undispatchable_count"] = len(record.undispatchable)
+            if include_all:
+                entry["undispatchable"] = list(record.undispatchable)
         if record.fetched_at is not None:
             entry["fetched_at"] = record.fetched_at
         if record.status == "ok":
@@ -456,7 +536,7 @@ def _format_detection_section(catalog, records, claude_info, *, include_all):
     return section
 
 
-def _format_models_section(catalog, records, claude_info, *, max_effort):
+def _format_models_section(catalog, records, claude_info, *, max_effort, config=None):
     if catalog is None:
         return []
     entries = []
@@ -483,6 +563,24 @@ def _format_models_section(catalog, records, claude_info, *, max_effort):
         route_entries = []
         for route in model.routes:
             record = records.get(route.adapter)
+            if route.adapter == "openai-api":
+                from .adapters.api_providers import route_providers
+                providers = route_providers(config, route)
+                for provider in providers:
+                    target = f"{provider.name}:{route.id_template}"
+                    effs = tuple(e for e in effective_efforts(model, route, max_effort=max_effort)
+                                 if e in provider.allowed_efforts())
+                    if record is None or record.status == "disabled":
+                        effs = ()
+                    elif record.by_provider.get(provider.name) is not None:
+                        effs = tuple(e for e in effs if record.route_model_status(
+                            route, e, config=config, provider=provider.name) != "missing")
+                    route_entries.append({"adapter": route.adapter, "provider": provider.name,
+                                          "available": bool(effs), "ids": [target] if effs else [],
+                                          "efforts": list(effs)})
+                if not providers:
+                    route_entries.append({"adapter": route.adapter, "available": False, "ids": [], "efforts": []})
+                continue
             if route.adapter == "claude-print":
                 effs = effective_efforts(model, route, max_effort=max_effort)
                 avail = claude_info.get("login") == "ok" and bool(effs)
@@ -676,7 +774,7 @@ def models_report(config, *, refresh=False, include_all=False, repo_catalog_path
     cpath = cache_path(config)
     cached_cli_versions = read_routing_cache(cpath).get("cli_versions", {}) if tested_cli else {}
 
-    adapters = list(DEFAULT_INSPECT_ADAPTERS)
+    adapters = list(dict.fromkeys((*DEFAULT_INSPECT_ADAPTERS, *registry.MODEL_LISTERS)))
     target_pools = ["chatgpt", "claude", "agy:gemini", "agy:claude"]
     if catalog is not None:
         for model in catalog.models:
@@ -685,6 +783,8 @@ def models_report(config, *, refresh=False, include_all=False, repo_catalog_path
                     adapters.append(route.adapter)
                 if route.quota not in target_pools:
                     target_pools.append(route.quota)
+    target_pools = [p for p in target_pools if not p.startswith("local:")
+                    and (not p.startswith("api:") or adapter_enabled(config, "openai-api"))]
 
     lister_adapters = [a for a in adapters if a != "claude-print"]
     tasks = {}
@@ -791,5 +891,5 @@ def models_report(config, *, refresh=False, include_all=False, repo_catalog_path
         "cli_versions": cli_versions,
         "detection": _format_detection_section(catalog, ordered_records, claude_info, include_all=include_all),
         "quota": {pool_name: state.to_dict() for pool_name, state in quota_states.items()},
-        "models": _format_models_section(catalog, ordered_records, claude_info, max_effort=max_effort),
+        "models": _format_models_section(catalog, ordered_records, claude_info, max_effort=max_effort, config=config),
     }

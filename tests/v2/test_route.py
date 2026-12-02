@@ -69,6 +69,227 @@ class WorkspaceSupportAndPreflightSplitTests(unittest.TestCase):
             self.assertEqual(full["adapter_executable_found"], checked.executable_found)
 
 
+class ApiRouteTests(unittest.TestCase):
+    def setUp(self):
+        self.env = RouteTests()
+        self.env.setUp()
+        self.addCleanup(self.env.doCleanups)
+        text = self.env.cfg_path.read_text(encoding="utf-8").replace(
+            "[adapters]\n", '[adapters]\nenabled = ["agy-print", "openai-api"]\n')
+        self.env.cfg_path.write_text(text + '''
+[api.providers.zstudio]
+kind = "lmstudio"
+base_url = "http://127.0.0.1:1234/v1"
+[api.providers.astudio]
+kind = "lmstudio"
+base_url = "http://127.0.0.1:1235/v1"
+[api.providers.ollama]
+kind = "ollama"
+base_url = "http://127.0.0.1:11434/v1"
+''', encoding="utf-8")
+        self.calls = []
+        self.failed = set()
+        self.ids = {"astudio": ["qwen:7b"], "zstudio": ["qwen:7b"], "ollama": ["other"]}
+
+    def request(self, provider, method, path, **kwargs):
+        from mah.adapters.api_transport import TransportResult
+        self.calls.append((provider.name, method, path))
+        failed = provider.name in self.failed
+        return TransportResult(
+            stage="connect" if failed else "done", termination="not_started" if failed else "exited",
+            launch_error="request_not_sent" if failed else None, http_status=None if failed else 200,
+            headers={}, body=json.dumps({"data": [{"id": mid} for mid in self.ids[provider.name]]}).encode(),
+            response_too_large=False, redacted=False,
+            error_detail={"errno": 10061, "winerror": 10061} if failed else None, wall_milliseconds=1,
+        )
+
+    def run_route(self, **kwargs):
+        args = dict(task="review", level="standard", mode="bundle", controller="other",
+                    repo_catalog_path=FIXTURES / "api-local.toml")
+        args.update(kwargs)
+        with patch("mah.adapters.api_transport.execute_request", side_effect=self.request):
+            result = self.env._run_route(**args)
+        self.assertIsNone(result["fallback"], result)
+        return result
+
+    def test_api_three_paths_expand_and_select_first_provider(self):
+        result = self.run_route(verbose=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["recommended"]["model"], "astudio:qwen:7b")
+        self.assertEqual(result["alternate"]["model"], "ollama:other")
+        self.assertIsNone(result["recommended"]["billing_notice"])
+        self.assertIsNone(result["alternate"]["billing_notice"])
+        self.assertEqual(result["provider_selection"]["lmstudio"]["names"], ["astudio", "zstudio"])
+        self.assertNotIn("zstudio", [c[0] for c in self.calls])
+        for card in ("low", "high"):
+            result = self.run_route(override="local-qwen", card_effort=card)
+            self.assertEqual((result["recommended"]["model"], result["recommended"]["effort"]),
+                             ("astudio:qwen:7b", "medium"))
+            result = self.run_route(override="astudio:qwen:7b", adapter="openai-api", card_effort=card)
+            self.assertEqual(result["recommended"]["effort"], "medium")
+        # Explicit full IDs preserve the selected non-first provider.
+        self.assertEqual(self.run_route(override="zstudio:qwen:7b", adapter="openai-api")
+                         ["recommended"]["model"], "zstudio:qwen:7b")
+        self.ids["astudio"].append("unclassified")
+        result = self.run_route(override="astudio:unclassified", adapter="openai-api", card_effort="high")
+        self.assertEqual((result["recommended"]["model"], result["recommended"]["effort"],
+                          result["recommended"]["billing"]), ("astudio:unclassified", "medium", "local"))
+
+    def test_api_provider_failures_and_missing_are_isolated(self):
+        self.failed.add("astudio")
+        result = self.run_route(verbose=True)
+        self.assertEqual(result["recommended"]["model"], "ollama:other")
+        self.assertFalse(self.run_route(override="local-qwen")["card"])
+        self.assertFalse(self.run_route(override="astudio:unclassified", adapter="openai-api")["card"])
+        text = self.env.cfg_path.read_text(encoding="utf-8")
+        self.env.cfg_path.write_text(text[:text.index("[api.providers.zstudio]")], encoding="utf-8")
+        result = self.run_route(verbose=True)
+        self.assertFalse(result["card"])
+        self.assertTrue(any(s["reason"] == "provider_missing:lmstudio" for s in result["skipped"]))
+        missing_alias = self.run_route(override="local-qwen", verbose=True)
+        self.assertFalse(missing_alias["card"])
+        self.assertTrue(any(s["reason"] == "provider_missing:lmstudio" for s in missing_alias["skipped"]))
+
+    def test_api_single_provider_reasoning_effort_and_targeted_detection(self):
+        text = self.env.cfg_path.read_text(encoding="utf-8")
+        begin = text.index("[api.providers.zstudio]")
+        end = text.index("[api.providers.astudio]")
+        text = text[:begin] + text[end:]
+        text = text.replace('[api.providers.astudio]\n', '[api.providers.astudio]\nreasoning_effort = true\n')
+        self.env.cfg_path.write_text(text, encoding="utf-8")
+        self.assertEqual(self.run_route()["recommended"]["model"], "astudio:qwen:7b")
+        self.ids["astudio"].append("new")
+        self.calls.clear()
+        result = self.run_route(override="astudio:new", card_effort="high")
+        self.assertEqual(result["recommended"]["effort"], "high")
+        self.assertEqual({name for name, _method, _path in self.calls}, {"astudio"})
+        # A full prefixed ID may be entered with case-insensitive catalog matching.
+        self.assertEqual(self.run_route(override="ASTUDIO:QWEN:7B")["recommended"]["model"], "astudio:qwen:7b")
+
+    def test_api_rule6_uses_runtime_billing_and_note(self):
+        from mah.catalog import CellSpec, PickSpec, load_repo_catalog
+        catalog = load_repo_catalog(FIXTURES / "api-local.toml")
+        subscription = load_repo_catalog().model_by_key("gemini-4-neon")
+        # Deliberately bypass parsing to distinguish runtime billing from catalog billing.
+        # The parser independently rejects API subscription metadata.
+        qwen = replace(catalog.models[0], billing="subscription")
+        picks = (PickSpec("qwen", "medium"), PickSpec(subscription.key, "medium"))
+        catalog = replace(catalog, models=(qwen, subscription), cells=(CellSpec("review", "standard", picks),), option3={})
+        with patch("mah.route.load_catalog", return_value=(catalog, [])):
+            result = self.run_route()
+        self.assertEqual(result["recommended"]["adapter"], "agy-print")
+        self.assertIsNone(result["recommended"]["billing_notice"])
+        self.failed.clear()
+        with patch("mah.route.load_catalog", return_value=(replace(catalog, cells=(
+                CellSpec("review", "standard", (PickSpec("qwen", "medium"),)),)), [])):
+            result = self.run_route()
+        self.assertEqual(result["recommended"]["billing"], "local")
+        self.assertEqual(result["note_data"]["kind"], "non_subscription")
+
+    def test_api_route_secret_never_in_output_or_cache(self):
+        import os
+        secret = "sk-route-private-offline-123"
+        text = self.env.cfg_path.read_text(encoding="utf-8").replace(
+            '[api.providers.astudio]\n', '[api.providers.astudio]\napi_key_env = "TEST_ROUTE_KEY"\n')
+        self.env.cfg_path.write_text(text, encoding="utf-8")
+        self.ids["astudio"].append(secret)
+        with patch.dict(os.environ, {"TEST_ROUTE_KEY": secret}):
+            result = self.run_route(verbose=True)
+        self.assertNotIn(secret, json.dumps(result))
+        for path in self.env.root.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(secret.encode(), path.read_bytes())
+
+    def test_api_effort_rejection_matches_prepare_invocation_rule(self):
+        from mah.adapters.openai_api import OpenAIApiAdapter
+        from mah.ledger import LedgerError
+        cfg = load_config(self.env.cfg_path)
+        provider = cfg.values["api"]["providers"]["astudio"]
+        # prepare_invocation validates effort before reading task/bundle metadata.
+        adapter = OpenAIApiAdapter.from_config(None, cfg)
+        for effort in ("low", "high", "xhigh", "max", "ultra"):
+            self.assertNotIn(effort, provider.allowed_efforts())
+            result = self.run_route(override="astudio:unclassified", adapter="openai-api", effort=effort)
+            self.assertFalse(result["card"], result)
+            with self.assertRaises(LedgerError):
+                adapter.prepare_invocation(run_id="test", repo_root=self.env.repo, template="review",
+                                           model="astudio:unclassified", effort=effort, task=b"test",
+                                           workspace=None, worktree_root=self.env.root, timeout_s=900, requirements={})
+
+    def test_api_route_effort_is_accepted_by_prepare_invocation(self):
+        from mah.adapters.openai_api import OpenAIApiAdapter
+        from types import SimpleNamespace
+        workspace = self.env.root / "worker"
+        workspace.mkdir()
+        manager = SimpleNamespace(_directory=lambda run_id: self.env.root / "state" / run_id,
+                                  max_summary_chars=2000)
+        for reasoning in (False, True):
+            text = self.env.cfg_path.read_text(encoding="utf-8")
+            if reasoning:
+                self.env.cfg_path.write_text(text.replace('[api.providers.astudio]\n',
+                    '[api.providers.astudio]\nreasoning_effort = true\n'), encoding="utf-8")
+            self.ids["astudio"].append("new")
+            recommendation = self.run_route(override="astudio:new", adapter="openai-api", card_effort="high")["recommended"]
+            adapter = OpenAIApiAdapter.from_config(manager, load_config(self.env.cfg_path))
+            # Bundle validation has its own tests; exercise the real effort gate and request builder here.
+            with patch("mah.adapters.openai_api.bundle_manifest", return_value=({"version": 2}, "0" * 64)), \
+                    patch.object(adapter, "_bundle_directory"):
+                plan = adapter.prepare_invocation(run_id="api-" + "a" * 32, repo_root=self.env.repo,
+                    template="review", model=recommendation["model"], effort=recommendation["effort"], task=b"test",
+                    workspace=workspace, worktree_root=self.env.root, timeout_s=900, requirements={})
+            body = json.loads(plan.request_bytes)
+            self.assertEqual(body["model"], "new")
+            self.assertEqual(body.get("reasoning_effort"), "high" if reasoning else None)
+
+    def test_api_local_pools_never_query_quota(self):
+        from mah.route import POOL_LABELS, _parallel_probe
+        with patch("mah.route.get_quota_states", side_effect=AssertionError("local quota queried")):
+            _parallel_probe(load_config(self.env.cfg_path), None, [], ["local:lmstudio", "local:ollama"],
+                            repo_root=self.env.repo, refresh=False, now=self.env.now)
+        self.assertTrue(self.run_route()["card"])
+        self.assertEqual(POOL_LABELS["local:lmstudio"], "本機 LM Studio")
+        self.assertEqual(POOL_LABELS["local:ollama"], "本機 Ollama")
+
+    def test_api_runtime_billing_notice_and_mismatch_for_both_options(self):
+        real_common = common_checks
+
+        def fake_common(*args):
+            report = real_common(*args)
+            providers = report.config.values["api"]["providers"]
+            for name, provider in list(providers.items()):
+                providers[name] = replace(provider, local=False)
+            return report
+
+        with patch("mah.route.common_checks", side_effect=fake_common):
+            result = self.run_route()
+            alias = self.run_route(override="local-qwen")
+            self.ids["astudio"].append("new")
+            raw = self.run_route(override="astudio:new", adapter="openai-api")
+        for candidate in (result["recommended"], result["alternate"], alias["recommended"], raw["recommended"]):
+            self.assertEqual(candidate["billing"], "cloud_api")
+            self.assertEqual(candidate["billing_notice"], f'會使用你的 API 額度計費（{candidate["model"].split(":")[0]}）')
+        self.assertEqual(len(result["warnings"]), 2)
+
+    def test_api_disabled_override_and_default_snapshot_bytes(self):
+        self.env.cfg_path.write_text(self.env.cfg_path.read_text(encoding="utf-8").replace(
+            'enabled = ["agy-print", "openai-api"]', 'enabled = ["agy-print"]'), encoding="utf-8")
+        result = self.run_route(override="astudio:unclassified", adapter="openai-api")
+        self.assertFalse(result["card"])
+        self.assertTrue(any("未在本機設定啟用" in r for r in result["reasons"]))
+        self.assertEqual(self.calls, [])
+        # These snapshots were captured from main 7b0f6c9 before implementation.
+        baseline = json.loads((FIXTURES / "route-disabled-7b0f6c9.json").read_text(encoding="utf-8"))
+        original = RouteTests()
+        original.setUp()
+        self.addCleanup(original.doCleanups)
+        for case in baseline:
+            with self.subTest(args=case["args"]):
+                actual = original._run_route(**case["args"])
+                with redirect_stdout(io.StringIO()) as output:
+                    cli.output(actual)
+                self.assertEqual(output.getvalue().encode("utf-8"), case["stdout"].encode("utf-8"))
+
+
 class RouteTests(unittest.TestCase):
     def setUp(self):
         fixture = TemporaryDirectory(prefix="mah-route-")
