@@ -333,6 +333,35 @@ class DetectionCacheAndModelsReportTests(unittest.TestCase):
         self.assertEqual(records["agy-print"].status, "ok")
         self.assertEqual(records["agy-print"].ids, ("gemini-4-neon-high",))
 
+    def test_models_report_survives_os_level_cache_write_failure_without_retrying(self):
+        real_open = os.open
+        attempts = []
+
+        def guarded(path, flags, mode=0o777, **kwargs):
+            if Path(path).name.startswith("routing_cache.json."):
+                attempts.append(Path(path).name)
+                raise PermissionError(13, "sandbox denies the cache directory")
+            return real_open(path, flags, mode, **kwargs)
+
+        def fake_run(argv, **kwargs):
+            if argv[1:] == ["models"]:
+                return _completed(0, stdout=AGY_FIXTURE, stderr=b"Fetching available models...\n")
+            if argv[1:] == ["debug", "models"]:
+                return _completed(0, stdout=CODEX_FIXTURE)
+            raise AssertionError(f"unexpected subprocess: {argv}")
+
+        with (patch("mah.model_detect.subprocess.run", side_effect=fake_run),
+              patch("mah.model_detect.claude_login_reasons", return_value=[]),
+              patch("mah.atomic_io.os.open", side_effect=guarded)):
+            report = models_report(self.config)
+
+        self.assertEqual(report["detection"]["agy-print"]["status"], "ok")
+        self.assertEqual(report["detection"]["codex-exec"]["status"], "ok")
+        self.assertTrue(attempts)
+        # One failed attempt per write, never the 10,000 retries tempfile would make.
+        self.assertLess(len(attempts), 20)
+        self.assertFalse(cache_path(self.config).exists())
+
     def test_models_report_classifies_fixtures_and_respects_all_flag(self):
         def fake_run(argv, **kwargs):
             if argv[1:] == ["models"]:

@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -240,6 +241,22 @@ base_url = "http://127.0.0.1:11434/v1"
             body = json.loads(plan.request_bytes)
             self.assertEqual(body["model"], "new")
             self.assertEqual(body.get("reasoning_effort"), "high" if reasoning else None)
+
+    def test_route_survives_os_level_cache_write_failure(self):
+        real_open = os.open
+        attempts = []
+
+        def guarded(path, flags, mode=0o777, **kwargs):
+            if Path(path).name.startswith("routing_cache.json."):
+                attempts.append(Path(path).name)
+                raise PermissionError(13, "sandbox denies the cache directory")
+            return real_open(path, flags, mode, **kwargs)
+
+        with patch("mah.atomic_io.os.open", side_effect=guarded):
+            result = self.run_route()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["recommended"]["model"], "astudio:qwen:7b")
+        self.assertLess(len(attempts), 20)
 
     def test_api_local_pools_never_query_quota(self):
         from mah.route import POOL_LABELS, _parallel_probe

@@ -9,6 +9,8 @@ from .cli_common import _json
 
 PROVIDER_KINDS_4A = frozenset({"lmstudio", "ollama"})
 CLOUD_KINDS_4B = frozenset({"deepseek", "openrouter", "custom"})
+# Local servers answer with whatever model is loaded, so a different model name in the reply is a real swap.
+LOCAL_PROVIDER_KINDS = frozenset({"lmstudio", "ollama"})
 PROVIDER_KEYS = frozenset({
     "kind", "base_url", "api_key_env", "timeout_s", "max_output_tokens", "reasoning_effort", "structured_output",
 })

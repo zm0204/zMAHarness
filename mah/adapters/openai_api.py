@@ -20,6 +20,7 @@ from ..ledger import (
 from ..run_manager import _bytes, _publish, _read, _result_document, record_observation
 from ..verifier import _template_valid, requirements_for
 from .api_providers import (
+    LOCAL_PROVIDER_KINDS,
     ApiProviderConfig,
     check_api_key_env,
     is_model_not_found_404,
@@ -221,6 +222,31 @@ def normalize_response(run_id: str, raw: bytes) -> dict:
         "reasoning_field_present": reasoning_present,
         "envelope": data,
     }
+
+
+def model_match(model_requested: str | None, model_observed: str | None) -> str:
+    """Compare the approved model with the one the server reports: match, mismatch or unknown.
+
+    `model_requested` is `<provider>:<id>`; only the first colon separates the provider, because ids such as
+    Ollama's `llama3:8b` contain colons. Case is ignored. A missing observed model never counts as a mismatch.
+    """
+    if not isinstance(model_observed, str) or not model_observed.strip() or model_observed == "unknown":
+        return "unknown"
+    if not isinstance(model_requested, str) or not model_requested:
+        return "unknown"
+    raw_id = model_requested.split(":", 1)[1] if ":" in model_requested else model_requested
+    return "match" if raw_id.strip().casefold() == model_observed.strip().casefold() else "mismatch"
+
+
+def _receipt_predates_model_match(previous: bytes | None) -> bool:
+    """Receipts sealed before `model_match` existed must replay byte for byte, so they keep their old shape."""
+    if previous is None:
+        return False
+    try:
+        observation = _json(previous).get("observation")
+    except (ValueError, RecursionError, AttributeError):
+        return False
+    return isinstance(observation, dict) and "model_match" not in observation
 
 
 def capture_matches(directory: Path, run, result_sha256: str) -> bool:
@@ -774,6 +800,10 @@ class OpenAIApiAdapter:
         if not isinstance(message, dict):
             return "FAILED", "api_error_in_body", None
 
+        # Local servers fall back to whatever model is loaded; cloud kinds only record the comparison (4b decides).
+        if provider_kind in LOCAL_PROVIDER_KINDS and (observed or {}).get("model_match") == "mismatch":
+            return "FAILED", "model_mismatch", None
+
         finish_reason = _text(choice0.get("finish_reason"))
         tool_calls = message.get("tool_calls")
         function_call = message.get("function_call")
@@ -862,6 +892,8 @@ class OpenAIApiAdapter:
                 previous = _read(receipt_path)
             except FileNotFoundError:
                 previous = None
+            if not _receipt_predates_model_match(previous):
+                observed["model_match"] = model_match(run["model_requested"], observed["model_observed"])
             terminal = run["state"] in TERMINAL_STATES
             if terminal and previous is None:
                 raise LedgerError(20, "Terminal API run has no original capture")

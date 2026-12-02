@@ -157,7 +157,7 @@ Worker 回傳 5 項 `minor` 發現，主控逐一回到 `mah/adapters/base.py` �
   - `model_observed = "qwen/qwen3-8b"`，`conversation_id = "api:api-91b1e8f761844896abe0fa4462f1f50f"`。
 - `json_schema_strict` 是否抑制思考：**沒有**。仍產生 1,047 個思考 token；`<think>` 沒有進 `content`，是因為 LM Studio 把思考內容拆到 `reasoning_content`。拆分是否受 LM Studio 的推理解析設定影響，本次未測，也沒有測關閉思考的請求參數。
 - Worker 的 3 項 `major` 發現，主控回原始檔核對後全部不成立：第 107 行超過檔案總長 92 行；第 30 行與第 42 行是註解（`user_configurable` 在第 20 行、`run_id_prefix` 在第 40 行），並非所述缺陷；`prepare_invocation` 的 `requirements` 在 `Protocol` 簽名（L62）中，不屬於驗證邏輯。這是模型品質問題，不是 harness 問題。
-- 依指示不重試。這個 Run 目前仍是 `COLLECTING`、`acceptance_status = PENDING`，尚未執行 `verify`，也未採納或拒絕；在處理前，後續派工會被結束碼 13 擋住。
+- 依指示不重試。收尾：主控以 3 項發現都已回原始檔核對的證據檔執行 `verify`（`verified`，`reviewed_findings = 3`），再以 `reject-result` 記錄拒絕。Run 最終為 `SUCCEEDED`／`result_verified`，`acceptance_status = REJECTED`，沒有採納任何發現。
 - 額外的手動探測（不經 `mah`，沒有 Run 與帳本變動）：對伺服器 `POST /v1/chat/completions` 送一個不存在的模型名（`max_tokens = 1`），見 V12。這次探測讓 LM Studio 多跑了 1 個 completion token。
 
 ## 驗收條件逐條結果
@@ -183,13 +183,13 @@ Worker 回傳 5 項 `minor` 發現，主控逐一回到 `mah/adapters/base.py` �
 - 附註：`7b0f6c9` 的 `doctor.ps1` 在 worktree 無法完整通過，因為 `zmaharness.pth` 指向主副本、worktree 沒有 `.local\settings.json`；這是環境因素，不影響模型與額度那一行。
 - 附註：「openai-api 未啟用，已略過 api.providers 設定」這條警告只出現在 `mah models`，這次的 `mah route` 與 Doctor 輸出裡沒有。
 
-## 沙盒內 `mah models --refresh --all` 不返回：既有問題，另開一批修
+## 沙盒內 `mah models --refresh --all` 不返回：既有問題，另開一批修（已修，待沙盒實測）
 
 - 現象：在 Codex 沙盒內，伺服器關閉時執行 `python -B -m mah models --refresh --all`，60 秒內沒有任何輸出，被監督程式終止（`phase4a-2`：60.018 秒；步驟 4 第一次曾超過 3 分鐘），設定的整體逾時上限是 25 秒。
 - 結論：**這是既有問題，不是 4a-2 引入**，不擋 4a-2。`main` 的 `7b0f6c9` 同樣重現（60.035 秒，stdout 為 0 位元組）。
 - 堆疊（`faulthandler`，30 秒時傾印）：主執行緒在 `model_detect.py:154` 的 `update_routing_cache` 等待 `_CACHE_LOCK`（由 `models_report:766` 呼叫）；偵測工作執行緒在 `detect_adapters:383 → update_routing_cache:157 → write_routing_cache:146 → atomic_io.atomic_write:11 → tempfile.NamedTemporaryFile → _mkstemp_inner:256 os.open`。也就是持有共用鎖時寫入快取，繞過了整體逾時。
 - 僅為推論：Python `tempfile` 在 Windows 遇到 `PermissionError` 會重試，可能與沙盒的寫入限制互動；未做獨立的權限迴圈實驗。
-- 處理：另開一批修，不在 4a-2 處理。證據見 smoke 暫存目錄的 `step14-main-comparison.json` 與 `step14-main-faulthandler.stderr.log`。
+- 處理：在同一分支的後續 commit 修正（`atomic_write` 改為自行產生隨機檔名、`os.open` 加 `O_EXCL` 只試一次，失敗立即拋出；路由快取寫入遇 `OSError` 本來就會略過）。離線測試已覆蓋，Codex 沙盒內的實測等 Codex 恢復後另外做，尚未驗證。證據見 smoke 暫存目錄的 `step14-main-comparison.json` 與 `step14-main-faulthandler.stderr.log`。
 
 ## V 系列待查證項目實際觀察
 
@@ -208,10 +208,10 @@ Worker 回傳 5 項 `minor` 發現，主控逐一回到 `mah/adapters/base.py` �
 
 ## 合併前建議
 
-1. **V12 的 404 比對器對 LM Studio 不會觸發**：打錯模型名時，LM Studio 會悄悄用目前載入的模型跑完。請確認 `verify` 或收據是否在請求模型與回應模型不一致時擋下（`model_observed` 目前只被記錄）；這只是 `grep` 的觀察，沒有驗證。
+1. **V12 的 404 比對器對 LM Studio 不會觸發**：打錯模型名時，LM Studio 會悄悄用目前載入的模型跑完。已在後續 commit 修正：`openai-api` 在 HTTP 200 後比對回應的 `model` 與核准模型（去掉 `<provider>:` 前綴、忽略大小寫）；本機 kind（`lmstudio`、`ollama`）不一致時判 `FAILED`／`model_mismatch`，不寫 `result.json` 與 `DONE`、不重試、Grant 不退回；雲端 kind 與缺 `model` 欄位只記錄。`api.capture.json` 的 `observation.model_match` 為 `match`、`mismatch` 或 `unknown`。
 2. **規格需要更新**：勘誤 1、2 要寫回 `spec-api-worker.md`；README 的「Worker 驗收狀態」只寫實際驗收到的 provider（LM Studio 的非思考型與思考型各一次）。
-3. **步驟 16 的 Run 還在 `COLLECTING`**：需要使用者決定是 `verify` 後 `reject-result`，還是 `resolve --mark-failed`；在那之前新的派工會被結束碼 13 擋住。
-4. **沙盒 hang**：既有問題，另開一批修（見上節）。
+3. **步驟 16 的 Run**：已 `verify` 並 `reject-result`，最終為 `SUCCEEDED`／`REJECTED`，不再擋後續派工。
+4. **沙盒 hang**：已在後續 commit 修正（見上節），Codex 沙盒內的實測等 Codex 恢復後另外做。
 5. **小項**：LM Studio 的 embedding 模型會出現在未分級清單；設定的 `max_output_tokens = 8192` 與這次載入的 context 8192 相同，本次沒出問題（prompt 1,742、completion 1,518），但較長的輸入可能超出。
 
 ## 去識別化（4a-2）
