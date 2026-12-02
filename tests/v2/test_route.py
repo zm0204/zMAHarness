@@ -544,6 +544,23 @@ picks = [
         self.assertEqual(res["fallback"], "defaults")
         self.assertEqual(res["reasons"], ["本機預設 gemini-3.8-flash-low 與主控同家族，不推薦"])
 
+    def test_defaults_fallback_handles_catalog_lookup_failure_after_routing_error(self):
+        catalog, _warnings = load_catalog()
+        with (patch("mah.route.load_catalog", return_value=(catalog, [])),
+              patch("mah.route.cached_cli_version_warnings", return_value=[]),
+              patch("mah.route._route_normal", side_effect=RuntimeError("routing failed")) as normal,
+              patch.object(type(catalog), "classify_adapter_id",
+                           side_effect=RuntimeError("catalog lookup failed")) as classify):
+            res = self._run_route(task="review", level="standard", mode="bundle", controller="gemini")
+        normal.assert_called_once()
+        classify.assert_called_once_with("agy-print", "gemini-3.8-flash-low")
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["card"])
+        self.assertIsNone(res["recommended"])
+        self.assertEqual(res["fallback"], "defaults")
+        self.assertEqual(res["reasons"], ["本機預設 gemini-3.8-flash-low 與主控同家族，不推薦"])
+        self.assertTrue(any("RuntimeError: routing failed" in w for w in res["warnings"]))
+
     def test_default_family_adapter_rules_do_not_guess_for_other_adapters(self):
         cases = [
             ("claude-print", "brand-new-99", "claude"),

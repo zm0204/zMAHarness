@@ -322,11 +322,15 @@ def _parallel_probe(config, catalog, adapters, pools, *, repo_root, refresh, now
 def _default_family(catalog, adapter, model_id):
     """Prefer catalog metadata, then infer only for the supported CLI adapters."""
     if catalog is not None:
-        _status, model, _effort, _route = catalog.classify_adapter_id(adapter, model_id)
-        if model is None:
-            model = catalog.model_by_key(model_id) or catalog.model_by_alias(model_id)
-        if model is not None:
-            return model.family
+        try:
+            _status, model, _effort, _route = catalog.classify_adapter_id(adapter, model_id)
+            if model is None:
+                model = catalog.model_by_key(model_id) or catalog.model_by_alias(model_id)
+            if model is not None:
+                return model.family
+        except Exception:
+            # A broken catalog must not break the defaults fallback itself.
+            pass
     if adapter == "claude-print":
         return "claude"
     if adapter == "codex-exec":
