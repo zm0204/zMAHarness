@@ -19,11 +19,11 @@ from mah import cli
 from mah.adapters import registry
 from mah.adapters.api_providers import ApiProviderConfig
 from mah.adapters.base import Adapter
-from mah.adapters.openai_api import OpenAIApiAdapter, capture_matches
+from mah.adapters.openai_api import ApiCapture, OpenAIApiAdapter, capture_matches, model_match, normalize_response
 from mah.context_bundle import HEADER, _entry, _json_bytes, prepare_bundle
 from mah.ledger import GrantLedger, LedgerError
 from mah.preflight import adapter_checks, preflight
-from mah.run_manager import RunManager
+from mah.run_manager import RunManager, _bytes
 from mah.verifier import VerificationEvidence, Verifier
 
 
@@ -207,7 +207,9 @@ class OpenAIApiAdapterTests(unittest.TestCase):
             "template_payload": {"findings": []},
         }
 
-    def install_chat_completion(self, *, status=200, result_override=None, envelope_override=None, raw_bytes=None):
+    def install_chat_completion(self, *, status=200, result_override=None, envelope_override=None, raw_bytes=None,
+                                observed_model=None):
+        """`observed_model`: None echoes the requested model, False omits the field, a string is sent verbatim."""
         def handle(req, body):
             if raw_bytes is not None:
                 req.send_response(status)
@@ -227,7 +229,7 @@ class OpenAIApiAdapterTests(unittest.TestCase):
             envelope = {
                 "id": "chatcmpl-fixed-123",
                 "object": "chat.completion",
-                "model": req_json["model"] + "-observed",
+                "model": req_json["model"] if observed_model is None else observed_model,
                 "choices": [
                     {
                         "index": 0,
@@ -242,6 +244,8 @@ class OpenAIApiAdapterTests(unittest.TestCase):
                 ],
                 "usage": {"prompt_tokens": 42, "completion_tokens": 18, "total_tokens": 60},
             }
+            if observed_model is False:
+                del envelope["model"]
             if envelope_override:
                 envelope.update(envelope_override)
             self.server.send_json(req, status, envelope, extra_headers={"Set-Cookie": "secret=1", "X-Request-Id": "r-1"})
@@ -399,7 +403,8 @@ class OpenAIApiAdapterTests(unittest.TestCase):
                 self.assertIsNone(run_row["exit_code"])
                 self.assertIsNone(run_row["cli_version"])
                 self.assertEqual(run_row["conversation_id"], f"api:{run_id}")
-                self.assertTrue(run_row["model_observed"].endswith("-observed"))
+                self.assertEqual(run_row["model_observed"], model_id.split(":", 1)[1])
+                self.assertEqual(view["api_capture"]["observation"]["model_match"], "match")
 
                 directory = self.manager._directory(run_id)
                 for filename in (
@@ -802,7 +807,7 @@ class OpenAIApiAdapterTests(unittest.TestCase):
             res_obj = self.valid_result_dict(r_id)
             self.server.send_json(req, 200, {
                 "id": "chatcmpl-empty-tools",
-                "model": "qwen-observed",
+                "model": "qwen2.5-7b-instruct",
                 "choices": [{
                     "index": 0,
                     "message": {
@@ -937,6 +942,138 @@ class OpenAIApiAdapterTests(unittest.TestCase):
             code = cli.main(["--config", str(cfg_path), "resolve", run_ok, "--mark-failed", "--reason", "tampered receipt"])
         self.assertEqual(code, 0)
         self.assertEqual(self.ledger.get_run(run_ok)["state"], "FAILED")
+
+    def dispatch_once(self, model="lmstudio:qwen2.5-7b-instruct"):
+        _, _, grant_id, ws = self.make_grant(model=model)
+        run_id = f"api-{uuid4().hex}"
+        view = self.manager.dispatch(
+            self.adapter, grant_id=grant_id, run_id=run_id, repo_root=self.repo, template="review",
+            model=model, effort="medium", task=self.bundle_task, workspace=ws,
+            worktree_root=self.worktrees, timeout_s=900,
+        )
+        return grant_id, run_id, view
+
+    def test_model_mismatch_on_local_kinds_fails_without_result_and_keeps_grant_spent(self):
+        for model, swapped in (
+            ("lmstudio:qwen2.5-7b-instruct", "some-other-model"),
+            ("ollama:llama3:8b", "llama3:70b"),
+        ):
+            with self.subTest(model=model):
+                self.install_chat_completion(observed_model=swapped)
+                before = len(self.server.requests)
+                grant_id, run_id, view = self.dispatch_once(model)
+                self.assertEqual((view["state"], view["state_reason"]), ("FAILED", "model_mismatch"))
+                observation = view["api_capture"]["observation"]
+                self.assertEqual(observation["model_match"], "mismatch")
+                self.assertEqual(observation["model_observed"], swapped)
+                self.assertIsNone(view["api_capture"]["result_sha256"])
+                directory = self.manager._directory(run_id)
+                self.assertFalse((directory / "result.json").exists())
+                self.assertFalse((directory / "DONE").exists())
+                self.assertEqual(len(self.server.requests) - before, 1)
+                grant = self.ledger.get_grant(grant_id)
+                self.assertEqual(grant["used_dispatches"], 1)
+                self.assertNotEqual(grant["status"], "CLOSED")
+
+                # Replaying the sealed receipt neither resends the request nor changes the outcome.
+                receipt = (directory / "api.capture.json").read_bytes()
+                again = self.adapter.collect_saved(run_id)
+                self.assertEqual((again["state"], again["state_reason"]), ("FAILED", "model_mismatch"))
+                self.assertEqual((directory / "api.capture.json").read_bytes(), receipt)
+                self.assertEqual(len(self.server.requests) - before, 1)
+
+    def test_model_match_ignores_case_and_strips_only_the_provider_prefix(self):
+        for model, echoed in (
+            ("lmstudio:qwen2.5-7b-instruct", "QWEN2.5-7B-Instruct"),
+            ("ollama:llama3:8b", "LLAMA3:8B"),
+        ):
+            with self.subTest(model=model):
+                self.install_chat_completion(observed_model=echoed)
+                _, run_id, view = self.dispatch_once(model)
+                self.assertEqual((view["state"], view["state_reason"]), ("COLLECTING", "structured_result_collected"))
+                self.assertEqual(view["api_capture"]["observation"]["model_match"], "match")
+                directory = self.manager._directory(run_id)
+                receipt = (directory / "api.capture.json").read_bytes()
+                before = len(self.server.requests)
+                self.assertEqual(self.adapter.collect_saved(run_id)["state"], "COLLECTING")
+                self.assertEqual((directory / "api.capture.json").read_bytes(), receipt)
+                self.assertEqual(len(self.server.requests), before)
+                self.manager.resolve(run_id, action="mark_failed", reason="next subcase")
+
+        # The provider prefix is not part of the server's id: echoing it back is a different model name.
+        self.install_chat_completion(observed_model="lmstudio:qwen2.5-7b-instruct")
+        _, _, view = self.dispatch_once("lmstudio:qwen2.5-7b-instruct")
+        self.assertEqual((view["state"], view["state_reason"]), ("FAILED", "model_mismatch"))
+
+    def test_missing_or_blank_model_field_is_collected_and_recorded_as_unknown(self):
+        for observed in (False, "", "   "):
+            with self.subTest(observed=observed):
+                self.install_chat_completion(observed_model=observed)
+                _, run_id, view = self.dispatch_once()
+                self.assertEqual((view["state"], view["state_reason"]), ("COLLECTING", "structured_result_collected"))
+                observation = view["api_capture"]["observation"]
+                self.assertEqual((observation["model_observed"], observation["model_match"]), ("unknown", "unknown"))
+                self.assertTrue((self.manager._directory(run_id) / "result.json").exists())
+                self.manager.resolve(run_id, action="mark_failed", reason="next subcase")
+
+    def test_cloud_kind_mismatch_is_only_recorded(self):
+        run_id = f"api-{uuid4().hex}"
+        body = json.dumps({
+            "id": "chatcmpl-cloud",
+            "model": "deepseek-chat-2026-01-01",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": json.dumps(self.valid_result_dict(run_id))},
+                "finish_reason": "stop",
+            }],
+        }).encode("utf-8")
+        capture = ApiCapture(
+            run_id=run_id, task_sha256="0" * 64, invocation_sha256="1" * 64, request_sha256="2" * 64,
+            response_body=body, stage="done", http_status=200, headers={}, workspace_changed=False,
+        )
+        observed = normalize_response(run_id, body)
+        observed["model_match"] = model_match("deepseek:deepseek-chat", observed["model_observed"])
+        self.assertEqual(observed["model_match"], "mismatch")
+        run = {"run_id": run_id, "template": "review", "model_requested": "deepseek:deepseek-chat"}
+        state, reason, result = self.adapter._classify(capture, observed, run, "deepseek")
+        self.assertEqual((state, reason), ("COLLECTING", "structured_result_collected"))
+        self.assertIsNotNone(result)
+        state, reason, result = self.adapter._classify(capture, observed, run, "lmstudio")
+        self.assertEqual((state, reason, result), ("FAILED", "model_mismatch", None))
+
+    def test_model_match_function_cases(self):
+        for requested, observed, expected in (
+            ("lmstudio:qwen/qwen3-8b", "qwen/qwen3-8b", "match"),
+            ("lmstudio:qwen/qwen3-8b", "Qwen/Qwen3-8B", "match"),
+            ("ollama:llama3:8b", "llama3:8b", "match"),
+            ("ollama:llama3:8b", "llama3", "mismatch"),
+            ("lmstudio:a", "unknown", "unknown"),
+            ("lmstudio:a", "", "unknown"),
+            ("lmstudio:a", None, "unknown"),
+        ):
+            with self.subTest(requested=requested, observed=observed):
+                self.assertEqual(model_match(requested, observed), expected)
+
+    def test_receipts_sealed_before_model_match_still_replay_unchanged(self):
+        self.install_chat_completion()
+        _, run_id, view = self.dispatch_once()
+        self.assertEqual(view["state"], "COLLECTING")
+        directory = self.manager._directory(run_id)
+        receipt = json.loads((directory / "api.capture.json").read_text(encoding="utf-8"))
+        del receipt["observation"]["model_match"]
+        receipt.pop("events_sha256")
+        journal = _bytes({"type": "worker_exit", **receipt, "run_id": run_id}) + b"\n"
+        receipt["events_sha256"] = sha256(journal).hexdigest()
+        legacy = _bytes(receipt)
+        (directory / "api.capture.json").write_bytes(legacy)
+        (directory / "events.jsonl").write_bytes(journal)
+
+        before = len(self.server.requests)
+        again = self.adapter.collect_saved(run_id)
+        self.assertEqual((again["state"], again["state_reason"]), ("COLLECTING", "structured_result_collected"))
+        self.assertNotIn("model_match", again["api_capture"]["observation"])
+        self.assertEqual((directory / "api.capture.json").read_bytes(), legacy)
+        self.assertEqual(len(self.server.requests), before)
 
 
 if __name__ == "__main__":
