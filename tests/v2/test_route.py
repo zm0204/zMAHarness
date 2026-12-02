@@ -1,4 +1,5 @@
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 import io
@@ -12,12 +13,13 @@ from unittest.mock import patch
 from mah import cli
 from mah.adapters import registry
 from mah.adapters.base import AdapterPolicy
+from mah.catalog import load_catalog
 from mah.config import load_config
 from mah.ledger import GrantLedger
 from mah.model_detect import DetectionRecord, ListResult
 from mah.preflight import adapter_checks, common_checks, preflight
 from mah.quota import QuotaState, QuotaWindow
-from mah.route import route
+from mah.route import _default_family, route
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "model_catalog"
 AGY_FIXTURE = (FIXTURES / "agy-1.5.12-models-redacted.txt").read_bytes()
@@ -137,6 +139,24 @@ class RouteTests(unittest.TestCase):
         )
         with patches[0], patches[1], patches[2], patches[3], patches[4]:
             return route(self.repo, config_path=self.cfg_path, now=self.now, **kwargs)
+
+    def _run_defaults_fallback(self, kind, *, catalog=None, **kwargs):
+        if catalog is None:
+            catalog, _warnings = load_catalog()
+        if kind == "no_catalog":
+            catalog = None
+        elif kind == "missing_cell":
+            catalog = replace(catalog, cells=())
+        error = RuntimeError("boom after catalog load") if kind == "exception" else None
+        with (patch("mah.route.load_catalog", return_value=(catalog, [])),
+              patch("mah.route.cached_cli_version_warnings", return_value=[], side_effect=error)):
+            result = self._run_route(task="review", level="standard", mode="bundle", **kwargs)
+        self.assertEqual(result["fallback"], "defaults")
+        if kind == "missing_cell":
+            self.assertIn("目錄缺少 review.standard 規則，已退回預設", result["warnings"])
+        elif kind == "exception":
+            self.assertTrue(any("RuntimeError: boom after catalog load" in w for w in result["warnings"]))
+        return result
 
     def test_golden_table_every_row(self):
         # Spec §2.5 golden table (all controller × task × level × mode rows).
@@ -442,6 +462,7 @@ picks = [
         self.assertEqual(res["fallback"], "defaults")
         self.assertEqual(res["recommended"]["adapter"], "agy-print")
         self.assertEqual(res["recommended"]["model"], "gemini-3.8-flash-low")
+        self.assertEqual(res["recommended"]["family"], "gemini")
         self.assertIsNone(res["alternate"])
 
         with (patch("mah.preflight.git_toplevel", return_value=(str(self.repo), None)),
@@ -451,7 +472,110 @@ picks = [
                             controller="codex", config_path=self.cfg_path, now=self.now)
         self.assertTrue(crashed["ok"] and crashed["card"])
         self.assertEqual(crashed["fallback"], "defaults")
+        self.assertEqual(crashed["recommended"]["family"], "gemini")
         self.assertTrue(crashed["warnings"])
+
+    def test_defaults_fallback_excludes_same_family_and_other_allows_it(self):
+        for kind in ("no_catalog", "missing_cell", "exception"):
+            for controller in ("gemini", "other"):
+                with self.subTest(fallback=kind, controller=controller):
+                    res = self._run_defaults_fallback(kind, controller=controller)
+                    if controller == "gemini":
+                        self.assertFalse(res["ok"])
+                        self.assertFalse(res["card"])
+                        self.assertIsNone(res["recommended"])
+                        self.assertEqual(res["reasons"], [
+                            "本機預設 gemini-3.8-flash-low 與主控同家族，不推薦",
+                        ])
+                    else:
+                        self.assertTrue(res["ok"] and res["card"])
+                        self.assertEqual(res["reasons"], [])
+                        self.assertEqual(res["recommended"]["family"], "gemini")
+
+    def test_defaults_fallback_allows_different_family(self):
+        with self.cfg_path.open("a", encoding="utf-8") as settings:
+            settings.write('\n[defaults.review]\nadapter = "claude-print"\nmodel = "sonnet"\neffort = "low"\n')
+        for kind in ("no_catalog", "missing_cell", "exception"):
+            with self.subTest(fallback=kind):
+                res = self._run_defaults_fallback(kind, controller="gemini")
+                self.assertTrue(res["ok"] and res["card"])
+                self.assertEqual(res["recommended"]["model"], "sonnet")
+                self.assertEqual(res["recommended"]["family"], "claude")
+
+    def test_defaults_fallback_unknown_family_warns_unless_controller_is_other(self):
+        with self.cfg_path.open("a", encoding="utf-8") as settings:
+            settings.write('\n[defaults.review]\nadapter = "agy-print"\nmodel = "brand-new-99"\neffort = "low"\n')
+        warning = "無法確認本機預設模型的家族，未套用同家族排除"
+        for kind in ("no_catalog", "missing_cell", "exception"):
+            for controller in ("gemini", "other"):
+                with self.subTest(fallback=kind, controller=controller):
+                    res = self._run_defaults_fallback(kind, controller=controller)
+                    self.assertTrue(res["ok"] and res["card"])
+                    self.assertEqual(res["recommended"]["model"], "brand-new-99")
+                    self.assertIsNone(res["recommended"]["family"])
+                    if controller == "other":
+                        self.assertNotIn(warning, res["warnings"])
+                    else:
+                        self.assertIn(warning, res["warnings"])
+
+    def test_defaults_fallback_uses_catalog_family_even_after_unexpected_exception(self):
+        catalog, _warnings = load_catalog()
+        catalog = replace(catalog, models=tuple(
+            replace(model, family="claude") if model.key == "gemini-3.8-flash" else model
+            for model in catalog.models
+        ))
+        for kind in ("missing_cell", "exception"):
+            for controller in ("gemini", "claude"):
+                with self.subTest(fallback=kind, controller=controller):
+                    res = self._run_defaults_fallback(kind, catalog=catalog, controller=controller)
+                    if controller == "gemini":
+                        self.assertTrue(res["ok"] and res["card"])
+                        self.assertEqual(res["recommended"]["family"], "claude")
+                    else:
+                        self.assertFalse(res["ok"])
+                        self.assertFalse(res["card"])
+                        self.assertIn("與主控同家族，不推薦", res["reasons"][0])
+
+    def test_defaults_fallback_excludes_same_family_when_catalog_loading_raises(self):
+        with patch("mah.route.load_catalog", side_effect=RuntimeError("boom")):
+            res = self._run_route(task="review", level="standard", mode="bundle", controller="gemini")
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["card"])
+        self.assertEqual(res["fallback"], "defaults")
+        self.assertEqual(res["reasons"], ["本機預設 gemini-3.8-flash-low 與主控同家族，不推薦"])
+
+    def test_default_family_adapter_rules_do_not_guess_for_other_adapters(self):
+        cases = [
+            ("claude-print", "brand-new-99", "claude"),
+            ("codex-exec", "brand-new-99", "gpt"),
+            ("agy-print", "gemini-future-low", "gemini"),
+            ("agy-print", "claude-future-medium", "claude"),
+            ("agy-print", "sonnet", "claude"),
+            ("agy-print", "opus-future", "claude"),
+            ("agy-print", "gpt-future", "gpt"),
+            ("agy-print", "Gemini-Future", "gemini"),
+            ("agy-print", "brand-new-99", None),
+            ("openai-api", "gpt-future", None),
+            ("custom-adapter", "claude-future", None),
+        ]
+        for adapter, model_id, expected in cases:
+            with self.subTest(adapter=adapter, model=model_id):
+                self.assertEqual(_default_family(None, adapter, model_id), expected)
+
+    def test_default_family_uses_catalog_keys_and_aliases_before_adapter_rules(self):
+        catalog, _warnings = load_catalog()
+        for model_id in ("gemini-4-neon", "4neon"):
+            with self.subTest(model=model_id):
+                self.assertEqual(_default_family(catalog, "claude-print", model_id), "gemini")
+
+    def test_invalid_controller_raises_before_checks_or_defaults_fallback(self):
+        with (patch("mah.route.common_checks") as checks,
+              patch("mah.route._legacy_defaults") as defaults):
+            for controller in ("invalid", "", None):
+                with self.subTest(controller=controller), self.assertRaisesRegex(ValueError, "controller"):
+                    route(self.repo, task="review", level="standard", mode="bundle", controller=controller)
+            checks.assert_not_called()
+            defaults.assert_not_called()
 
     def test_cli_mah_route_compact_output_under_2kb_exit_codes_and_never_writes_ledger(self):
         cfg = load_config(self.cfg_path)

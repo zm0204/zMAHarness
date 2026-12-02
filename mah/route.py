@@ -319,7 +319,30 @@ def _parallel_probe(config, catalog, adapters, pools, *, repo_root, refresh, now
     return adapter_reports, detected, quota_states, list(dict.fromkeys(warnings))
 
 
-def _legacy_defaults(common, task, mode, *, warnings):
+def _default_family(catalog, adapter, model_id):
+    """Prefer catalog metadata, then infer only for the supported CLI adapters."""
+    if catalog is not None:
+        _status, model, _effort, _route = catalog.classify_adapter_id(adapter, model_id)
+        if model is None:
+            model = catalog.model_by_key(model_id) or catalog.model_by_alias(model_id)
+        if model is not None:
+            return model.family
+    if adapter == "claude-print":
+        return "claude"
+    if adapter == "codex-exec":
+        return "gpt"
+    if adapter == "agy-print":
+        lowered = model_id.casefold()
+        if lowered.startswith("gemini-"):
+            return "gemini"
+        if lowered.startswith(("claude-", "sonnet", "opus")):
+            return "claude"
+        if lowered.startswith("gpt-"):
+            return "gpt"
+    return None
+
+
+def _legacy_defaults(common, task, mode, *, excluded_family, catalog=None, warnings):
     """Fallback when the repo catalog cannot be loaded or an unexpected routing error occurs (spec §7.3)."""
     config = common.config
     default = config.values["defaults"].get(task)
@@ -334,7 +357,14 @@ def _legacy_defaults(common, task, mode, *, warnings):
     adapter = default["adapter"]
     model_id = default["model"]
     effort = default["effort"]
+    family = _default_family(catalog, adapter, model_id)
+    warnings = list(warnings)
     reasons = []
+    if excluded_family is not None:
+        if family == excluded_family:
+            reasons.append(f"本機預設 {model_id} 與主控同家族，不推薦")
+        elif family is None:
+            warnings.append("無法確認本機預設模型的家族，未套用同家族排除")
     if mode not in registry.workspace_support(adapter):
         reasons.append(f"{adapter} 不支援 {mode} 模式")
     if model_id and (refused := registry.refused_model_reason(adapter, model_id)) is not None:
@@ -355,7 +385,7 @@ def _legacy_defaults(common, task, mode, *, warnings):
         "ok": True, "card": True, "reasons": [],
         "recommended": {
             "adapter": adapter, "model": model_id, "effort": effort,
-            "display": f"{model_id} · {effort}", "family": None,
+            "display": f"{model_id} · {effort}", "family": family,
             "billing": "subscription", "status": "default",
         },
         "alternate": None, "note": None, "note_data": None,
@@ -791,7 +821,10 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
 
     cell = catalog.find_cell(task, level)
     if cell is None:
-        return _legacy_defaults(common, task, mode, warnings=[*warnings, f"目錄缺少 {task}.{level} 規則，已退回預設"])
+        return _legacy_defaults(
+            common, task, mode, excluded_family=excluded_family, catalog=catalog,
+            warnings=[*warnings, f"目錄缺少 {task}.{level} 規則，已退回預設"],
+        )
 
     cell_picks = cell.picks
     if force_effort is not None:
@@ -959,6 +992,9 @@ def route(repo, *, task, level, mode, controller, config_path=None, override=Non
           card_effort=None, adapter=None, refresh=False, verbose=False, now=None, repo_catalog_path=None,
           overall_timeout=OVERALL_TIMEOUT_SECONDS):
     """Run pre-card feasibility checks, model detection, quota lookup, and option 2/3 selection (spec §5-6)."""
+    if controller not in CONTROLLER_FAMILIES:
+        raise ValueError(f"無效的 controller：{controller}")
+    excluded_family = CONTROLLER_FAMILIES[controller]
     moment = now or datetime.now(UTC)
     common = common_checks(repo, config_path)
     if not common.ok:
@@ -970,10 +1006,11 @@ def route(repo, *, task, level, mode, controller, config_path=None, override=Non
             "catalog": {"updated": None, "local_overrides": False},
         }
 
+    catalog = None
     try:
         catalog, warnings = load_catalog(local_path=local_catalog_path(common.config), repo_path=repo_catalog_path)
         if catalog is None:
-            return _legacy_defaults(common, task, mode, warnings=warnings)
+            return _legacy_defaults(common, task, mode, excluded_family=excluded_family, warnings=warnings)
         exclude_roots = (common.repo_root,) if common.repo_root else ()
         drift_warnings = cached_cli_version_warnings(common.config, catalog, exclude_roots=exclude_roots)
         warnings = list(dict.fromkeys([*warnings, *drift_warnings]))
@@ -991,6 +1028,6 @@ def route(repo, *, task, level, mode, controller, config_path=None, override=Non
         )
     except Exception as exc:
         return _legacy_defaults(
-            common, task, mode,
+            common, task, mode, excluded_family=excluded_family, catalog=catalog,
             warnings=[f"路由發生非預期錯誤，已退回本機預設設定：{type(exc).__name__}: {exc}"],
         )
