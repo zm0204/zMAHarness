@@ -1,4 +1,5 @@
 from contextlib import closing, redirect_stderr, redirect_stdout
+from dataclasses import replace
 from hashlib import sha256
 from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1047,17 +1048,14 @@ class OpenAIApiAdapterTests(unittest.TestCase):
             ("lmstudio:qwen/qwen3-8b", "Qwen/Qwen3-8B", "match"),
             ("ollama:llama3:8b", "llama3:8b", "match"),
             ("ollama:llama3:8b", "llama3", "mismatch"),
-            ("lmstudio:a", "unknown", "unknown"),
+            ("lmstudio:a", "unknown", "mismatch"),
             ("lmstudio:a", "", "unknown"),
             ("lmstudio:a", None, "unknown"),
         ):
             with self.subTest(requested=requested, observed=observed):
                 self.assertEqual(model_match(requested, observed), expected)
 
-    def test_receipts_sealed_before_model_match_still_replay_unchanged(self):
-        self.install_chat_completion()
-        _, run_id, view = self.dispatch_once()
-        self.assertEqual(view["state"], "COLLECTING")
+    def legacy_model_receipt(self, run_id):
         directory = self.manager._directory(run_id)
         receipt = json.loads((directory / "api.capture.json").read_text(encoding="utf-8"))
         del receipt["observation"]["model_match"]
@@ -1067,6 +1065,14 @@ class OpenAIApiAdapterTests(unittest.TestCase):
         legacy = _bytes(receipt)
         (directory / "api.capture.json").write_bytes(legacy)
         (directory / "events.jsonl").write_bytes(journal)
+        return legacy
+
+    def test_receipts_sealed_before_model_match_still_replay_unchanged(self):
+        self.install_chat_completion()
+        _, run_id, view = self.dispatch_once()
+        self.assertEqual(view["state"], "COLLECTING")
+        directory = self.manager._directory(run_id)
+        legacy = self.legacy_model_receipt(run_id)
 
         before = len(self.server.requests)
         again = self.adapter.collect_saved(run_id)
@@ -1074,6 +1080,92 @@ class OpenAIApiAdapterTests(unittest.TestCase):
         self.assertNotIn("model_match", again["api_capture"]["observation"])
         self.assertEqual((directory / "api.capture.json").read_bytes(), legacy)
         self.assertEqual(len(self.server.requests), before)
+
+
+    def test_legacy_nonterminal_mismatch_is_refused_by_collect_and_verify(self):
+        self.install_chat_completion(observed_model="different")
+        with patch("mah.adapters.openai_api._observed_model_match", return_value="unknown"):
+            _, run_id, view = self.dispatch_once("lmstudio:approved")
+        self.assertEqual(view["state"], "COLLECTING")
+        directory = self.manager._directory(run_id)
+        self.legacy_model_receipt(run_id)
+        before = {path.name: path.read_bytes() for path in directory.iterdir()}
+        requests = len(self.server.requests)
+        for action in (self.adapter.collect_saved, Verifier(self.manager).verify):
+            with self.assertRaisesRegex(LedgerError, "model_mismatch"):
+                action(run_id)
+            self.assertEqual(self.ledger.get_run(run_id)["state"], "COLLECTING")
+            self.assertEqual({path.name: path.read_bytes() for path in directory.iterdir()}, before)
+        self.assertEqual(len(self.server.requests), requests)
+
+    def test_present_invalid_or_unknown_model_fails_without_result(self):
+        for value in (None, 123, {"id": "different"}, ["different"], "unknown", " Unknown "):
+            with self.subTest(value=value):
+                self.install_chat_completion(envelope_override={"model": value})
+                _, run_id, view = self.dispatch_once()
+                self.assertEqual((view["state"], view["state_reason"]), ("FAILED", "model_mismatch"))
+                self.assertEqual(view["api_capture"]["observation"]["model_match"], "mismatch")
+                self.assertFalse((self.manager._directory(run_id) / "result.json").exists())
+
+    def test_reflected_key_in_response_header_is_redacted_in_process_receipt(self):
+        secret = "sk-offline-header-reflection-123"
+        self.adapter.providers["lmstudio"] = replace(self.lmstudio, api_key_env="TEST_REFLECTED_API_KEY")
+        self.install_chat_completion()
+        send_json = self.server.send_json
+
+        def reflect_header(req, status, payload, extra_headers=None):
+            send_json(req, status, payload, {**extra_headers, "X-Request-Id": secret})
+
+        with patch.object(self.server, "send_json", side_effect=reflect_header), \
+                patch.dict(os.environ, {"TEST_REFLECTED_API_KEY": secret}):
+            _, run_id, view = self.dispatch_once()
+        self.assertEqual(view["state"], "COLLECTING")
+        directory = self.manager._directory(run_id)
+        receipt = json.loads((directory / "api.process.json").read_bytes())
+        self.assertEqual(receipt["headers"]["x-request-id"], "[REDACTED]")
+        self.assertTrue(receipt["redacted"])
+        self.assertNotIn(secret.encode(), (directory / "api.process.json").read_bytes())
+
+    def test_escaped_response_key_is_redacted_in_observation_result_and_error(self):
+        secret = "sk-offline-escaped-reflection-123"
+        escaped = "".join(f"\\u{ord(char):04x}" for char in secret)
+        self.adapter.providers["lmstudio"] = replace(self.lmstudio, api_key_env="TEST_REFLECTED_API_KEY")
+
+        def send_escaped(req, status, payload, extra_headers=None):
+            if status == 200:
+                message = payload["choices"][0]["message"]
+                message["content"] = message["content"].replace("RESULT-SECRET", escaped)
+            raw = json.dumps(payload).replace("OUTER-SECRET", escaped).encode()
+            req.send_response(status)
+            req.send_header("Content-Length", str(len(raw)))
+            req.end_headers()
+            req.wfile.write(raw)
+
+        for field, status, expected_state, expected_file in (
+            ("model", 200, "FAILED", "api.capture.json"),
+            ("summary", 200, "COLLECTING", "result.json"),
+            ("error", 500, "FAILED", "api.response.raw"),
+        ):
+            with self.subTest(field=field):
+                options = {
+                    "model": {"envelope_override": {"model": "OUTER-SECRET"}},
+                    "summary": {"result_override": {"summary": "RESULT-SECRET"}},
+                    "error": {"status": 500, "envelope_override": {"error": {"message": "OUTER-SECRET"}}},
+                }
+                self.install_chat_completion(**options[field])
+                with patch.object(self.server, "send_json", side_effect=send_escaped), \
+                        patch.dict(os.environ, {"TEST_REFLECTED_API_KEY": secret}):
+                    _, run_id, view = self.dispatch_once()
+                self.assertEqual(view["state"], expected_state)
+                directory = self.manager._directory(run_id)
+                self.assertIn(b"[REDACTED]", (directory / expected_file).read_bytes())
+                for path in directory.iterdir():
+                    if path.is_file():
+                        data = path.read_bytes()
+                        self.assertNotIn(secret.encode(), data, path.name)
+                        self.assertNotIn(escaped.encode(), data, path.name)
+                if expected_state == "COLLECTING":
+                    self.manager.resolve(run_id, action="mark_failed", reason="next subcase")
 
 
 if __name__ == "__main__":

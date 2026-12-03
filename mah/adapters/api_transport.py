@@ -2,11 +2,13 @@
 from dataclasses import dataclass
 import errno
 import http.client
+import json
 import re
 import socket
 from time import monotonic
 
 from .api_providers import ApiProviderConfig
+from .cli_common import _json
 
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_ERROR_BODY_BYTES = 2048
@@ -71,6 +73,53 @@ def redact_bytes(data: bytes, secret: str | None = None) -> tuple[bytes, bool]:
         raw = scrubbed
         changed = True
     return raw, changed
+
+
+def _redact_json(value, secret):
+    if isinstance(value, str):
+        return redact_text(value, secret)[0]
+    if isinstance(value, list):
+        return [_redact_json(item, secret) for item in value]
+    if isinstance(value, dict):
+        return {redact_text(key, secret)[0]: _redact_json(item, secret) for key, item in value.items()}
+    return value
+
+
+def _redact_response_body(raw, secret):
+    """Scrub decoded JSON, including the serialized result inside a chat completion."""
+    try:
+        decoded = _json(raw)
+    except (ValueError, RecursionError):
+        return redact_bytes(raw, secret)
+    decoded_body_changed = False
+    try:
+        if isinstance(decoded, dict) and isinstance(decoded.get("choices"), list):
+            for choice in decoded["choices"]:
+                message = choice.get("message") if isinstance(choice, dict) else None
+                content = message.get("content") if isinstance(message, dict) else None
+                if not isinstance(content, str):
+                    continue
+                content = content.strip()
+                head, separator, rest = content.partition("\n")
+                fenced = head.strip().lower() in ("```", "```json") and rest.endswith("```")
+                candidate = rest[:-3].strip() if fenced else content
+                try:
+                    result = _json(candidate)
+                except (ValueError, RecursionError):
+                    continue
+                scrubbed = _redact_json(result, secret)
+                if scrubbed != result:
+                    result_json = json.dumps(scrubbed, ensure_ascii=True)
+                    message["content"] = f"{head}{separator}{result_json}\n```" if fenced else result_json
+                    # A changed nested result needs re-encoding even if nothing else was redacted.
+                    decoded_body_changed = True
+        clean = _redact_json(decoded, secret)
+        if clean != decoded or decoded_body_changed:
+            return json.dumps(clean, ensure_ascii=True, allow_nan=False).encode("utf-8"), True
+    except (ValueError, RecursionError):
+        # A parsed response we cannot safely scrub must not reach the receipts.
+        return b"", True
+    return raw, False
 
 
 def sanitize_exception(exc: BaseException, *, stage: str, secret: str | None = None) -> tuple[dict, bool]:
@@ -249,6 +298,7 @@ def execute_request(
     # Phase 3: recv (getresponse + full body read up to MAX_RESPONSE_BYTES).
     http_status: int | None = None
     allowlisted_headers: dict[str, str] = {}
+    headers_redacted = False
     buf = bytearray()
     try:
         sock = getattr(conn, "sock", None)
@@ -259,7 +309,8 @@ def execute_request(
         for header_name, header_val in response.getheaders():
             lower_name = header_name.lower()
             if lower_name in ALLOWED_RESPONSE_HEADERS and isinstance(header_val, str):
-                allowlisted_headers[lower_name] = header_val
+                allowlisted_headers[lower_name], changed = redact_text(header_val, secret)
+                headers_redacted |= changed
 
         while True:
             if clock() >= deadline:
@@ -272,22 +323,22 @@ def execute_request(
             buf.extend(chunk)
             if len(buf) > MAX_RESPONSE_BYTES:
                 _safe_close(conn)
-                redacted_body, was_redacted = redact_bytes(bytes(buf[:MAX_ERROR_BODY_BYTES]), secret)
+                redacted_body, was_redacted = _redact_response_body(bytes(buf), secret)
                 return TransportResult(
                     stage="done",
                     termination="exited",
                     launch_error=None,
                     http_status=http_status,
                     headers=allowlisted_headers,
-                    body=redacted_body,
+                    body=redacted_body[:MAX_ERROR_BODY_BYTES],
                     response_too_large=True,
-                    redacted=was_redacted,
+                    redacted=was_redacted or headers_redacted,
                     error_detail=None,
                     wall_milliseconds=elapsed_ms(),
                 )
     except KeyboardInterrupt as exc:
         _safe_close(conn)
-        partial_body, body_redacted = redact_bytes(bytes(buf[:MAX_ERROR_BODY_BYTES]), secret)
+        partial_body, body_redacted = _redact_response_body(bytes(buf), secret)
         detail, err_redacted = sanitize_exception(exc, stage="recv", secret=secret)
         return TransportResult(
             stage="recv",
@@ -295,9 +346,9 @@ def execute_request(
             launch_error=None,
             http_status=http_status,
             headers=allowlisted_headers,
-            body=partial_body,
+            body=partial_body[:MAX_ERROR_BODY_BYTES],
             response_too_large=False,
-            redacted=body_redacted or err_redacted,
+            redacted=body_redacted or err_redacted or headers_redacted,
             error_detail=detail,
             wall_milliseconds=elapsed_ms(),
         )
@@ -305,7 +356,7 @@ def execute_request(
         _safe_close(conn)
         if isinstance(exc, http.client.IncompleteRead) and getattr(exc, "partial", None):
             buf.extend(exc.partial[:MAX_ERROR_BODY_BYTES])
-        partial_body, body_redacted = redact_bytes(bytes(buf[:MAX_ERROR_BODY_BYTES]), secret)
+        partial_body, body_redacted = _redact_response_body(bytes(buf), secret)
         termination = "timeout" if _is_timeout_error(exc, deadline, clock) else "exited"
         detail, err_redacted = sanitize_exception(exc, stage="recv", secret=secret)
         return TransportResult(
@@ -314,16 +365,17 @@ def execute_request(
             launch_error=None,
             http_status=http_status,
             headers=allowlisted_headers,
-            body=partial_body,
+            body=partial_body[:MAX_ERROR_BODY_BYTES],
             response_too_large=False,
-            redacted=body_redacted or err_redacted,
+            redacted=body_redacted or err_redacted or headers_redacted,
             error_detail=detail,
             wall_milliseconds=elapsed_ms(),
         )
 
     _safe_close(conn)
-    raw_body = bytes(buf) if http_status == 200 else bytes(buf[:MAX_ERROR_BODY_BYTES])
-    redacted_body, was_redacted = redact_bytes(raw_body, secret)
+    redacted_body, was_redacted = _redact_response_body(bytes(buf), secret)
+    if http_status != 200:
+        redacted_body = redacted_body[:MAX_ERROR_BODY_BYTES]
     return TransportResult(
         stage="done",
         termination="exited",
@@ -332,7 +384,7 @@ def execute_request(
         headers=allowlisted_headers,
         body=redacted_body,
         response_too_large=False,
-        redacted=was_redacted,
+        redacted=was_redacted or headers_redacted,
         error_detail=None,
         wall_milliseconds=elapsed_ms(),
     )

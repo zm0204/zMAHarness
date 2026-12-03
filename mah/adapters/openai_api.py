@@ -228,14 +228,23 @@ def model_match(model_requested: str | None, model_observed: str | None) -> str:
     """Compare the approved model with the one the server reports: match, mismatch or unknown.
 
     `model_requested` is `<provider>:<id>`; only the first colon separates the provider, because ids such as
-    Ollama's `llama3:8b` contain colons. Case is ignored. A missing observed model never counts as a mismatch.
+    Ollama's `llama3:8b` contain colons. Case is ignored. An absent or blank model is unknown.
     """
-    if not isinstance(model_observed, str) or not model_observed.strip() or model_observed == "unknown":
+    if model_observed is None or (isinstance(model_observed, str) and not model_observed.strip()):
         return "unknown"
+    if not isinstance(model_observed, str) or model_observed.strip().casefold() == "unknown":
+        return "mismatch"
     if not isinstance(model_requested, str) or not model_requested:
         return "unknown"
     raw_id = model_requested.split(":", 1)[1] if ":" in model_requested else model_requested
     return "match" if raw_id.strip().casefold() == model_observed.strip().casefold() else "mismatch"
+
+
+def _observed_model_match(requested, envelope):
+    if not isinstance(envelope, dict) or "model" not in envelope:
+        return "unknown"
+    observed = _text(envelope["model"])
+    return "mismatch" if observed is None else model_match(requested, observed)
 
 
 def _receipt_predates_model_match(previous: bytes | None) -> bool:
@@ -278,15 +287,25 @@ def capture_matches(directory: Path, run, result_sha256: str) -> bool:
         files = {
             "invocation.json": "invocation_sha256",
             "api.request.json": "request_sha256",
-            "api.response.raw": "response_sha256",
             "events.jsonl": "events_sha256",
         }
         if not all(sha256(_read(directory / name)).hexdigest() == receipt[field] for name, field in files.items()):
             return False
+        raw_response = _read(directory / "api.response.raw")
+        if sha256(raw_response).hexdigest() != receipt["response_sha256"]:
+            return False
         invocation_doc = _json(_read(directory / "invocation.json"))
-        return invocation_doc.get("request_sha256") == receipt["request_sha256"]
+        if invocation_doc.get("request_sha256") != receipt["request_sha256"]:
+            return False
+        mismatch = False
+        if run["state"] not in TERMINAL_STATES and invocation_doc.get("provider_kind") in LOCAL_PROVIDER_KINDS:
+            observed = normalize_response(run["run_id"], raw_response)
+            mismatch = _observed_model_match(run["model_requested"], observed["envelope"]) == "mismatch"
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return False
+    if mismatch:
+        raise LedgerError(30, "model_mismatch: sealed API response does not match the approved model")
+    return True
 
 
 class OpenAIApiAdapter:
@@ -892,17 +911,22 @@ class OpenAIApiAdapter:
                 previous = _read(receipt_path)
             except FileNotFoundError:
                 previous = None
-            if not _receipt_predates_model_match(previous):
-                observed["model_match"] = model_match(run["model_requested"], observed["model_observed"])
             terminal = run["state"] in TERMINAL_STATES
+            provider_kind = str(metadata.get("provider_kind") or "")
+            comparison = _observed_model_match(run["model_requested"], observed["envelope"])
             if terminal and previous is None:
                 raise LedgerError(20, "Terminal API run has no original capture")
             if terminal:
                 original = _json(previous)
+                if "model_match" in original["observation"]:
+                    observed["model_match"] = original["observation"]["model_match"]
                 state, reason, result_hash = (original[k] for k in ("classification", "reason", "result_sha256"))
                 result = None
             else:
-                provider_kind = str(metadata.get("provider_kind") or "")
+                if previous is not None and provider_kind in LOCAL_PROVIDER_KINDS and comparison == "mismatch":
+                    raise LedgerError(30, "model_mismatch: sealed API response does not match the approved model")
+                if not _receipt_predates_model_match(previous):
+                    observed["model_match"] = comparison
                 state, reason, result = self._classify(capture, observed, run, provider_kind)
                 result_hash = sha256(_bytes(result)).hexdigest() if result is not None else None
 
