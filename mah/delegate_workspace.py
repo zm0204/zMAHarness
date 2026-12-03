@@ -1,0 +1,504 @@
+"""Directory-v1 snapshots (phase 5b C1); no Adapter, ledger or CLI integration.
+
+Only selected source bytes and HEAD/index trees are bound. This is not an OS
+sandbox: ADS enumeration and adversarial handle replacement are deferred to 5c.
+"""
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+import os
+from pathlib import Path, PureWindowsPath
+import re
+import stat
+import subprocess
+import unicodedata
+
+from .atomic_io import atomic_write
+from .context_bundle import PRIVATE_NAMES, PRIVATE_NAME, PRIVATE_SUFFIXES, SECRET_TEXT, WORKER_CONFIG_NAMES
+from .executable_path import which
+from .ledger import RUN_ID, LedgerError, valid_id
+
+TRUSTED_GIT = which("git")
+
+
+@dataclass(frozen=True)
+class SnapshotLimits:
+    max_files: int = 10_000
+    max_bytes: int = 100 * 1024 * 1024
+    max_file_bytes: int = 1024 * 1024
+
+
+@dataclass(frozen=True)
+class SnapshotBinding:
+    repo: Path
+    worktree_root: Path
+    runs_root: Path
+    run_id: str
+    receipt_sha256: str
+
+    @property
+    def workspace(self):
+        return self.worktree_root / self.run_id
+
+    @property
+    def control(self):
+        return self.runs_root / self.run_id / "snapshot"
+
+
+RULES = {"version": "directory-v1-1", "private": sorted(PRIVATE_NAMES),
+         "private_pattern": PRIVATE_NAME.pattern, "suffixes": sorted(PRIVATE_SUFFIXES),
+         "ai": sorted(WORKER_CONFIG_NAMES | {".cursor", ".windsurf", ".cursorrules", ".windsurfrules",
+                                             ".cursorignore", ".cursorindexingignore", ".windsurfignore", "mcp.json"}),
+         "ai_patterns": ["agents*.md", "claude*.md", "gemini.md", ".env*", "git~*", ".git~*"],
+         "secret_pattern": SECRET_TEXT.pattern}
+
+
+def canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _hash(raw):
+    return sha256(raw).hexdigest()
+
+
+def _digest(value):
+    return _hash(canonical(value))
+
+
+def _fail(message):
+    raise LedgerError(20, message)
+
+
+def _path(value):
+    if not isinstance(value, str) or not value or len(value) > 1024:
+        _fail("Expected an explicit relative file path")
+    value.encode("utf-8")
+    parts = value.split("/")
+    if (any(c in value for c in '\\:*?"<>|%#[]@!$&\'()+,;=')
+            or any(unicodedata.category(c).startswith("C") for c in value)
+            or any(p in ("", ".", "..") or p.endswith((".", " "))
+                   or PureWindowsPath(p).is_reserved() or _git_alias(p) for p in parts)):
+        _fail("Unsafe snapshot path")
+    return value
+
+
+def _git_alias(part):
+    return part.casefold() == ".git" or bool(re.fullmatch(r"\.?git~[0-9]+(?:\..*)?", part, re.I))
+
+
+def _paths(paths):
+    """Check collisions at every directory level without rewriting any name."""
+    files, names = set(), {}
+    for path in sorted(set(paths)):
+        _path(path)
+        parts = path.split("/")
+        for n in range(1, len(parts) + 1):
+            original = "/".join(parts[:n])
+            key = unicodedata.normalize("NFC", original).casefold()
+            kind = "file" if n == len(parts) else "directory"
+            if key in names and names[key] != (original, kind):
+                _fail("Snapshot path collision")
+            names[key] = (original, kind)
+        files.add(path)
+    return sorted(files)
+
+
+def _denied(path):
+    for p in path.casefold().split("/"):
+        if (p in RULES["private"] or p in RULES["ai"] or PRIVATE_NAME.search(p)
+                or p.startswith(".env") or re.fullmatch(r"(?:agents|claude).*\.md|gemini\.md", p)):
+            return "private_or_ai_configuration"
+    return "private_or_ai_configuration" if Path(path).suffix.casefold() in PRIVATE_SUFFIXES else None
+
+
+def _info(path, directory=False):
+    info = path.lstat()
+    if (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
+            or not info.st_ino or (not directory and info.st_nlink != 1)
+            or not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))):
+        _fail("Snapshot refuses links, reparse points and special files")
+    return info
+
+
+def _directory(path):
+    path = Path(os.path.abspath(path))
+    if str(path).startswith("\\\\"):
+        _fail("Snapshot requires local paths")
+    for parent in reversed((path, *path.parents)):
+        _info(parent, True)
+    return path
+
+
+def _identity(path):
+    info = _info(path, True)
+    return [info.st_dev, info.st_ino]
+
+
+def _read(root, path, limit=1024 * 1024):
+    _path(path)
+    _directory(root)
+    current = root
+    parts = path.split("/")
+    for part in parts[:-1]:
+        current /= part
+        if not os.path.lexists(current):
+            return None
+        _info(current, True)
+        if os.path.lexists(current / ".git"):
+            _fail("Snapshot cannot cross a nested Git repository")
+    target = root / path
+    if not os.path.lexists(target):
+        return None
+    info = _info(target)
+    if info.st_size > limit:
+        _fail("Snapshot file byte budget exceeded")
+    with target.open("rb") as stream:
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        _fail("Snapshot file byte budget exceeded")
+    text = raw.decode("utf-8")
+    if ("\0" in text or SECRET_TEXT.search(text)
+            or text.lstrip("\ufeff").startswith("version https://git-lfs.github.com/spec/v1")):
+        _fail("Snapshot requires UTF-8 text without secrets, NUL or LFS pointers")
+    return raw
+
+
+def _entry(raw):
+    return {"sha256": _hash(raw), "bytes": len(raw),
+            "lines": raw.count(b"\n") + int(bool(raw) and not raw.endswith(b"\n"))}
+
+
+def inventory(root, limits=None, *, allow_empty=False):
+    """Full filesystem manifest; never consult Git ignore rules or follow links."""
+    limits = _limits(limits)
+    root = _directory(root)
+    files, directories = {}, set()
+    def walk(folder):
+        with os.scandir(folder) as entries:
+            children = sorted(e.name for e in entries)
+        for name in children:
+            target = folder / name
+            relative = target.relative_to(root).as_posix()
+            _path(relative)
+            if _denied(relative):
+                _fail("Excluded path inside snapshot")
+            info = target.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                _info(target, True)
+                directories.add(relative)
+                walk(target)
+            else:
+                raw = _read(root, relative, limits.max_file_bytes)
+                if raw is None:
+                    _fail("Incomplete snapshot inventory")
+                files[relative] = _entry(raw)
+                if len(files) > limits.max_files or sum(f["bytes"] for f in files.values()) > limits.max_bytes:
+                    _fail("Snapshot aggregate budget exceeded")
+    walk(root)
+    _paths([*files, *(d + "/__directory_probe__" for d in directories)])
+    required = {p for f in files for p in (str(a) for a in Path(f).parents) if p != "."}
+    if not allow_empty and directories != {p.replace("\\", "/") for p in required}:
+        _fail("Snapshot contains extra empty directories")
+    return {"files": files}
+
+
+def _limits(value):
+    value = SnapshotLimits() if value is None else value
+    if isinstance(value, dict):
+        value = SnapshotLimits(**value)
+    for key, ceiling in asdict(SnapshotLimits()).items():
+        n = getattr(value, key)
+        if type(n) is not int or not 0 < n <= ceiling:
+            _fail("Snapshot limits can only reduce the fixed budgets")
+    return value
+
+
+def _git(repo, *args, data=None):
+    executable = TRUSTED_GIT
+    if not executable or Path(executable).resolve().is_relative_to(repo):
+        _fail("Trusted Git executable required")
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", GIT_TERMINAL_PROMPT="0")
+    result = subprocess.run([executable, "--no-optional-locks", *(["--literal-pathspecs"] if args[0] in {"ls-tree", "ls-files"} else []), "-c", "core.fsmonitor=false",
+                             "-c", "core.hooksPath=" + os.devnull, "-C", str(repo), *args],
+                            input=data, capture_output=True, env=env, shell=False, timeout=30)
+    if result.returncode not in (0, 1) or (result.returncode and args[0] not in ("check-ignore", "config")):
+        _fail("Read-only source Git query failed")
+    return result.stdout
+
+
+def _trees(repo):
+    head = _git(repo, "rev-parse", "--verify", "HEAD").decode().strip()
+    head_tree = _git(repo, "rev-parse", "HEAD^{tree}").decode().strip()
+    head_files = {}
+    for row in _git(repo, "ls-tree", "-rz", "--full-tree", "HEAD").split(b"\0")[:-1]:
+        meta, name = row.split(b"\t", 1)
+        mode, kind, oid = meta.decode("ascii").split()
+        head_files[name.decode("utf-8")] = {"mode": mode, "oid": oid}
+    index, raw = {}, _git(repo, "ls-files", "--stage", "-v", "--debug", "-z")
+    while raw:
+        row, raw = raw.split(b"\0", 1)
+        debug = re.match(rb"  ctime: [^\n]*\n  mtime: [^\n]*\n  dev: [^\n]*\n  uid: [^\n]*\n  size: [^\n]*\tflags: ([0-9a-f]+)\n", raw)
+        if debug is None:
+            _fail("Unrecognized index flags")
+        flags = int(debug[1], 16)
+        raw = raw[debug.end():]
+        meta, name = row.split(b"\t", 1)
+        tag, mode, oid, stage = meta.decode("ascii").split()
+        if tag != "H" or stage != "0" or flags & (0x20000000 | 0x40000000 | 0x8000):
+            _fail("Snapshot requires full stage-0 index without intent-to-add or hidden entries")
+        index[name.decode("utf-8")] = {"mode": mode, "oid": oid}
+    if _git(repo, "config", "--bool", "--get", "core.sparseCheckout").strip() == b"true":
+        _fail("Sparse checkout is unsupported")
+    return {"source_head": head, "head_tree": head_tree, "index_tree_sha256": _digest(index),
+            "git_object_format": _git(repo, "rev-parse", "--show-object-format").decode().strip()}, head_files, index
+
+
+def _ignore_fingerprint(repo, selected):
+    # Rules only, not a scan of ignored/unselected contents or the Git directory.
+    paths = {repo / ".gitignore"}
+    for name in selected:
+        paths.update(repo / parent / ".gitignore" for parent in Path(name).parents if str(parent) != ".")
+    local = Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude").decode().strip())
+    configured = _git(repo, "config", "--path", "--get", "core.excludesFile").decode().strip()
+    global_ignore = Path(configured) if configured else Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "git/ignore"
+    paths.update((local, global_ignore if global_ignore.is_absolute() else repo / global_ignore))
+    result = {}
+    for path in sorted(paths):
+        # A missing ancestor is a missing rule; existing ancestors must be safe.
+        ancestor = path.parent
+        while not os.path.lexists(ancestor):
+            ancestor = ancestor.parent
+        _directory(ancestor)
+        raw = _read(path.parent, path.name) if os.path.lexists(path) else None
+        result[str(path)] = None if raw is None else _hash(raw)
+    return _digest(result)
+
+
+def expand_read_scope(repo):
+    """Expand whole-project selection from HEAD/index only; never add untracked files."""
+    repo = _directory(repo)
+    _, heads, index = _trees(repo)
+    included, excluded = [], []
+    for path in sorted(heads.keys() | index.keys()):
+        reason = _denied(path)
+        try:
+            _path(path)
+        except LedgerError:
+            reason = "unsafe_path"
+        if (index.get(path) or heads[path])["mode"] not in {"100644", "100755"}:
+            reason = "git_link_or_submodule"
+        if not reason and _git(repo, "check-ignore", "--no-index", "-z", "--stdin", data=path.encode() + b"\0"):
+            reason = "ignored"
+        if reason:
+            excluded.append({"path": path, "reason": reason})
+        else:
+            included.append(path)
+    return _paths(included), excluded
+
+
+def _source(repo, reads, writes, limits, excluded=()):
+    state, heads, index = _trees(repo)
+    selected = _paths([*reads, *writes])
+    state["ignore_rules_sha256"] = _ignore_fingerprint(repo, selected)
+    if len(selected) > limits.max_files:
+        _fail("Snapshot file count budget exceeded")
+    ignored = set(_git(repo, "check-ignore", "--no-index", "-z", "--stdin",
+                       data=b"".join(p.encode("utf-8") + b"\0" for p in selected)).decode("utf-8").split("\0"))
+    files, blobs, modes = {}, {}, {}
+    for path in selected:
+        if _denied(path) or path in ignored:
+            _fail("Explicit scope includes an excluded path")
+        raw = _read(repo, path, limits.max_file_bytes)
+        mode = (index.get(path) or heads.get(path) or {"mode": "100644"})["mode"]
+        record = {"included": raw is not None, "reason": None if raw is not None else "absent", "worktree": None}
+        for label, table in (("head", heads), ("index", index)):
+            item = table.get(path)
+            if item is not None:
+                if item["mode"] not in {"100644", "100755"}:
+                    _fail("Git metadata, submodules and link modes are forbidden")
+                size = int(_git(repo, "cat-file", "-s", item["oid"]))
+                if size > limits.max_file_bytes:
+                    _fail("Git blob exceeds snapshot file budget")
+                blob = _git(repo, "cat-file", "blob", item["oid"])
+                item = item | {"sha256": _hash(blob), "bytes": len(blob)}
+            record[label] = item
+        if raw is not None:
+            if os.name != "nt" and (path in index or path in heads):
+                mode = "100755" if (repo / path).stat().st_mode & 0o111 else "100644"
+            blobs[path], modes[path] = raw, mode
+            record["worktree"] = _entry(raw) | {"mode": mode}
+        action = writes.get(path)
+        if action == "create" and (raw is not None or path in heads or path in index):
+            _fail("Create target already exists in source or baseline")
+        if action in {"modify", "delete"} and raw is None:
+            _fail("Modify/delete target is absent from baseline")
+        if raw is None and path not in heads and path not in index and action != "create":
+            _fail("Read scope must name an existing or tracked file")
+        files[path] = record
+    if sum(len(b) for b in blobs.values()) > limits.max_bytes:
+        _fail("Snapshot total byte budget exceeded")
+    return state | {"schema_version": "1.0", "files": files, "excluded": list(excluded)}, blobs, modes
+
+
+def _outside(path):
+    path = Path(os.path.abspath(path))
+    for parent in (path, *path.parents):
+        if os.path.lexists(parent):
+            _directory(parent)
+        if os.path.lexists(parent / ".git"):
+            _fail("Snapshot storage must stay outside Git worktrees")
+    return path
+
+
+def prepare_snapshot(repo, run_id, read_scope, write_scope, limits=None, *, worktree_root, runs_root, excluded=()):
+    """write_scope is a list of {path, action}; roots are explicit trusted storage."""
+    limits = _limits(limits)
+    if not valid_id(RUN_ID, run_id):
+        _fail("Invalid snapshot run ID")
+    repo = _directory(repo)
+    if Path(_git(repo, "rev-parse", "--show-toplevel").decode("utf-8").strip()).resolve() != repo:
+        _fail("Source must be a Git worktree root")
+    reads = _paths(read_scope)
+    writes = {}
+    for item in write_scope:
+        if set(item) != {"path", "action"} or item["action"] not in {"create", "modify", "delete"}:
+            _fail("Invalid write scope")
+        path = _path(item["path"])
+        if path in writes:
+            _fail("Duplicate write scope path")
+        writes[path] = item["action"]
+    if not reads and not writes:
+        _fail("Empty snapshot scope")
+    if any(set(e) != {"path", "reason"} or not isinstance(e["path"], str) or not isinstance(e["reason"], str)
+           or e["path"] in reads or e["path"] in writes for e in excluded):
+        _fail("Invalid project exclusion records")
+    worktree_root, runs_root = _outside(worktree_root), _outside(runs_root)
+    if worktree_root.is_relative_to(runs_root) or runs_root.is_relative_to(worktree_root):
+        _fail("Worker and control storage must be disjoint")
+    workspace, control = worktree_root / run_id, runs_root / run_id / "snapshot"
+    _outside(control.parent)  # A pre-existing Run directory must not redirect control writes.
+    pending, staging = workspace.with_name(run_id + ".pending"), control.with_name("snapshot.pending")
+    if any(os.path.lexists(p) for p in (workspace, control, pending, staging)):
+        _fail("Snapshot already exists; refusing overwrite")
+    source, blobs, modes = _source(repo, reads, writes, limits, excluded)
+    base = {"files": {p: _entry(b) for p, b in blobs.items()}}
+    worktree_root.mkdir(parents=True, exist_ok=True)
+    staging.mkdir(parents=True)
+    pending.mkdir()
+    for destination in (pending, staging / "base"):
+        destination.mkdir(exist_ok=True)
+        for path, raw in blobs.items():
+            target = destination / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(target, raw)
+            if os.name != "nt":
+                target.chmod(0o755 if modes[path] == "100755" else 0o644)
+        if inventory(destination, limits) != base:
+            _fail("Snapshot copy verification failed")
+    if _source(repo, reads, writes, limits, excluded)[0] != source:
+        _fail("Selected source changed during snapshot creation")
+    pending.rename(workspace)
+    receipt = {"schema_version": "1.0", "run_id": run_id, "workspace_kind": "disposable_worktree",
+               "workspace_format": "directory-v1", "workspace_path": str(workspace),
+               "workspace_identity": _identity(workspace), "repo_path": str(repo), "repo_identity": _identity(repo),
+               "source_manifest_sha256": _digest(source), "base_manifest_sha256": _digest(base), "modes": modes,
+               "read_scope": reads, "write_scope": writes, "read_scope_sha256": _digest(reads),
+               "write_scope_sha256": _digest(writes), "limits": asdict(limits), "limits_sha256": _digest(asdict(limits)),
+               "exclusion_rules_sha256": _digest(RULES), "created_at": datetime.now(timezone.utc).isoformat()}
+    for name, value in (("source.manifest.json", source), ("base.manifest.json", base), ("snapshot.receipt.json", receipt)):
+        atomic_write(staging / name, canonical(value))
+    staging.rename(control)
+    return SnapshotBinding(repo, worktree_root, runs_root, run_id, _digest(receipt))
+
+
+def _load(binding, *, allow_missing=False):
+    if not valid_id(RUN_ID, binding.run_id):
+        _fail("Invalid snapshot binding run ID")
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                _fail("Duplicate JSON key")
+            result[key] = value
+        return result
+    values = []
+    _outside(binding.worktree_root)
+    _outside(binding.runs_root)
+    _directory(binding.control)
+    for name in ("snapshot.receipt.json", "source.manifest.json", "base.manifest.json"):
+        raw = _read(binding.control, name, 32 * 1024 * 1024)
+        value = json.loads(raw, object_pairs_hook=pairs, parse_constant=lambda _: _fail("Non-finite JSON"))
+        if canonical(value) != raw:
+            _fail("Noncanonical snapshot JSON")
+        values.append(value)
+    receipt, source, base = values
+    if (_digest(receipt) != binding.receipt_sha256 or receipt["workspace_format"] != "directory-v1"
+            or receipt["workspace_path"] != str(binding.workspace) or receipt["run_id"] != binding.run_id
+            or receipt["repo_path"] != str(binding.repo) or receipt["source_manifest_sha256"] != _digest(source)
+            or receipt["base_manifest_sha256"] != _digest(base) or receipt["exclusion_rules_sha256"] != _digest(RULES)
+            or receipt["read_scope_sha256"] != _digest(receipt["read_scope"])
+            or receipt["write_scope_sha256"] != _digest(receipt["write_scope"])
+            or receipt["limits_sha256"] != _digest(receipt["limits"])):
+        _fail("Snapshot binding or manifest mismatch")
+    if (not (allow_missing and not os.path.lexists(binding.workspace))
+            and receipt["workspace_identity"] != _identity(_directory(binding.workspace))):
+        _fail("Snapshot workspace identity changed")
+    return receipt, source, base
+
+
+def check_snapshot(binding):
+    """Pre-launch check; later export/verify can call check_source separately."""
+    receipt, _, base = _load(binding)
+    check_source(binding)
+    limits = _limits(receipt["limits"])
+    for root in (binding.workspace, binding.control / "base"):
+        if inventory(root, limits) != base:
+            _fail("Snapshot bytes differ from base manifest")
+        if os.name != "nt" and any(("100755" if (root / p).stat().st_mode & 0o111 else "100644") != mode
+                                   for p, mode in receipt["modes"].items()):
+            _fail("Snapshot modes differ from receipt")
+    return receipt
+
+
+def check_source(binding):
+    """Recompute selected bytes plus HEAD/index tree fingerprints; fail stale."""
+    receipt, source, _ = _load(binding)
+    if (_identity(_directory(binding.repo)) != receipt["repo_identity"]
+            or _source(binding.repo, receipt["read_scope"], receipt["write_scope"],
+                       _limits(receipt["limits"]), source["excluded"])[0] != source):
+        _fail("Selected source or HEAD/index tree is stale")
+    return source
+
+
+def cleanup_snapshot(binding, *, apply=False, state=None, acceptance_status="PENDING", expired=False,
+                     tree_empty=False, active_checks=False, quarantined=False):
+    """C1 filesystem primitive; C5 supplies observed Run retention/process evidence.
+
+    Keep control evidence for Run cleanup. Default is a dry-run, never open a DB.
+    """
+    if (state == "DELIVERED" or state not in {"FAILED", "FAILED_PRE_SUBMIT", "CANCELLED", "ABANDONED", "SUCCEEDED"}
+            or (state == "SUCCEEDED" and acceptance_status not in {"ACCEPTED", "REJECTED"})
+            or not expired or not tree_empty or active_checks or quarantined):
+        return {"eligible": False, "removed": False}
+    receipt, _, _ = _load(binding, allow_missing=True)
+    if not os.path.lexists(binding.workspace):
+        return {"eligible": True, "removed": False}
+    inventory(binding.workspace, receipt["limits"], allow_empty=True)
+    if apply:
+        def remove(folder):
+            _directory(folder)
+            with os.scandir(folder) as entries:
+                children = sorted(e.name for e in entries)
+            for name in children:
+                path = folder / name
+                if stat.S_ISDIR(path.lstat().st_mode):
+                    _info(path, True)
+                    remove(path)
+                else:
+                    _info(path)
+                    path.unlink()
+            folder.rmdir()
+        remove(binding.workspace)
+    return {"eligible": True, "removed": apply}
