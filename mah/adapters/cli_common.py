@@ -12,7 +12,7 @@ from pathlib import Path
 from uuid import UUID
 
 from ..context_bundle import _workspace_snapshot
-from ..ledger import LedgerError, workspace_binding
+from ..ledger import LedgerError, inside_git_workspace, workspace_binding
 from ..run_manager import _bytes
 from ..verifier import TEMPLATES_DIR
 
@@ -52,7 +52,7 @@ def _bundle_workspace_snapshot(workspace):
 
 def _require_bundle_directory(workspace, repo, state):
     if (workspace.is_relative_to(repo) or workspace.is_relative_to(state) or state.is_relative_to(workspace)
-            or any(os.path.lexists(parent / ".git") for parent in (workspace, *workspace.parents))):
+            or inside_git_workspace(workspace)):
         raise LedgerError(20, "agy Bundle workspace must stay outside Git and Harness state")
 
 

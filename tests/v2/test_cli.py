@@ -118,6 +118,28 @@ class CliTests(unittest.TestCase):
                 approved = self.check(0, "grant", "approve", template, "--sha", digest, "--via", "codex_prompt")
                 self.assertEqual(json.loads(approved.stdout)["dispatch_scope"]["timeout_seconds"], timeout)
 
+    def test_agy_worktree_card_create_exits_17_without_card_or_grant(self):
+        from mah.adapters.registry import AGY_WORKTREE_REFUSED
+
+        self.config.write_text('[paths]\nstate_dir = "本機狀態"\n[adapters]\nenabled = ["agy-print"]\n',
+                               encoding="utf-8")
+        worktree = self.root / "worktree"
+        worktree.mkdir()
+        (worktree / ".git").write_text("gitdir: fixture\n", encoding="utf-8")
+        bundle = self.root / "bundle"
+        bundle.mkdir()
+        scope = dict(allowed_targets=[{"adapter": "agy-print", "model": "gemini-4-neon-low", "effort_max": "low"}],
+                     task_sha256=sha256(b"review").hexdigest(), timeout_seconds=60)
+        for card_id, workspace, head in (("legacy-worktree", worktree, {}),
+                                         ("snapshot-worktree", bundle, {"snapshot_head": "a" * 40})):
+            with self.subTest(card_id=card_id):
+                result = self.check(17, "card", "create", "--file", self.card(
+                    card_id, workspace_path=str(workspace), **scope, **head))
+                self.assertIn(AGY_WORKTREE_REFUSED, result.stderr)
+                self.assertIsNone(GrantLedger(self.database).get_card(card_id))
+        self.assertEqual(GrantLedger(self.database).list_grants(), [])
+        self.create("bundle", workspace_path=str(bundle), **scope)
+
     def test_noninteractive_flag_and_pipe_cannot_approve(self):
         digest = self.create()
         args = ("grant", "approve", "demo-1", "--sha", digest)
