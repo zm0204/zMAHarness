@@ -236,3 +236,6 @@
 !/tests/delivery_protocol/fixtures/valid/percent-encoded.sarif
 !/tests/delivery_protocol/fixtures/valid/warning.sarif
 !/tests/delivery_protocol/test_delivery_check.py
+!/mah/delegate_workspace.py
+!/tests/v2/test_delegate_workspace.py
+!/docs/v2/PHASE5B_C1.md
