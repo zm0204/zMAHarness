@@ -2,7 +2,7 @@
 # 規則：表裡沒有的模型一律「未分級」，可手動指定，但不會自動推薦。不要讓程式或 AI 猜等級。
 # 目錄只影響推薦，不影響授權：card create／dispatch 不讀這個檔；Orchestrator 由 registry 硬性拒絕。
 schema_version = 1
-updated = "2026-11-19"
+updated = "2026-12-03"
 tested_cli = { agy = "1.5.16", codex = "0.169.0", claude = "2.1.325" }
 
 [routing]
