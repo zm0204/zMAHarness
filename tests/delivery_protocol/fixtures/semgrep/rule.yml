@@ -1,0 +1,8 @@
+rules:
+  - id: delivery-example-shell
+    languages: [python]
+    message: User-provided text reaches a shell-enabled subprocess.
+    severity: ERROR
+    pattern: subprocess.run($COMMAND, shell=True)
+    metadata:
+      remediation: Supply a fixed executable and structured arguments with shell disabled.

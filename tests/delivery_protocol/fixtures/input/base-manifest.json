@@ -1,0 +1,19 @@
+{
+  "files": {
+    "src/demo.py": {
+      "sha256": "2444f786e42f034e18597b63af89b7c81a37472e74ae1c6b9deb2f32902f0707",
+      "lines": 2,
+      "bytes": 23
+    },
+    "src/deleted.py": {
+      "sha256": "0964dc23f0605d8d1d10faae050b76c5cec2bae2623330381947c7cdee794b82",
+      "lines": 1,
+      "bytes": 13
+    },
+    "src/sp ace.py": {
+      "sha256": "9f56e761d79bfdb34304a012586cb04d16b435ef6130091a97702e559260a2f2",
+      "lines": 1,
+      "bytes": 5
+    }
+  }
+}

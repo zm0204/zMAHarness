@@ -1,0 +1,55 @@
+{
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "fixture-checker",
+          "version": "1.2",
+          "rules": [
+            {
+              "id": "test.R1"
+            },
+            {
+              "id": "test.R2"
+            }
+          ]
+        }
+      },
+      "properties": {
+        "input_digest": "ff1fd2d2c79284200caa15884454557c06c9059cc0feb92bb98a5300831bd6b9",
+        "scan_id": "fixture-scan",
+        "status": "complete",
+        "coverage": "diff",
+        "ruleset_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "errors": []
+      },
+      "results": [
+        {
+          "ruleId": "test.R1",
+          "level": "warning",
+          "message": {
+            "text": "Review the input boundary."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/demo.py"
+                },
+                "region": {
+                  "startLine": 1,
+                  "endLine": 2
+                }
+              }
+            }
+          ],
+          "properties": {
+            "remediation": "Validate input."
+          },
+          "ruleIndex": 1
+        }
+      ]
+    }
+  ]
+}

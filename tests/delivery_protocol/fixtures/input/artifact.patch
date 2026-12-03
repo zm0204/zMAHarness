@@ -1,0 +1,10 @@
+--- a/src/deleted.py
++++ /dev/null
+@@ -1 +0,0 @@
+-flag = False
+--- a/src/demo.py
++++ b/src/demo.py
+@@ -1,2 +1,2 @@
+-value = 0
++value = 1
+ print(value)
