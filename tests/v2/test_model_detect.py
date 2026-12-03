@@ -419,9 +419,13 @@ class DetectionCacheAndModelsReportTests(unittest.TestCase):
         agy = report["detection"]["agy-print"]
         self.assertEqual((agy["status"], agy["detected_count"]), ("ok", 27))
         self.assertNotIn("gemini-pro-orchestrator", agy["unclassified"])
-        self.assertEqual(agy["unclassified"], ["gemini-4-carbon-medium", "gemini-4-carbon-high",
-                                               "gemini-4-carbon-low", "gpt-oss-120b-medium"])
-        orchestrator = {item["key"]: item for item in report["models"]}["gemini-pro-orchestrator"]
+        self.assertEqual(agy["unclassified"], ["gpt-oss-120b-medium"])
+        by_key = {item["key"]: item for item in report["models"]}
+        carbon = by_key["gemini-4-carbon"]
+        self.assertEqual((carbon["status"], carbon["available"]), ("selectable", True))
+        self.assertEqual(carbon["routes"][0]["ids"],
+                         ["gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high"])
+        orchestrator = by_key["gemini-pro-orchestrator"]
         self.assertEqual((orchestrator["status"], orchestrator["available"]), ("refused", False))
         self.assertEqual(orchestrator["routes"][0]["matched_ids"],
                          ["gemini-pro-orchestrator-neon", "gemini-pro-orchestrator", "gemini-pro-orchestrator-argon"])

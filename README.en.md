@@ -2,14 +2,14 @@
 
 # zMAHarness
 
-zMAHarness is a Skill plus a CLI tool that lets your AI agent (Codex or Claude Code), with your consent, ask other models to review, give a second opinion, or research, and then has the controller verify the results itself.
+zMAHarness is a Skill plus a CLI tool that lets your AI agent (Codex, Claude Code, or Antigravity), with your consent, ask other models to review, give a second opinion, or research, and then has the controller verify the results itself.
 
 zMAHarness follows a **Single-Agent First** workflow. The controller agent (Codex Sol High by default for daily work) normally completes tasks on its own. When a critical change would benefit from an independent review, the controller proposes a collaboration and dispatches work only after you agree in the conversation. The controller independently checks the worker's results, decides which suggestions to adopt, and continues the original task.
 
 ## Requirements
 
 - **Operating system** Windows 11.
-- **Controller** Either [Codex Desktop](https://openai.com/codex/) or [Claude Code](https://code.claude.com/docs/).
+- **Controller** [Codex Desktop](https://openai.com/codex/), [Claude Code](https://code.claude.com/docs/), or [Antigravity](https://antigravity.google/).
 - **Gemini Worker (default)** Install the Antigravity CLI (`agy`) from the [official Google documentation](https://antigravity.google/docs/install?tab=cli) and sign in with a personal Google AI Pro subscription. See `python -B -m mah models` for the curated model tiers and the models currently available to your account. Orchestrator models whose IDs start with `gemini-pro-orchestrator-` start their own subagents, and whether the `--settings` deny rules bind those subagents is unverified, so zMAHarness always refuses them (exit code 2 at card creation and dispatch).
 - **Claude Worker (optional)** Install the Claude Code CLI with `npm install -g @anthropic-ai/claude-code`, then sign in with your Claude account by running `claude auth login` (or run `claude` and follow the prompts). zMAHarness passes no API key variable to the Worker (it removes every `ANTHROPIC_` variable), and before showing a card it runs `claude auth status` to confirm that the CLI is signed in with a Claude subscription account; no card is shown when the CLI is signed out, the sign-in has expired, or it uses an API key, `apiKeyHelper`, or a third-party provider. With both checks in place, the Worker uses your Claude subscription and shares the same usage limit as your everyday use of Claude; actual billing still follows your Anthropic account settings. Running `claude` yourself in a terminal is not covered by these checks. Residual risk: your user-level `~/.claude/CLAUDE.md` and user settings such as hooks in `~/.claude/settings.json` are still loaded into the Worker and no flag turns them off; keep them free of anything that writes files, reaches the network, or changes instructions. zMAHarness only launches the native `claude.exe` inside the package, never through npm's `claude.cmd` shim.
 - **GPT Worker (optional)** Install the Codex CLI with `npm install -g @openai/codex`, then sign in with your ChatGPT account by running `codex login`. zMAHarness passes no API key variable to the Worker (it removes every `OPENAI_` variable and every `CODEX_` variable except `CODEX_HOME`), and before showing a card it runs `codex login status` to confirm that the CLI is signed in with a ChatGPT account; no card is shown when the CLI is signed out or signed in with an API key. With both checks in place, the Worker uses your ChatGPT subscription and shares the same usage limit as your everyday use of Codex (`codex-exec` and Codex Desktop draw on the same ChatGPT quota, so the Worker fails once Desktop has used it up); actual billing still follows your OpenAI account settings. A tool item in JSONL makes the result ineligible for acceptance. `codex-exec` **supports Context-Bundle only**. GPT code-mode models may see `functions.exec` and `functions.wait`, whose execution backend must be disabled. Tool declarations are probed automatically before each dispatch, and unknown tools registered by a newer CLI are refused. See `python -B -m mah models` for the GPT models and effort levels available to your account (see the [adapter documentation](docs/ADAPTERS.md#codex-exec) for probe details). If Codex exposes an official no-tools entry point, it will replace this check. Codex may still load global `AGENTS.md` or refresh model metadata during a real run. See the [adapter documentation](docs/ADAPTERS.md#codex-exec). Last tested version: codex-cli 0.169.0 (see the [smoke record](docs/v2/CODEX_SMOKE_TEST.md)). The version is not pinned: after an upgrade, the feature and tool declaration checks run before each dispatch and refuse it if they fail. zMAHarness only launches the native `codex.exe` inside the package, never through npm's `codex.cmd` shim.
@@ -21,11 +21,12 @@ In a regular PowerShell terminal, run `winget install -e --id Python.Python.3.13
 
 | Worker | Acceptance scope |
 | --- | --- |
-| Gemini | **Real dispatch**: T5 triggered a cross-project Second Opinion on the author's real Python project (a table-comparison tool), requesting `gemini-3.8-flash-high · high` via `agy-print` in Context-Bundle mode. The controller adopted the suggestions after independent checking, and the ledger recorded `SUCCEEDED`/`ACCEPTED`. **Offline tests**: re-collection and the Verifier are validated against a de-identified real receipt from a Flash Low Review. Real end-to-end flows for other models and effort levels and the Research template have not been accepted yet; the real Disposable Worktree flow has been accepted through Claude (`agy-print`). |
+| Gemini | **Historical acceptance**. T5 triggered a cross-project Second Opinion on the author's real Python project (a table-comparison tool), requesting `gemini-3.8-flash-high · high` via `agy-print` in Context-Bundle mode. The controller adopted the suggestions after independent checking, and the ledger recorded `SUCCEEDED`/`ACCEPTED`. **Offline tests** validate re-collection and the Verifier against a de-identified real receipt from a Flash Low Review. At the time, acceptance was still pending for other models, effort levels, and the Research template. The Disposable Worktree flow had been accepted through Claude (`agy-print`). Flash has been removed from the agy account and Hydrogen takes its place. |
 | Claude (`agy-print`) | **Real dispatch accepted**: `claude-sonnet-5-5-medium`, Disposable Worktree, Review, `SUCCEEDED`/`ACCEPTED` (2026-11-18); the review target was zMAHarness itself. With Claude, agy puts explanatory text before the JSON; this output is allowed since `28d8a9a`. |
 | Claude (`claude-print`) | **Real dispatch accepted** for the author's real Python project (a table-comparison tool) with `sonnet · medium` and `opus · medium`. Both were Context-Bundle Reviews and ended in `SUCCEEDED`/`ACCEPTED`. The Opus run was accepted on 2026-11-15, and the Worker reported `claude-opus-5-5`. |
 | GPT (`codex-exec`) | **Real dispatch accepted**: the author's real Python project (a table-comparison tool), Claude Code as the controller, `gpt-5.6-terra · medium`, Context-Bundle, `SUCCEEDED`/`ACCEPTED`; `gpt-6.2-sol · low` and `gpt-6.2-sol · medium`, Context-Bundle, `SUCCEEDED`/`ACCEPTED` (2026-11-19). The default GPT recommendation is `gpt-6.2-sol`; `gpt-6.1-terra` is now selectable only, because its one real dispatch produced no output and timed out after 900 seconds. Context-Bundle only. |
 | Terra GUI | V1 file handoff was once tested in an isolated environment. Formal V2 GUI dispatch has not been accepted yet. |
+| API Worker (`openai-api`) | LM Studio passed real dispatch acceptance on 2026-12-02. Cloud providers are not yet supported. [Acceptance record](docs/v2/API_SMOKE_TEST.md) |
 
 Run `python -B -m mah models` (`--all` to list unclassified IDs, `--refresh` to bypass cache) to inspect the model catalog, account detection results, and quota status.
 
@@ -33,7 +34,7 @@ Run `python -B -m mah models` (`--all` to list unclassified IDs, `--refresh` to 
 
 | Term | Meaning |
 | --- | --- |
-| Controller | The AI agent you normally talk to (Codex Desktop or Claude Code). It owns the original task, proposes collaboration, and verifies the Worker's results. |
+| Controller | The AI agent you normally talk to (Codex Desktop, Claude Code, or Antigravity). It owns the original task, proposes collaboration, and verifies the Worker's results. |
 | Worker | Another model that receives the dispatched work. It runs through a local CLI (`agy`, `claude`, `codex`) and performs read-only analysis only. |
 | Adapter | The zMAHarness module that launches one kind of Worker CLI: `agy-print` (Gemini), `claude-print` (Claude), `codex-exec` (GPT). |
 | Card | The collaboration proposal the controller shows in the conversation, listing the model, task, and scope, and waiting for your consent. |
@@ -58,18 +59,19 @@ Set-Location zMAHarness
 .\doctor.ps1
 ```
 
-Setup creates `.local/settings.json` and a working directory inside the clone (used by the V1 file handoff flow; reused if they already exist, and never tracked by Git), and creates the local configuration `%LOCALAPPDATA%\zMAHarness\harness.local.toml`. It registers the engine path, written as an ASCII-escaped literal, in `zmaharness.pth` under the current Python's user site-packages directory, so clone paths containing Chinese characters are supported. The full Skill (including `references/`) is installed to both of the following locations.
+Setup creates `.local/settings.json` and a working directory inside the clone (used by the V1 file handoff flow; reused if they already exist, and never tracked by Git), and creates the local configuration `%LOCALAPPDATA%\zMAHarness\harness.local.toml`. It registers the engine path, written as an ASCII-escaped literal, in `zmaharness.pth` under the current Python's user site-packages directory, so clone paths containing Chinese characters are supported. The full Skill (including `references/`) is installed to the following three locations.
 
 - `%USERPROFILE%\.agents\skills\zmaharness\`
 - `%USERPROFILE%\.claude\skills\zmaharness\`
+- `%USERPROFILE%\.gemini\config\skills\zmaharness\`
 
-Re-running keeps the existing TOML and V1 local settings, and updates the engine registration and both Skill copies. Installation needs only standard user privileges, and the Python side uses only the standard library. Doctor can check offline the CLI import, hints of an `agy.exe` installation, the local TOML, and the consistency of both Skill copies. Actual sign-in, model availability, and Skill loading in the controller UI must be confirmed when you use it.
+Re-running keeps the existing TOML and V1 local settings and updates the engine registration and all three Skill copies. Installation needs only standard user privileges, and the Python side uses only the standard library. Doctor can check the CLI import, hints of an `agy.exe` installation, the local TOML, and the Codex and Claude Code Skill copies offline. Actual sign-in, model availability, and Skill loading in the controller UI must be confirmed when you use it.
 
 Each Doctor line starts with `[通過]` (pass), `[警告]` (warning), `[需人工驗證]` (needs manual check), or `[失敗]` (fail); Doctor output is in Chinese. Only `[失敗]` makes the exit code 1. `[需人工驗證]` marks items Doctor cannot confirm offline (such as sign-in state) and does not mean the installation is broken. An optional Worker that is not installed shows as `[需人工驗證]`; ignore it if you do not use that Worker. The final section, 「V1 檔案交接（舊版相容）」 (V1 file handoff, legacy), only concerns the old GUI file handoff flow.
 
 An existing local TOML keeps its `adapters.enabled` list and never gains new Workers automatically. To use the Claude Worker, add `"claude-print"` to `adapters.enabled` yourself; Doctor shows the line to use when it finds the claude executable but the Worker is not enabled.
 
-The Skill was previously named `harness`. When setup is re-run, an old `harness` directory in either location above is removed automatically if it is confirmed to be an old install of this project. A Skill with the same name that does not belong to this project is always kept, and only a warning is printed.
+The Skill was previously named `harness`. When setup is re-run, it removes an old `harness` directory under `.agents/skills` or `.claude/skills` if it confirms that the directory belongs to an old install of this project. It keeps other Skills with the same name and prints a warning.
 
 ## Collaborating in any project
 
@@ -141,8 +143,7 @@ suggested_controller = "Codex Sol High"
 
 The following items are **planned and not yet implemented**:
 
-1. OpenAI-compatible API worker (DeepSeek, and local models such as Ollama). Supports Context-Bundle only, and requires users to provide their own API key.
-2. Delegated implementation (delegate-implement): the Worker changes code and produces a diff only within a disposable worktree. The controller reviews the diff, applies it itself, and runs tests. Changes are never merged automatically, and every dispatch still requires user consent.
+- Delegated implementation (delegate-implement): the Worker changes code and produces a diff only within a disposable worktree. The controller reviews the diff, applies it itself, and runs tests. Changes are never merged automatically, and every dispatch still requires user consent.
 
 ## Offline verification
 

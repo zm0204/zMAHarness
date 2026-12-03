@@ -2,14 +2,14 @@ English | [README.en.md](README.en.md)
 
 # zMAHarness
 
-zMAHarness 是一套 Skill 加上 CLI 工具，讓你的 AI Agent（Codex 或 Claude Code）在你同意後找其他模型協助審查、提供第二意見或研究，並由主控自己驗收結果。
+zMAHarness 是一套 Skill 加上 CLI 工具，讓你的 AI Agent（Codex、Claude Code 或 Antigravity）在你同意後找其他模型協助審查、提供第二意見或研究，並由主控自己驗收結果。
 
 zMAHarness 採用 **Single-Agent First** 工作流。主控 Agent（日常預設 Codex Sol High）平常自行完成任務。遇到獨立審查有幫助的關鍵變更時，主控會提出協作建議，等你在對話中同意後才派工。主控會獨立核對 Worker 的結果，決定採納哪些建議，並繼續完成原任務。
 
 ## 適用環境
 
 - **作業系統**　Windows 11。
-- **主控**　[Codex Desktop](https://openai.com/codex/) 或 [Claude Code](https://code.claude.com/docs/) 二選一。
+- **主控**　[Codex Desktop](https://openai.com/codex/)、[Claude Code](https://code.claude.com/docs/) 或 [Antigravity](https://antigravity.google/)。
 - **Gemini Worker（預設）**　從 [Google 官方文件](https://antigravity.google/docs/install?tab=cli) 安裝 Antigravity CLI（`agy`），並使用個人 Google AI Pro 訂閱登入。可用的模型分級與帳號實際可用清單以 `python -B -m mah models` 為準。`gemini-pro-orchestrator-` 開頭的 Orchestrator 模型會自行派出子代理，`--settings` 的 deny 規則能否約束子代理尚未驗證，zMAHarness 一律拒絕（出卡與派工皆為結束碼 2）。
 - **Claude Worker（選用）**　以 `npm install -g @anthropic-ai/claude-code` 安裝 Claude Code CLI，再執行 `claude auth login`（或執行 `claude` 依畫面）以 Claude 帳號登入。zMAHarness 啟動 Worker 時不傳入任何 API 金鑰變數（移除所有 `ANTHROPIC_` 開頭的變數），出卡前也會以 `claude auth status` 確認 CLI 是以 Claude 訂閱帳號登入；未登入、登入已到期，或使用 API 金鑰、`apiKeyHelper`、第三方供應商時都不出卡。在這兩項檢查下，Worker 會使用你的 Claude 訂閱，跟你平常使用 Claude 共用同一份用量上限；實際計費仍以 Anthropic 的帳號設定為準。你自己在終端機執行 `claude` 時不受這些檢查保護。殘餘風險：使用者層級的 `~/.claude/CLAUDE.md` 與 `~/.claude/settings.json` 裡的 hooks 等使用者設定仍會載入 Worker，無法以參數關閉；請保持這些設定不含會寫檔、連網或改變指示的內容。zMAHarness 只啟動套件內的原生 `claude.exe`，不經由 npm 的 `claude.cmd` 轉呼。
 - **GPT Worker（選用）**　以 `npm install -g @openai/codex` 安裝 Codex CLI，再執行 `codex login` 以 ChatGPT 帳號登入。zMAHarness 啟動 Worker 時不傳入任何 API 金鑰變數（移除所有 `OPENAI_` 開頭的變數，以及 `CODEX_HOME` 以外的 `CODEX_` 變數），出卡前也會以 `codex login status` 確認 CLI 是以 ChatGPT 帳號登入；未登入或以 API 金鑰登入時都不出卡。在這兩項檢查下，Worker 會使用你的 ChatGPT 訂閱，跟你平常使用 Codex 共用同一份用量上限（`codex-exec` 與 Codex Desktop 共用同一份 ChatGPT 額度，Desktop 用完時 Worker 也會失敗）；實際計費仍以 OpenAI 的帳號設定為準。執行期間只要 JSONL 出現工具項目，該次結果一律判為不可驗收。`codex-exec` **只支援 Context-Bundle**。GPT code-mode 模型可能看見 `functions.exec`、`functions.wait`，兩者的執行端必須停用。每次派工前都會自動探測工具宣告，新版 CLI 註冊的未知工具會被拒絕。帳號實際可用的 GPT 模型與思考程度以 `python -B -m mah models` 為準（探測細節見 [Adapter 說明](docs/ADAPTERS.md#codex-exec)）。若 Codex 日後提供正式零工具入口，將改用該入口。Codex 仍可能載入全域 `AGENTS.md` 或在正式執行時刷新模型目錄，詳見 [Adapter 說明](docs/ADAPTERS.md#codex-exec)。最後實測版本是 codex-cli 0.169.0（見 [smoke 紀錄](docs/v2/CODEX_SMOKE_TEST.md)）；不鎖定版本，升級後由派工前的功能與工具宣告檢查把關，不合格就拒絕派工。zMAHarness 只啟動套件內的原生 `codex.exe`，不經由 npm 的 `codex.cmd` 轉呼。
@@ -21,11 +21,12 @@ zMAHarness 採用 **Single-Agent First** 工作流。主控 Agent（日常預設
 
 | Worker | 驗收範圍 |
 | --- | --- |
-| Gemini | **真實派工**：T5 觸發 作者的實際 Python 專案（表格比對工具）跨專案 Second Opinion，以 Context-Bundle 模式經 `agy-print` 請求 `gemini-3.8-flash-high · high`。主控獨立查核後採納建議，帳本記錄為 `SUCCEEDED`／`ACCEPTED`。**離線測試**：以 Flash Low Review 的去識別化真實收據驗證重收集與 Verifier。其他模型與思考程度、Research 模板的真實端到端流程尚未驗收；Disposable Worktree 的真實端到端流程已由 Claude（`agy-print`）驗收。 |
+| Gemini | **歷史驗收紀錄**：T5 觸發 作者的實際 Python 專案（表格比對工具）跨專案 Second Opinion，以 Context-Bundle 模式經 `agy-print` 請求 `gemini-3.8-flash-high · high`。主控獨立查核後採納建議，帳本記錄為 `SUCCEEDED`／`ACCEPTED`。**離線測試**：以 Flash Low Review 的去識別化真實收據驗證重收集與 Verifier。當時其他模型與思考程度、Research 模板的真實端到端流程尚未驗收；Disposable Worktree 的真實端到端流程已由 Claude（`agy-print`）驗收。Flash 已從 agy 帳號下架，由 Hydrogen 接替。 |
 | Claude（`agy-print`） | **真實派工已驗收**：`claude-sonnet-5-5-medium`，Disposable Worktree，Review，`SUCCEEDED`／`ACCEPTED`（2026-11-18），審查對象是 zMAHarness 本身。agy 搭配 Claude 時會在 JSON 前面加上說明文字，自 `28d8a9a` 起允許這種輸出。 |
 | Claude（`claude-print`） | **真實派工已驗收**：作者的實際 Python 專案（表格比對工具），`sonnet · medium` 與 `opus · medium`。兩筆皆為 Context-Bundle Review，`SUCCEEDED`／`ACCEPTED`。Opus 於 2026-11-15 驗收，Worker 回報的模型為 `claude-opus-5-5`。 |
 | GPT（`codex-exec`） | **真實派工已驗收**：作者的實際 Python 專案（表格比對工具），主控 Claude Code，`gpt-5.6-terra · medium`，Context-Bundle，`SUCCEEDED`／`ACCEPTED`；`gpt-6.2-sol · low` 與 `gpt-6.2-sol · medium`，Context-Bundle，`SUCCEEDED`／`ACCEPTED`（2026-11-19）。GPT 預設建議為 `gpt-6.2-sol`；`gpt-6.1-terra` 改為可指定，它唯一一次真實派工在 900 秒內沒有任何輸出而逾時。只支援 Context-Bundle。 |
 | Terra GUI | 曾以隔離環境實測 V1 檔案交接，V2 正式 GUI 派工尚未驗收。 |
+| API Worker（`openai-api`） | LM Studio 已真實驗收（2026-12-02）。雲端 provider 尚未支援。 [驗收紀錄](docs/v2/API_SMOKE_TEST.md) |
 
 可用的模型目錄、帳號偵測結果與額度狀態以 `python -B -m mah models`（加 `--all` 列出未分級模型、`--refresh` 略過快取）為準。
 
@@ -33,7 +34,7 @@ zMAHarness 採用 **Single-Agent First** 工作流。主控 Agent（日常預設
 
 | 名詞 | 意思 |
 | --- | --- |
-| 主控 | 你平常對話的 AI Agent（Codex Desktop 或 Claude Code）。它負責原任務、提出協作建議，並驗收 Worker 的結果。 |
+| 主控 | 你平常對話的 AI Agent（Codex Desktop、Claude Code 或 Antigravity）。它負責原任務、提出協作建議，並驗收 Worker 的結果。 |
 | Worker | 被派工的另一個模型，經由本機 CLI（`agy`、`claude`、`codex`）執行，只做唯讀分析。 |
 | Adapter | zMAHarness 啟動某一種 Worker CLI 的模組：`agy-print`（Gemini）、`claude-print`（Claude）、`codex-exec`（GPT）。 |
 | 卡片 | 主控在對話中顯示的協作建議，列出模型、任務與範圍，等你同意。 |
@@ -58,18 +59,19 @@ Set-Location zMAHarness
 .\doctor.ps1
 ```
 
-初始化會在 clone 目錄內建立 `.local/settings.json` 與工作目錄（V1 檔案交接流程使用，已存在時沿用，不會進入 Git），並建立本機設定 `%LOCALAPPDATA%\zMAHarness\harness.local.toml`。它會將引擎路徑以 ASCII 跳脫格式註冊到目前 Python 的使用者套件目錄 `zmaharness.pth`，可支援中文 clone 路徑。完整 Skill（含 `references/`）會同步安裝到以下兩處。
+初始化會在 clone 目錄內建立 `.local/settings.json` 與工作目錄（V1 檔案交接流程使用，已存在時沿用，不會進入 Git），並建立本機設定 `%LOCALAPPDATA%\zMAHarness\harness.local.toml`。它會將引擎路徑以 ASCII 跳脫格式註冊到目前 Python 的使用者套件目錄 `zmaharness.pth`，可支援中文 clone 路徑。完整 Skill（含 `references/`）會同步安裝到以下三處。
 
 - `%USERPROFILE%\.agents\skills\zmaharness\`
 - `%USERPROFILE%\.claude\skills\zmaharness\`
+- `%USERPROFILE%\.gemini\config\skills\zmaharness\`
 
-重跑會保留現有 TOML 和 V1 本機設定，並更新引擎註冊及兩處 Skill。安裝只需要一般使用者權限，Python 端只用標準函式庫。Doctor 可離線檢查 CLI 匯入、`agy.exe` 的安裝線索、本機 TOML 與兩處 Skill 的一致性。實際登入、模型可用性及主控介面的 Skill 載入需在使用時確認。
+重跑會保留現有 TOML 和 V1 本機設定，並更新引擎註冊及三處 Skill。安裝只需要一般使用者權限，Python 端只用標準函式庫。Doctor 可離線檢查 CLI 匯入、`agy.exe` 的安裝線索、本機 TOML 與 Codex、Claude Code 兩處 Skill 的一致性。實際登入、模型可用性及主控介面的 Skill 載入需在使用時確認。
 
 Doctor 的每一行以 `[通過]`、`[警告]`、`[需人工驗證]` 或 `[失敗]` 開頭。只有 `[失敗]` 會讓結束碼變成 1；`[需人工驗證]` 是 Doctor 無法離線確認的項目（例如登入狀態），不代表安裝有問題。沒有安裝的選用 Worker 會顯示為 `[需人工驗證]`，不使用該 Worker 時可以忽略。輸出最後的「V1 檔案交接（舊版相容）」段落只與舊的 GUI 檔案交接流程有關。
 
 舊安裝的本機 TOML 會保留原本的 `adapters.enabled`，不會自動加入新的 Worker。要使用 Claude Worker，請手動把 `"claude-print"` 加進 `adapters.enabled`；Doctor 找到 claude 執行檔但尚未啟用時會提示寫法。
 
-Skill 舊名為 `harness`。重跑安裝時，若上述兩處的舊 `harness` 目錄確認是本專案的舊安裝，會自動移除；同名但不屬於本專案的 Skill 一律保留，只顯示警告。
+Skill 舊名為 `harness`。重跑安裝時，若 `.agents/skills` 或 `.claude/skills` 裡的舊 `harness` 目錄確認是本專案的舊安裝，會自動移除。同名但不屬於本專案的 Skill 一律保留，只顯示警告。
 
 ## 在任意專案協作
 
@@ -109,7 +111,7 @@ Skill 舊名為 `harness`。重跑安裝時，若上述兩處的舊 `harness` �
   - `git worktree prune` 只在 `--apply`、而且該 repo 所有可 prune 的登記都位於 `worktrees` 底下時才執行，否則只回報；只列出時，`prune` 清單以 `status: 將執行` 標示 `--apply` 會執行的 prune，但不實際執行。Run 目錄因檔案被鎖住等原因刪除失敗時，該 Run 保留並標示 `delete_failed`（附錯誤訊息），其餘項目照常處理並輸出報告。快照提交不另外清理，由 Git 自己的 gc 回收。
 - **Run 卡住時**：`mah cleanup` 不會碰未結束的 Run。若 Run 卡住（例如所有派工都以結束碼 13 被拒），執行 `mah resolve <run_id> --mark-failed --reason "<原因>"` 結束它，Run 會變成 `FAILED`，Grant 不退回；不要手動刪除未結束 Run 的收據檔，否則它無法正常收集。
 - **codex-exec 一律以結束碼 17 拒絕，訊息提到 system Codex configuration 或 Windows Codex policy**：`C:\ProgramData\OpenAI\Codex\config.toml`、`requirements.toml` 或登錄檔 `HKLM\SOFTWARE\Policies\OpenAI\Codex` 的 `RequirementsPath` 存在時，Codex 會套用這些系統層設定，`--ignore-user-config` 擋不住，可能改變模型供應商、模型目錄或工具，所以 zMAHarness 一律拒絕。若這些檔案是你自己建立的，移除或改名後重試；若由公司管理，請不要繞過，改用其他 Worker。
-- **移除 zMAHarness**：刪除 Python 使用者套件目錄中的 `zmaharness.pth`（位置可用 `python -m site --user-site` 查詢）、上述兩處 `zmaharness` Skill 目錄，以及 `%LOCALAPPDATA%\zMAHarness`，最後刪除 clone 目錄。
+- **移除 zMAHarness**　刪除 Python 使用者套件目錄中的 `zmaharness.pth`（位置可用 `python -m site --user-site` 查詢）、上述三處 `zmaharness` Skill 目錄，以及 `%LOCALAPPDATA%\zMAHarness`，最後刪除 clone 目錄。
 - **Worker 執行檔**：zMAHarness 只從 PATH 中的絕對路徑尋找 `claude`、`codex`、`agy`，不使用目前目錄或相對路徑下的同名檔案；解析結果位於目標專案、工作樹或 Bundle 目錄內時一律拒絕（結束碼 14）。
 - **既有安裝**：新設定尚未建立時，`mah` 會退回舊的 `%LOCALAPPDATA%\MultiAgentHarness\harness.local.toml`（若存在）。執行新版初始化後會優先使用新設定。舊 Ledger 與 Run 保留在原處，查詢或收尾舊 Run 時在子命令前指定 `--config <舊設定檔>`。
 - **其他專案找不到 `mah`**：確認該終端與安裝時使用相同的 Python，並啟用 Python 使用者套件目錄。移動 clone 或更換 Python 後請重跑安裝。也可暫時將引擎根目錄加入 `PYTHONPATH`。
@@ -141,8 +143,7 @@ suggested_controller = "Codex Sol High"
 
 以下項目**規劃中，尚未實作**：
 
-1. OpenAI 相容 API Worker（DeepSeek、Ollama 等本地模型）。僅支援 Context-Bundle，需使用者自行提供 API 金鑰。
-2. 委派實作（delegate-implement）：Worker 只在可拋棄的 worktree 內修改程式並產出 diff，由主控審查、自行套用並跑測試，絕不自動合併；每次派工仍需使用者同意。
+- 委派實作（delegate-implement）：Worker 只在可拋棄的 worktree 內修改程式並產出 diff，由主控審查、自行套用並跑測試，絕不自動合併；每次派工仍需使用者同意。
 
 ## 離線驗證
 

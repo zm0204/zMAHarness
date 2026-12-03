@@ -28,6 +28,6 @@ schema_version = 1
 # task = "research"
 # level = "light"
 # picks = [
-#   { model = "gemini-3.8-flash", effort = "low" },
+#   { model = "gemini-4-hydrogen", effort = "low" },
 #   { model = "gpt-oss-120b", effort = "medium" },
 # ]

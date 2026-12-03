@@ -384,7 +384,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(values["approval"]["mode"], "codex_prompt")
         for template in ("review", "second_opinion", "research"):
             self.assertEqual(values["defaults"][template],
-                             {"adapter": "agy-print", "model": "gemini-3.8-flash-low", "effort": "low"})
+                             {"adapter": "agy-print", "model": "gemini-4-hydrogen-low", "effort": "low"})
         self.assertEqual(values["defaults"]["delegate_implement"]["adapter"], "codex-exec")
         self.assertFalse(missing_config.exists())
 
