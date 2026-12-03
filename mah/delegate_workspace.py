@@ -127,7 +127,7 @@ def _directory(path):
         _fail("Snapshot requires local paths")
     for parent in reversed((path, *path.parents)):
         _info(parent, True)
-    return path
+    return path.resolve(strict=True)
 
 
 def _identity(path):
@@ -349,7 +349,7 @@ def _outside(path):
             _directory(parent)
         if os.path.lexists(parent / ".git"):
             _fail("Snapshot storage must stay outside Git worktrees")
-    return path
+    return path.resolve()
 
 
 def prepare_snapshot(repo, run_id, read_scope, write_scope, limits=None, *, worktree_root, runs_root, excluded=()):

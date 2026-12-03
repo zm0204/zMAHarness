@@ -433,6 +433,23 @@ class SnapshotTests(unittest.TestCase):
             dw.prepare_snapshot(self.repo, "../escape", ["a.txt"], [],
                                 worktree_root=binding.worktree_root, runs_root=binding.runs_root)
 
+    def test_windows_short_root_names_are_canonicalized_after_link_checks(self):
+        source = self.repo
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            short_name = ctypes.windll.kernel32.GetShortPathNameW
+            short_name.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+            short_name.restype = wintypes.DWORD
+            output = ctypes.create_unicode_buffer(32768)
+            self.assertGreater(short_name(str(source), output, len(output)), 0)
+            source = Path(output.value)
+        binding = dw.prepare_snapshot(source, "run-" + uuid4().hex, ["a.txt"], [],
+                                      worktree_root=self.root / "workers", runs_root=self.root / "runs")
+        self.assertEqual(binding.repo, self.repo.resolve())
+        self.assertEqual(binding.worktree_root, (self.root / "workers").resolve())
+        dw.check_snapshot(binding)
+
 
 if __name__ == "__main__":
     unittest.main()
