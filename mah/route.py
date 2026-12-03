@@ -518,6 +518,10 @@ def _refused_override_reason(catalog, text, adapter_hint=None, config=None):
         if reason is not None:
             return reason
     provider, raw_model = _api_override_target(config, text) if adapter_hint in (None, "openai-api") else (None, None)
+    if provider is not None:
+        reason = registry.refused_model_reason("openai-api", text)
+        if reason is not None:
+            return reason
     lowered = text.casefold()
     for model in catalog.models:
         if model.status != "refused":
@@ -951,7 +955,7 @@ def _route_override(common, catalog, *, task, level, mode, controller, override,
 
 
 def _route_normal(common, catalog, *, task, level, mode, controller, refresh, verbose, now, warnings,
-                  force_effort=None, overall_timeout=OVERALL_TIMEOUT_SECONDS):
+                  force_effort=None, overall_timeout=OVERALL_TIMEOUT_SECONDS, suggest_mode=True):
     config = common.config
     max_effort = config.values["limits"]["max_effort"]
     tight_percent = catalog.routing.tight_percent
@@ -972,6 +976,25 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
     cell_picks = cell.picks
     if force_effort is not None:
         cell_picks = tuple(PickSpec(model=p.model, effort=force_effort, option3=p.option3) for p in cell.picks)
+
+    def with_mode_hint(result):
+        if suggest_mode:
+            other_mode = "bundle" if mode == "worktree" else "worktree"
+            try:
+                alternative = _route_normal(
+                    common, catalog, task=task, level=level, mode=other_mode, controller=controller,
+                    refresh=refresh, verbose=False, now=now, warnings=warnings,
+                    force_effort=force_effort, overall_timeout=overall_timeout, suggest_mode=False,
+                )
+            except Exception:
+                # A best-effort hint must preserve the requested mode's original result.
+                return result
+            worker = alternative.get("recommended")
+            if alternative["ok"] and alternative["card"] and worker is not None:
+                result["reasons"].append(
+                    f"改用 --mode {other_mode} 可用 {worker['adapter']}（{worker['display']}）"
+                )
+        return result
 
     skipped = []
     cell_candidates = _expand_picks(catalog, cell_picks, config)
@@ -1006,7 +1029,7 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
         }
         if verbose:
             out.update(_verbose_payload({}, {}, skipped, config))
-        return out
+        return with_mode_hint(out)
 
     # Only query adapters and quota pools actually needed after static filtering (spec §5.2 & §9.1).
     needed_adapters = [c.route.adapter for c in (*static_cell, *static_opt3)]
@@ -1113,7 +1136,7 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
             }
         if verbose:
             out.update(_verbose_payload(detected, quota_states, skipped, config))
-        return out
+        return with_mode_hint(out)
 
     # Option 3 selection (§5.2 & §5.3 & Appendix C D7).
     option3 = None

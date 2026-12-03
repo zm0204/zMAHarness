@@ -243,6 +243,10 @@ def policy_for(name):
 
 def refused_model_reason(name, model):
     """The user-facing reason when the Adapter refuses this model ID, otherwise None."""
+    if name == "openai-api" and isinstance(model, str):
+        raw_model = model.split(":", 1)[-1]
+        if re.search(r"(?:^|[-_/])(?:embed|embeddings?)(?:$|[-_/:])", raw_model, re.IGNORECASE):
+            return f"openai-api 不接受 embedding 模型 {model}：無法作為 Worker"
     prefixes, reason = REFUSED_MODELS.get(name, ((), None))
     if isinstance(model, str) and any(model.lower().startswith(prefix.lower()) for prefix in prefixes):
         # One pass: braces in the reason or in a substituted value are never parsed, so this cannot raise.

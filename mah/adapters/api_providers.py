@@ -281,6 +281,7 @@ def list_provider_models(config, *, providers=None, refresh=False, allow_cloud=F
     from ..model_detect import ListResult
     from .. import process_tree
     from .api_transport import execute_request
+    from .registry import refused_model_reason
 
     configured = configured_providers(config)
 
@@ -311,6 +312,8 @@ def list_provider_models(config, *, providers=None, refresh=False, allow_cloud=F
             target = f"{name}:{raw}"
             # A server may echo the authorization token; never publish it even as a model ID.
             if secret and secret in target:
+                continue
+            if refused_model_reason("openai-api", target) is not None:
                 continue
             if not valid_id(TARGET_ID, raw) or not valid_id(TARGET_ID, target):
                 rejected.append(target)
