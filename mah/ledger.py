@@ -27,6 +27,9 @@ SNAPSHOT_HEAD_FIELD = "snapshot_head"
 SNAPSHOT_HEAD = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max", "ultra")
 TERMINAL_STATES = ("SUCCEEDED", "FAILED", "FAILED_PRE_SUBMIT", "CANCELLED", "ABANDONED")
+# Execution may be over while delivery verification is still pending. Keep the
+# old terminal set for cleanup; DELIVERED assets must never become cleanable.
+EXECUTION_TERMINAL_STATES = (*TERMINAL_STATES, "DELIVERED")
 REFUND_STATES = {"CANCELLED", "FAILED_PRE_SUBMIT"}
 PRE_SUBMIT_REASONS = {"auth_missing", "unknown_flag", "model_not_found", "config_parse_error", "process_not_started"}
 AGY_OUTPUT_CONFLICT = "structured_output_conflict"
@@ -38,7 +41,8 @@ TRANSITIONS = {
     "PREPARED": {"LAUNCHING", "CANCELLED"},
     "LAUNCHING": {"RUNNING", "SUBMISSION_UNKNOWN", "FAILED_PRE_SUBMIT", "CANCELLED"},
     "RUNNING": {"COLLECTING", "TIMED_OUT", "SUBMISSION_UNKNOWN"},
-    "COLLECTING": {"SUCCEEDED", "FAILED"},
+    "COLLECTING": {"SUCCEEDED", "FAILED", "DELIVERED"},
+    "DELIVERED": {"SUCCEEDED", "FAILED"},
     "TIMED_OUT": {"COLLECTING", "FAILED", "RUNNING"},
     "SUBMISSION_UNKNOWN": {"COLLECTING", "ABANDONED", "FAILED", "RUNNING"},
 }
@@ -46,7 +50,7 @@ IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 TARGET_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}")
 RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}-[0-9a-f]{32}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
-BUSY_QUERY = "SELECT 1 FROM runs WHERE state NOT IN (?, ?, ?, ?, ?)"
+BUSY_QUERY = "SELECT 1 FROM runs WHERE state NOT IN (" + ",".join("?" for _ in EXECUTION_TERMINAL_STATES) + ")"
 GRANTS_WITH_CARD_HASH = "SELECT grants.*, cards.content_sha256 FROM grants JOIN cards USING (card_id)"
 
 
@@ -461,13 +465,13 @@ class GrantLedger:
             return LedgerError(2, "Run ID has already been reserved")
         if grant["status"] == "EXHAUSTED" or grant["used_dispatches"] >= grant["max_dispatches"]:
             return LedgerError(11, "Grant has no remaining dispatches")
-        if db.execute(BUSY_QUERY + " LIMIT 1", TERMINAL_STATES).fetchone():
+        if db.execute(BUSY_QUERY + " LIMIT 1", EXECUTION_TERMINAL_STATES).fetchone():
             return LedgerError(13, "Another run is still active")
         return None
 
     def transition(self, run_id, expected, state, *, reason=None):
         """Transition existing offline callers; evidence-bearing steps use RunManager."""
-        if state in ("RUNNING", "COLLECTING", "SUCCEEDED"):
+        if state in ("RUNNING", "COLLECTING", "SUCCEEDED", "DELIVERED"):
             raise LedgerError(20, "Run Manager evidence is required")
         if reason is not None and state != "FAILED_PRE_SUBMIT":
             raise LedgerError(2, "This transition does not accept a reason")
@@ -480,6 +484,9 @@ class GrantLedger:
     def _transition(self, db, run, state, *, reason=None, evidence=None, pid=None,
                     conversation_id=None, exit_code=None, result_sha256=None):
         expected = run["state"]
+        if state == "DELIVERED" or (expected == "DELIVERED" and state in {"SUCCEEDED", "FAILED"}):
+            from .delivery_ledger import require_run_evidence
+            require_run_evidence(db, run, state, evidence)
         replaying_output = (
             expected == "FAILED" and state == "COLLECTING" and reason == "agy_output_recollected"
             and policy_for(run["adapter"]).replays_structured_output and run["state_reason"] == AGY_OUTPUT_CONFLICT
@@ -509,12 +516,12 @@ class GrantLedger:
         changed = db.execute(
             """UPDATE runs SET state = ?, state_reason = ?,
                launched_at = COALESCE(?, launched_at),
-               finished_at = CASE WHEN ? THEN NULL ELSE COALESCE(?, finished_at) END,
+               finished_at = CASE WHEN ? THEN NULL ELSE COALESCE(finished_at, ?) END,
                dispatch_consumed = ?, pid = COALESCE(?, pid), conversation_id = COALESCE(?, conversation_id),
                exit_code = COALESCE(?, exit_code), result_sha256 = COALESCE(?, result_sha256)
                WHERE run_id = ? AND state = ?""",
             (state, reason, now if state == "LAUNCHING" else None, replaying_output,
-             now if state in TERMINAL_STATES else None, 0 if refund else run["dispatch_consumed"],
+             now if state in EXECUTION_TERMINAL_STATES else None, 0 if refund else run["dispatch_consumed"],
              pid, conversation_id, exit_code, result_sha256, run_id, expected),
         ).rowcount
         if not changed:
@@ -543,7 +550,7 @@ class GrantLedger:
         if result_sha256 is not None:
             detail["result_sha256"] = result_sha256
         event(db, run_id, now, expected, state, detail)
-        if state in TERMINAL_STATES and not refund:
+        if state in EXECUTION_TERMINAL_STATES and not refund:
             db.execute(
                 """UPDATE grants SET status = 'EXHAUSTED'
                    WHERE grant_id = ? AND status = 'ACTIVE' AND used_dispatches = max_dispatches""",

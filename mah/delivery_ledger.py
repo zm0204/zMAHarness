@@ -1,0 +1,488 @@
+"""C4 append-only delivery Ledger. No CLI, Adapter, scanner or process launcher.
+
+The controller supplies archived C3 receipts, not Worker JSON. C2 seal rehashes,
+selected source/HEAD/index observations, and all filesystem/Git work happen before
+BEGIN IMMEDIATE; only SQL/CAS runs inside. C5 handles failed observations by
+appending invalidated (which atomically fails a DELIVERED Run).
+"""
+from contextlib import closing
+import base64
+import binascii
+from dataclasses import asdict
+from datetime import datetime
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+
+from .db import connect, transaction
+from .delivery_artifact import SealedDelivery, verify_delivery
+from . import delegate_workspace as dw
+from .delivery_protocol import validator
+from .delivery_protocol.validator import PROTOCOL_REVISION, compute_input_digest
+from .ledger import LedgerError, SHA256, dump, event, timestamp, valid_id
+
+ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_:-]{0,127}")
+TREE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+CORE = {'integrity', 'paths', 'scope', 'size', 'secret_patterns'}
+COMMON = {'schema_version', 'receipt_sha256'}
+FIELDS = {
+    'sealed': {'patch_sha256', 'source_manifest_sha256', 'base_manifest_sha256',
+               'candidate_manifest_sha256', 'source_head', 'base_tree', 'candidate_tree',
+               'task_sha256', 'card_sha256', 'grant_id', 'adapter', 'model_requested',
+               'permission_profile_sha256', 'policy_sha256', 'modules'},
+    'check_started': {'check_id', 'predecessor_seq', 'input_digests', 'policy_sha256',
+                      'source_manifest_sha256', 'base_tree'},
+    'check_finished': {'check_id', 'predecessor_seq', 'input_digests', 'policy_sha256',
+                       'core_receipt_sha256', 'check_receipt_sha256', 'core_checks', 'checker_exited', 'result'},
+    'override': {'check_id', 'patch_sha256', 'input_digests', 'report_sha256s', 'policy_sha256',
+                 'finding_ids', 'reason', 'approved_via', 'decision_ref', 'decision_sha256',
+                 'source_manifest_sha256', 'base_tree'},
+    'verified': {'check_id', 'override_seq', 'verification_receipt_sha256', 'review_sha256',
+                 'apply_sha256', 'tests_sha256', 'actual_manifest_sha256', 'actual_tree', 'verified_at'},
+    'decision': {'decision', 'reason', 'approved_via', 'decision_ref', 'decision_sha256',
+                 'verification_receipt_sha256'},
+    'invalidated': {'reason', 'observation_sha256'},
+    'discarded': {'reason', 'observation_sha256'},
+}
+ACTORS = {'sealed': {'mah'}, 'check_started': {'mah'}, 'check_finished': {'mah'},
+          'override': {'user'}, 'verified': {'controller'}, 'decision': {'user'},
+          'invalidated': {'mah'}, 'discarded': {'mah', 'user'}}
+
+
+def _require(condition, reason):
+    if not condition:
+        raise LedgerError(20, reason)
+
+
+def _text(value):
+    return isinstance(value, str) and bool(value.strip()) and len(value) <= 2048
+
+
+def _hashes(value, *, nonempty=True):
+    return (isinstance(value, dict) and (bool(value) or not nonempty)
+            and all(_text(k) and valid_id(SHA256, v) for k, v in value.items()))
+
+
+def _modules(modules):
+    _require(isinstance(modules, list), 'Configured modules must be a list')
+    for item in modules:
+        _require(isinstance(item, dict) and item.keys() == {'name', 'version', 'ruleset_sha256', 'config_sha256'}
+                 and all(_text(item.get(k)) for k in ('name', 'version'))
+                 and all(valid_id(SHA256, item.get(k)) for k in ('ruleset_sha256', 'config_sha256')),
+                 'Invalid configured module identity')
+    _require(len({m['name'] for m in modules}) == len(modules), 'Duplicate module name')
+
+
+def _typed_payload(kind, actor, payload):
+    _require(kind in FIELDS and actor in ACTORS[kind], 'Unknown event kind or actor')
+    try:
+        payload = json.loads(json.dumps(payload, allow_nan=False))
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise LedgerError(20, 'Invalid event JSON') from exc
+    _require(isinstance(payload, dict) and payload.keys() == COMMON | FIELDS[kind]
+             and type(payload['schema_version']) is int and payload['schema_version'] == 1,
+             'Event payload does not match its versioned whitelist')
+    for key, value in payload.items():
+        if key.endswith('_sha256'):
+            _require((kind == 'decision' and key == 'verification_receipt_sha256' and value is None)
+                     or valid_id(SHA256, value), 'Invalid event hash: ' + key)
+        if key in {'source_head', 'base_tree', 'candidate_tree', 'actual_tree'}:
+            _require(valid_id(TREE, value), 'Invalid Git tree/head')
+    if 'check_id' in payload:
+        _require(valid_id(ID, payload['check_id']), 'Invalid check ID')
+    if 'predecessor_seq' in payload:
+        _require(type(payload['predecessor_seq']) is int and payload['predecessor_seq'] > 0,
+                 'Invalid check predecessor')
+    if 'input_digests' in payload:
+        _require(_hashes(payload['input_digests']) and payload['input_digests'].keys() <= {'diff', 'worktree'},
+                 'Invalid input digests')
+    if kind == 'sealed':
+        _modules(payload['modules'])
+    if kind in {'override', 'decision'}:
+        _require(all(_text(payload[k]) for k in ('reason', 'decision_ref'))
+                 and payload['approved_via'] in {'codex_prompt', 'manual_cli', 'windows_gui'}
+                 and not payload['decision_ref'].lower().startswith(('card:', 'grant:')),
+                 'An explicit delivery decision is required; card approval is not a decision')
+    if kind == 'override':
+        ids = payload['finding_ids']
+        _require(isinstance(ids, list) and ids and all(_text(i) for i in ids)
+                 and len(set(ids)) == len(ids) and _hashes(payload['report_sha256s']), 'Invalid finding/report binding')
+    if kind == 'check_finished':
+        checks = payload['core_checks']
+        _require(isinstance(checks, dict) and checks.keys() == CORE and all(type(v) is bool for v in checks.values())
+                 and payload['checker_exited'] is True, 'Completed core and checker exit evidence required')
+        for module in payload['result'].get('modules', []):
+            if 'report_base64' in module:
+                try:
+                    raw = base64.b64decode(module.pop('report_base64'), validate=True)
+                except (ValueError, binascii.Error) as exc:
+                    raise LedgerError(20, 'Invalid raw report encoding') from exc
+                _require(sha256(raw).hexdigest() == module.get('report_sha256'), 'Raw report hash mismatch')
+    if kind == 'verified':
+        _require(payload['override_seq'] is None or (type(payload['override_seq']) is int and payload['override_seq'] > 0),
+                 'Invalid override sequence')
+        try:
+            verified_at = datetime.fromisoformat(payload['verified_at'])
+            _require(verified_at.utcoffset() is not None and verified_at.utcoffset().total_seconds() == 0,
+                     'Verification timestamp must be UTC')
+        except (ValueError, TypeError) as exc:
+            raise LedgerError(20, 'Invalid verification timestamp') from exc
+    if kind == 'decision':
+        _require(payload['decision'] in {'accept', 'reject'}, 'Invalid decision')
+    if kind in {'invalidated', 'discarded'}:
+        _require(_text(payload['reason']), 'An invalidation/discard reason is required')
+    return payload
+
+
+def _payload(kind, actor, payload):
+    try:
+        return _typed_payload(kind, actor, payload)
+    except (TypeError, KeyError, AttributeError, OverflowError) as exc:
+        raise LedgerError(20, 'Malformed typed event payload') from exc
+
+
+def _events(db, delivery_id):
+    return [dict(row) | {'payload': json.loads(row['payload_json'])} for row in db.execute(
+        'SELECT * FROM delivery_events WHERE delivery_id=? ORDER BY seq', (delivery_id,))]
+
+
+def project(events):
+    """Pure projection; no persistent delivery state or projection cache."""
+    out = dict(seq=0, validity='valid', gate='pending', accepted='pending', override_applied=False,
+               override_seq=None, verified=False, check_id=None, verified_at=None)
+    for item in events:
+        kind, p = item['kind'], item['payload']
+        out['seq'] = item['seq']
+        if kind == 'check_started':
+            out.update(gate='pending', check_id=p['check_id'], override_applied=False, override_seq=None)
+        elif kind == 'check_finished':
+            out['gate'] = p['result']['verdict'].lower()
+        elif kind == 'override':
+            out.update(gate='ready', override_applied=True, override_seq=item['seq'])
+        elif kind == 'verified':
+            out.update(verified=True, verified_at=p['verified_at'])
+        elif kind == 'decision':
+            out['accepted'] = 'accepted' if p['decision'] == 'accept' else 'rejected'
+        elif kind in {'invalidated', 'discarded'}:
+            out['validity'] = ('discarded' if kind == 'discarded' else
+                               'stale' if p['reason'] == 'stale' else 'invalid')
+    if out['validity'] != 'valid':
+        out.update(gate='blocked', override_applied=False, override_seq=None)
+    return out
+
+
+def _gate(result, sealed):
+    """Validate the C3 runner shape and recompute override eligibility, never trust pass strings."""
+    allowed = {'verdict', 'category', 'modules', 'protocol_revision', 'schema_sha256s', 'policy_sha256',
+               'coverage', 'notice', 'reason'}
+    _require(isinstance(result, dict) and result.keys() <= allowed and result.get('verdict') in {'READY', 'BLOCKED'}
+             and isinstance(result.get('modules'), list) and result.get('protocol_revision') == PROTOCOL_REVISION,
+             'Invalid C3 result')
+    _require('policy_sha256' not in result or result['policy_sha256'] == sealed['policy_sha256'], 'Result policy changed')
+    category = result.get('category')
+    _require(category in {None, 'finding_high', 'artifact_invalid', 'stale', 'core_failed', 'checker_error'},
+             'Unknown gate error category')
+    configured = {m['name']: m for m in sealed['modules']}
+    complete, reports, findings, seen = True, {}, set(), set()
+    for module in result['modules']:
+        allowed_module = {'name', 'version', 'ruleset_sha256', 'config_sha256', 'verdict', 'material_sha256s',
+                          'report_sha256', 'report_base64', 'coverages', 'findings', 'failed', 'diagnostics', 'reason', 'category'}
+        _require(isinstance(module, dict) and module.keys() <= allowed_module, 'Invalid C3 module result')
+        name = module.get('name')
+        _require(name in configured and name not in seen and
+                 all(module.get(k) == v for k, v in configured[name].items()), 'Module identity/policy changed')
+        seen.add(name)
+        module_ok = (module.get('failed') is False and 'reason' not in module
+                     and module.get('category') in {None, 'finding_high'}
+                     and valid_id(SHA256, module.get('report_sha256'))
+                     and isinstance(module.get('findings'), list)
+                     and isinstance(module.get('coverages'), list) and bool(module['coverages'])
+                     and set(module['coverages']) <= {'diff', 'worktree'}
+                     and _hashes(module.get('material_sha256s')))
+        complete &= module_ok
+        if not module_ok:
+            continue
+        reports[name] = module['report_sha256']
+        high = False
+        for finding in module['findings']:
+            _require(isinstance(finding, dict) and _text(finding.get('id')) and finding.get('module') == name
+                     and finding.get('severity') in {'critical', 'high', 'medium', 'low', 'info'}, 'Invalid C3 finding')
+            if finding['severity'] in {'high', 'critical'}:
+                _require(finding['id'].startswith(module['report_sha256'] + ':'), 'Finding/report hash mismatch')
+                _require(finding['id'] not in findings, 'Duplicate blocking finding')
+                findings.add(finding['id'])
+                high = True
+        _require(module.get('verdict') == ('BLOCKED' if high else 'READY') and
+                 module.get('category') == ('finding_high' if high else None), 'Module verdict contradicts findings')
+    complete &= seen == configured.keys()
+    if category not in {'artifact_invalid', 'stale', 'core_failed', 'checker_error'}:
+        _require(complete and result.get('policy_sha256') == sealed['policy_sha256']
+                 and _hashes(result.get('schema_sha256s')), 'Gate is missing complete bound module/schema evidence')
+        _require(category == ('finding_high' if findings else None) and
+                 result['verdict'] == ('BLOCKED' if findings else 'READY'), 'Gate verdict contradicts findings')
+        if not configured:
+            _require(result.get('coverage') == 'core-only' and not result['modules'], 'Invalid core-only coverage')
+        else:
+            _require(isinstance(result.get('coverage'), list) and
+                     set(result['coverage']) == {c for m in result['modules'] for c in m['coverages']},
+                     'Gate coverage contradicts modules')
+    else:
+        _require(result['verdict'] == 'BLOCKED', 'Errors cannot be READY')
+    return complete and category == 'finding_high' and bool(findings), reports, findings
+
+
+def require_run_evidence(db, run, state, evidence):
+    """Pure SQL guard shared by *all* Run transition entry points."""
+    _require(run['template'] == 'delegate-implement' and isinstance(evidence, dict), 'Delivery evidence required')
+    row = db.execute('SELECT * FROM deliveries WHERE run_id=?', (run['run_id'],)).fetchone()
+    _require(row is not None, 'A sealed delivery is required')
+    history = _events(db, row['delivery_id'])
+    view = project(history)
+    _require(history and evidence == {'delivery_id': row['delivery_id'], 'delivery_seq': history[-1]['seq'],
+                                     'receipt_sha256': row['receipt_sha256']}, 'Stale or missing delivery evidence')
+    if state == 'DELIVERED':
+        p = history[-1]['payload']
+        _require(run['state'] == 'COLLECTING' and history[-1]['kind'] == 'check_finished'
+                 and view['validity'] == 'valid' and view['gate'] in {'ready', 'blocked'}
+                 and p['checker_exited'] is True and all(p['core_checks'].values())
+                 and p['result'].get('category') in {None, 'finding_high', 'checker_error'}, 'First complete gate is required')
+    elif state == 'SUCCEEDED':
+        _require(run['state'] == 'DELIVERED' and history[-1]['kind'] == 'verified'
+                 and view['validity'] == 'valid' and view['gate'] == 'ready', 'Bound verification event required')
+    else:
+        _require(history[-1]['kind'] in {'invalidated', 'discarded'}
+                 or (history[-1]['kind'] == 'decision' and history[-1]['payload']['decision'] == 'reject'),
+                 'A failure must bind an invalidation, discard or rejection')
+
+
+class DeliveryLedger:
+    def __init__(self, ledger, runs_root):
+        self.ledger, self.database = ledger, ledger.database
+        self.root = Path(runs_root).resolve()
+
+    def _seal(self, row):
+        # C2 publishes exactly this path. No arbitrary paths are persisted in SQL.
+        return SealedDelivery(row['run_id'], self.root / row['run_id'] / 'delivery' / row['run_id'], row['receipt_sha256'])
+
+    def _check_evidence(self, sealed, payload):
+        """Read C5-owned control archives, never Worker paths or arbitrary DB paths.
+
+        checks/<check_id>/ contains policy.json, core.receipt.json (the common
+        binding plus checks), check.receipt.json (event payload minus its own
+        check_receipt_sha256), and reports/<raw-sha256>.sarif. C5 publishes these
+        bytes before append; C4 only verifies them, and never runs a checker.
+        """
+        folder = self.root / sealed.run_id / 'checks' / payload['check_id']
+        def read(name):
+            raw = dw._read(folder, name, 32 * 1024 * 1024)
+            _require(raw is not None, 'Missing archived check evidence: ' + name)
+            return raw
+        core = read('core.receipt.json')
+        expected_core = {k: payload[k] for k in ('schema_version', 'receipt_sha256', 'check_id', 'input_digests', 'policy_sha256')}
+        expected_core['checks'] = payload['core_checks']
+        check = read('check.receipt.json')
+        _require(sha256(core).hexdigest() == payload['core_receipt_sha256']
+                 and core == dw.canonical(expected_core)
+                 and sha256(check).hexdigest() == payload['check_receipt_sha256']
+                 and check == dw.canonical({k: v for k, v in payload.items() if k != 'check_receipt_sha256'})
+                 and sha256(read('policy.json')).hexdigest() == payload['policy_sha256'], 'Archived check receipt binding mismatch')
+        result = payload['result']
+        if 'schema_sha256s' in result:
+            _require(result['schema_sha256s'] == {p.name: sha256(p.read_bytes()).hexdigest()
+                     for p in validator.SCHEMA_DIR.glob('*.json')}, 'C3 protocol schema binding mismatch')
+        for module in result['modules']:
+            if 'report_sha256' not in module:
+                continue
+            _require(valid_id(SHA256, module['report_sha256']), 'Invalid raw report hash')
+            raw = read('reports/' + module['report_sha256'] + '.sarif')
+            _require(sha256(raw).hexdigest() == module['report_sha256'], 'Archived raw report hash mismatch')
+            if module.get('category') == 'checker_error':
+                continue  # Preserve malformed/error reports, but they can never authorize an override.
+            matches = False
+            for kind, digest in payload['input_digests'].items():
+                request = dict(schema_version='1.0', scan_id=payload['check_id'],
+                    artifact=dict(kind=kind, path=str(sealed.path / ('artifact.patch' if kind == 'diff' else 'candidate'))),
+                    base_manifest_path=str(sealed.path / 'base.manifest.json'),
+                    candidate_manifest_path=str(sealed.path / 'candidate.manifest.json'), input_digest=digest,
+                    policy=dict(id='delivery-v1', config_path=str(folder / 'policy.json')))
+                try:
+                    scan = validator.validate_input(request, sealed.path / 'artifact.patch')
+                    report = validator.validate_report(raw, scan, (module['name'], module['version'], module['ruleset_sha256']))
+                    matches |= all(json.loads(json.dumps(value)) == module.get(key) for key, value in asdict(report).items())
+                except validator.ProtocolError:
+                    continue
+            _require(matches, 'C3 module projection does not match its archived SARIF bytes')
+
+    @staticmethod
+    def _source_binding(sealed):
+        snapshot = validator.decode_json(dw._read(sealed.path, 'snapshot.receipt.json', 32 * 1024 * 1024))
+        source = validator.decode_json(dw._read(sealed.path, 'source.manifest.json', 32 * 1024 * 1024))
+        repo = Path(snapshot['repo_path'])
+        _require(dw._identity(dw._directory(repo)) == snapshot['repo_identity'], 'Source identity changed; invalidate')
+        observed = dw._source(repo, snapshot['read_scope'], snapshot['write_scope'],
+                              dw._limits(snapshot['limits']), source['excluded'])[0]
+        _require(observed == source, 'Selected source or HEAD/index changed; invalidate')
+
+    def show(self, delivery_id):
+        with closing(connect(self.database)) as db:
+            row = db.execute('SELECT * FROM deliveries WHERE delivery_id=?', (delivery_id,)).fetchone()
+            _require(row is not None, 'Delivery does not exist')
+            return dict(row) | project(_events(db, delivery_id))
+
+    @staticmethod
+    def _replay(db, delivery_id, operation_id, kind, actor, payload):
+        row = db.execute('SELECT * FROM delivery_events WHERE operation_id=?', (operation_id,)).fetchone()
+        if row is not None:
+            _require((row['delivery_id'], row['kind'], row['actor'], row['payload_json']) ==
+                     (delivery_id, kind, actor, dump(payload)), 'Operation ID already has different content')
+            return dict(row)
+
+    @staticmethod
+    def _insert(db, delivery_id, seq, operation_id, kind, actor, now, payload):
+        db.execute('INSERT INTO delivery_events VALUES (?,?,?,?,?,?,?)',
+                   (delivery_id, seq, operation_id, kind, actor, now, dump(payload)))
+        return dict(db.execute('SELECT * FROM delivery_events WHERE operation_id=?', (operation_id,)).fetchone())
+
+    def seal(self, sealed, *, delivery_id, operation_id, policy_sha256, modules=(), expected_seq=0):
+        _require(isinstance(sealed, SealedDelivery) and valid_id(ID, delivery_id) and valid_id(ID, operation_id)
+                 and type(expected_seq) is int and expected_seq == 0, 'Invalid seal operation')
+        _require(sealed.path == self._seal({'run_id': sealed.run_id, 'receipt_sha256': sealed.receipt_sha256}).path,
+                 'C2 archive must use its derived Run path')
+        receipt = verify_delivery(sealed)  # potentially expensive: OUTSIDE the transaction
+        payload = _payload('sealed', 'mah', {k: receipt[k] for k in FIELDS['sealed'] - {'policy_sha256', 'modules'}} |
+                           dict(schema_version=1, receipt_sha256=sealed.receipt_sha256,
+                                policy_sha256=policy_sha256, modules=list(modules)))
+        with transaction(self.database) as db:
+            replay = self._replay(db, delivery_id, operation_id, 'sealed', 'mah', payload)
+            if replay is not None:
+                return replay
+            run = db.execute('SELECT * FROM runs WHERE run_id=?', (sealed.run_id,)).fetchone()
+            _require(run is not None and run['state'] == 'COLLECTING' and run['template'] == 'delegate-implement'
+                     and run['workspace_kind'] == 'disposable_worktree', 'A collecting directory-v1 delegate Run is required')
+            grant = db.execute('SELECT * FROM grants JOIN cards USING(card_id) WHERE grant_id=?', (run['grant_id'],)).fetchone()
+            _require(grant is not None and payload['card_sha256'] == grant['content_sha256']
+                     and all(payload[k] == run[k] for k in ('task_sha256', 'grant_id', 'adapter', 'model_requested')),
+                     'C2 authorization does not match this Run/Grant/card')
+            _require(not db.execute('SELECT 1 FROM deliveries WHERE run_id=? OR delivery_id=?',
+                                    (sealed.run_id, delivery_id)).fetchone(), 'Each Run has exactly one immutable delivery')
+            now = timestamp(self.ledger.clock())
+            db.execute('INSERT INTO deliveries VALUES (?,?,?,?)', (delivery_id, sealed.run_id, now, sealed.receipt_sha256))
+            return self._insert(db, delivery_id, 1, operation_id, 'sealed', 'mah', now, payload)
+
+    def append(self, delivery_id, *, expected_seq, operation_id, kind, payload, actor='mah'):
+        _require(valid_id(ID, delivery_id) and valid_id(ID, operation_id) and type(expected_seq) is int
+                 and expected_seq > 0 and kind != 'sealed', 'Invalid append operation')
+        payload = _payload(kind, actor, payload)
+        with closing(connect(self.database)) as db:
+            replay = self._replay(db, delivery_id, operation_id, kind, actor, payload)
+            if replay is not None:
+                return replay
+            row = db.execute('SELECT * FROM deliveries WHERE delivery_id=?', (delivery_id,)).fetchone()
+            _require(row is not None, 'Delivery does not exist')
+            sealed = self._seal(row)
+        if kind not in {'invalidated', 'discarded'} and not (kind == 'decision' and payload['decision'] == 'reject'):
+            verify_delivery(sealed)  # no filesystem/Git/scanner work under the writer lock
+            self._source_binding(sealed)
+        if kind == 'check_finished':
+            self._check_evidence(sealed, payload)
+        with transaction(self.database) as db:
+            replay = self._replay(db, delivery_id, operation_id, kind, actor, payload)
+            if replay is not None:
+                return replay
+            history = _events(db, delivery_id)
+            view = project(history)
+            _require(view['seq'] == expected_seq, 'Delivery CAS conflict; reread its projection')
+            _require(payload['receipt_sha256'] == row['receipt_sha256'], 'Delivery receipt mismatch')
+            run = db.execute('SELECT * FROM runs WHERE run_id=?', (row['run_id'],)).fetchone()
+            try:
+                self._validate(db, run, history, view, kind, payload)
+            except (TypeError, KeyError, AttributeError) as exc:
+                raise LedgerError(20, 'Malformed delivery evidence') from exc
+            now, seq = timestamp(self.ledger.clock()), expected_seq + 1
+            saved = self._insert(db, delivery_id, seq, operation_id, kind, actor, now, payload)
+            evidence = dict(delivery_id=delivery_id, delivery_seq=seq, receipt_sha256=row['receipt_sha256'])
+            if kind == 'check_finished':
+                bad = (not all(payload['core_checks'].values()) or
+                       payload['result'].get('category') in {'artifact_invalid', 'stale', 'core_failed'})
+                if bad:
+                    reason = 'stale' if payload['result'].get('category') == 'stale' else 'core_failed'
+                    invalid = dict(schema_version=1, receipt_sha256=row['receipt_sha256'], reason=reason,
+                                   observation_sha256=payload['check_receipt_sha256'])
+                    invalid_id = 'invalidated:' + sha256(operation_id.encode()).hexdigest()
+                    self._insert(db, delivery_id, seq + 1, invalid_id, 'invalidated', 'mah', now, invalid)
+                    evidence['delivery_seq'] = seq + 1
+                    self.ledger._transition(db, run, 'FAILED', reason=reason, evidence=evidence)
+                elif run['state'] == 'COLLECTING':
+                    self.ledger._transition(db, run, 'DELIVERED', reason='delivery_gate_complete', evidence=evidence)
+            elif kind == 'verified':
+                self.ledger._transition(db, run, 'SUCCEEDED', reason='delivery_verified', evidence=evidence)
+            elif kind in {'invalidated', 'discarded'} and run['state'] in {'COLLECTING', 'DELIVERED'}:
+                self.ledger._transition(db, run, 'FAILED', reason=payload['reason'], evidence=evidence)
+            elif kind == 'decision':
+                accepted = payload['decision'] == 'accept'
+                if not accepted:
+                    discarded = dict(schema_version=1, receipt_sha256=row['receipt_sha256'], reason='user_rejected',
+                                     observation_sha256=payload['decision_sha256'])
+                    self._insert(db, delivery_id, seq + 1, 'discarded:' + sha256(operation_id.encode()).hexdigest(),
+                                 'discarded', 'user', now, discarded)
+                    evidence['delivery_seq'] = seq + 1
+                if not accepted and run['state'] in {'COLLECTING', 'DELIVERED'}:
+                    self.ledger._transition(db, run, 'FAILED', reason='delivery_rejected', evidence=evidence)
+                db.execute('UPDATE runs SET acceptance_status=?, acceptance_reason=? WHERE run_id=?',
+                           ('ACCEPTED' if accepted else 'REJECTED', payload['reason'], run['run_id']))
+                event(db, run['run_id'], now, run['state'], 'ACCEPTED' if accepted else 'REJECTED', evidence, actor='user')
+            return saved
+
+    @staticmethod
+    def _validate(db, run, history, view, kind, p):
+        sealed = history[0]['payload']
+        if kind == 'invalidated':
+            return  # never rewrite success/acceptance history, but block future access
+        _require(view['validity'] == 'valid', 'Invalidated/discarded deliveries cannot be revived')
+        if kind == 'decision':
+            _require(run['acceptance_status'] == 'PENDING', 'A decision is already final')
+            if p['decision'] == 'accept':
+                verified = next((e['payload'] for e in reversed(history) if e['kind'] == 'verified'), None)
+                _require(run['state'] == 'SUCCEEDED' and view['verified'] and view['gate'] == 'ready'
+                         and verified['verification_receipt_sha256'] == p['verification_receipt_sha256'], 'Verified receipt required')
+            else:
+                _require(p['verification_receipt_sha256'] is None, 'Rejection must not claim a verification receipt')
+            return
+        _require(run['state'] in {'COLLECTING', 'DELIVERED'}, 'Run no longer permits delivery work')
+        if kind == 'discarded':
+            return
+        started = next((e for e in reversed(history) if e['kind'] == 'check_started'), None)
+        finished = next((e for e in reversed(history) if e['kind'] == 'check_finished'), None)
+        pending = started is not None and (finished is None or started['seq'] > finished['seq'])
+        if kind == 'check_started':
+            _require(not pending and p['predecessor_seq'] == view['seq'] and
+                     not any(e['kind'] == 'check_started' and e['payload']['check_id'] == p['check_id'] for e in history),
+                     'A check is already pending or its ID/predecessor was reused')
+        elif kind == 'check_finished':
+            _require(pending and p['predecessor_seq'] == started['seq'] and
+                     all(p[k] == started['payload'][k] for k in ('check_id', 'input_digests', 'policy_sha256')),
+                     'Finished result is not for the latest pending check')
+            _gate(p['result'], sealed)
+        elif kind in {'override', 'verified'}:
+            _require(not pending and finished is not None and p['check_id'] == view['check_id'], 'Latest completed check required')
+            if kind == 'override':
+                eligible, reports, ids = _gate(finished['payload']['result'], sealed)
+                _require(view['gate'] == 'blocked' and all(finished['payload']['core_checks'].values()) and eligible
+                         and set(p['finding_ids']) == ids and p['report_sha256s'] == reports
+                         and p['input_digests'] == finished['payload']['input_digests']
+                         and p['patch_sha256'] == sealed['patch_sha256'], 'Only all current high/critical findings may be overridden')
+                grant = db.execute('SELECT card_id FROM grants WHERE grant_id=?', (run['grant_id'],)).fetchone()
+                _require(p['decision_ref'] not in {run['grant_id'], grant['card_id'], sealed['card_sha256']}, 'Card approval cannot be reused')
+            else:
+                _require(run['state'] == 'DELIVERED' and view['gate'] == 'ready'
+                         and p['override_seq'] == view['override_seq'], 'Verification must bind the effective latest gate')
+        if 'policy_sha256' in p:
+            _require(p['policy_sha256'] == sealed['policy_sha256'], 'Bound policy cannot change')
+        if 'input_digests' in p:
+            _require(all(digest == compute_input_digest(kind, sealed['patch_sha256'],
+                sealed['base_manifest_sha256'], sealed['candidate_manifest_sha256'])
+                for kind, digest in p['input_digests'].items()), 'Check inputs do not bind the C2 artifact')
+        if 'source_manifest_sha256' in p:
+            _require(p['source_manifest_sha256'] == sealed['source_manifest_sha256'] and
+                     p['base_tree'] == sealed['base_tree'], 'Source/base changed; invalidate instead')

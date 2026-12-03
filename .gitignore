@@ -26,6 +26,8 @@
 !/docs/v2/V1_INVENTORY.md
 !/mah/
 !/mah/db.py
+!/mah/delivery_ledger.py
+!/tests/v2/test_delivery_ledger.py
 !/mah/ledger.py
 !/tests/
 !/tests/v1/

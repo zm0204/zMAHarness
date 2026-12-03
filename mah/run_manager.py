@@ -12,7 +12,8 @@ from .atomic_io import atomic_write
 from .context_bundle import _head, bundle_manifest
 from .db import connect, transaction
 from .executable_path import refuse_inside_roots
-from .ledger import (READ_ONLY_TEMPLATES, BUSY_QUERY, RUN_ID, SHA256, SNAPSHOT_HEAD_FIELD, TARGET_ID, TERMINAL_STATES,
+from .ledger import (READ_ONLY_TEMPLATES, BUSY_QUERY, RUN_ID, SHA256, SNAPSHOT_HEAD_FIELD, TARGET_ID,
+                     EXECUTION_TERMINAL_STATES as TERMINAL_STATES,
                      LedgerError, event, path_identity, require_dispatch_scope, timestamp, valid_id)
 from .process_identity import probe_process
 
