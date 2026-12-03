@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 import re
 import stat
 import subprocess
@@ -70,6 +70,13 @@ def _fail(message):
     raise LedgerError(20, message)
 
 
+def _reserved_name(part):
+    """Windows device names, with identical results on every host/Python version."""
+    stem = part.partition(".")[0].rstrip(" ").upper()
+    return stem in {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} or bool(
+        re.fullmatch(r"(?:COM|LPT)[1-9¹²³]", stem))
+
+
 def _path(value):
     if not isinstance(value, str) or not value or len(value) > 1024:
         _fail("Expected an explicit relative file path")
@@ -78,7 +85,7 @@ def _path(value):
     if (any(c in value for c in '\\:*?"<>|%#[]@!$&\'()+,;=')
             or any(unicodedata.category(c).startswith("C") for c in value)
             or any(p in ("", ".", "..") or p.endswith((".", " "))
-                   or PureWindowsPath(p).is_reserved() or _git_alias(p) for p in parts)):
+                   or _reserved_name(p) or _git_alias(p) for p in parts)):
         _fail("Unsafe snapshot path")
     return value
 
