@@ -190,9 +190,7 @@ class CleanupTests(WorkerFixture, unittest.TestCase):
     # ---- dry run, settings, orphans and prune ---------------------------------------------------------
     def test_dry_run_writes_nothing(self):
         self.make_run()
-        orphan = f"orphan-{uuid4().hex}"
-        (self.repo / "sample.txt").write_text("snapshot change\n", encoding="utf-8")
-        prepare_worktree(self.repo, self.trees, orphan)
+        self.snapshot_orphan()
         before = tree_state(self.state, self.trees, self.repo / ".git")
         report = self.clean()
         self.assertEqual(report["summary"]["runs"], 1)
@@ -216,9 +214,7 @@ class CleanupTests(WorkerFixture, unittest.TestCase):
         self.assertEqual(error.exception.code, 2)
 
     def test_orphan_snapshot_worktree_is_listed_and_removed(self):
-        orphan = f"orphan-{uuid4().hex}"
-        (self.repo / "sample.txt").write_text("snapshot change\n", encoding="utf-8")
-        path = Path(prepare_worktree(self.repo, self.trees, orphan)["worktree_path"])
+        path = self.snapshot_orphan()
         entry = next(item for item in self.clean()["orphan_worktrees"] if item["worktree"] == str(path))
         self.assertEqual(entry["action"], "delete")
         entry = next(item for item in self.clean(apply=True)["orphan_worktrees"] if item["worktree"] == str(path))
@@ -228,11 +224,13 @@ class CleanupTests(WorkerFixture, unittest.TestCase):
     def test_orphan_without_a_snapshot_commit_is_kept(self):
         orphan = f"orphan-{uuid4().hex}"
         path = Path(prepare_worktree(self.repo, self.trees, orphan)["worktree_path"])
+        self.age_orphan(path)
         for apply in (False, True):
             entry = next(item for item in self.clean(apply=apply)["orphan_worktrees"]
                          if item["worktree"] == str(path))
             self.assertEqual((entry["action"], entry["reason"]), ("keep", "snapshot_unverified"))
         self.assertTrue(path.is_dir())
+        os.utime(path, None)  # This case deliberately checks a fresh, unexpired orphan.
         entry = next(item for item in self.clean(older_than_days=1)["orphan_worktrees"]
                      if item["worktree"] == str(path))
         self.assertEqual(entry["reason"], "not_expired")
@@ -333,9 +331,7 @@ class CleanupTests(WorkerFixture, unittest.TestCase):
         self.assertNotIn(stale.name, self.registered())
 
     def test_listing_previews_the_prune_for_an_orphan_worktree_repository(self):
-        orphan = f"orphan-{uuid4().hex}"
-        (self.repo / "sample.txt").write_text("snapshot change\n", encoding="utf-8")
-        prepare_worktree(self.repo, self.trees, orphan)
+        self.snapshot_orphan()
         stale = self.stale_registration(self.trees)
         before = tree_state(self.state, self.trees, self.repo / ".git")
         report = self.clean()
@@ -378,10 +374,17 @@ class CleanupTests(WorkerFixture, unittest.TestCase):
         self.addCleanup(lambda: os.path.lexists(link) and os.rmdir(link))
         return link
 
+    def age_orphan(self, path):
+        # Leave a full day of margin so cleanup reaches the intended worktree checks.
+        past = self.ledger.clock().timestamp() - 24 * 60 * 60
+        os.utime(path, (past, past))
+
     def snapshot_orphan(self):
         orphan = f"orphan-{uuid4().hex}"
         (self.repo / "sample.txt").write_text(f"snapshot change {orphan}\n", encoding="utf-8")
-        return Path(prepare_worktree(self.repo, self.trees, orphan)["worktree_path"])
+        path = Path(prepare_worktree(self.repo, self.trees, orphan)["worktree_path"])
+        self.age_orphan(path)
+        return path
 
     def orphan_entry(self, report, path):
         return next(item for item in report["orphan_worktrees"] if item["worktree"] == str(path))
@@ -403,6 +406,7 @@ class CleanupTests(WorkerFixture, unittest.TestCase):
         path = self.snapshot_orphan()
         outside = self.outside_files()
         self.ignored_junction(path, outside, "a", "b", "c")
+        self.age_orphan(path)
         for apply in (False, True):
             entry = self.orphan_entry(self.clean(apply=apply), path)
             self.assertEqual((entry["action"], entry["reason"]), ("keep", "worktree_contains_link"))
@@ -417,6 +421,7 @@ class CleanupTests(WorkerFixture, unittest.TestCase):
         outside = self.outside_files()
         self.ignored_junction(workspace, outside, "late")
         self.ignored_junction(path, outside, "late")
+        self.age_orphan(path)
         with patch("mah.cleanup._worktree_refusal", return_value=None):
             report = self.clean(apply=True)
         entry = self.entry(report, run_id)
@@ -441,6 +446,7 @@ class CleanupTests(WorkerFixture, unittest.TestCase):
         self.assert_kept(run_id, "worktree_dirty", directory, workspace)
         path = self.snapshot_orphan()
         (path / "debug.log").write_text("untracked\n", encoding="utf-8")
+        self.age_orphan(path)
         for apply in (False, True):
             entry = self.orphan_entry(self.clean(apply=apply), path)
             self.assertEqual((entry["action"], entry["reason"]), ("keep", "worktree_dirty"))
