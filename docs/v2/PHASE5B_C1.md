@@ -16,7 +16,7 @@
 
 `prepare_snapshot(repo, run_id, read_scope, write_scope, limits=None, *, worktree_root, runs_root, excluded=())`
 
-- 兩個根路徑由可信呼叫端明確提供，彼此不得包含，且不得位於任何 Git 工作樹。
+- 兩個根路徑由可信呼叫端明確提供，彼此不得包含，且不得位於任何 Git 工作樹。先逐層拒絕連結，再正規化 Windows 8.3 短名；相對檔名維持原樣。
 - `read_scope` 是具名檔案清單，排序去重；`write_scope` 是 `[{"path":"src/a.py","action":"modify"}]`，action 僅 create／modify／delete，每一路徑一次。
 - `expand_read_scope(repo)` 回傳 HEAD／index 聯集的 `(read_scope, excluded)`；只展開 tracked 檔，未追蹤檔必須具名。把 excluded 傳入 prepare，會存入 source manifest。
 - `SnapshotLimits` 可調低預算；選中檔的歷史 HEAD／index blob 也受單檔上限約束。
@@ -43,7 +43,7 @@
 - 不呼叫 Git 清理命令、不寫帳本事件，保留控制區證據給既有 Run 留存流程處理。
 - 準備中斷的 `.pending` 目錄保留診斷，不把沒有正式收據的陌生目錄當作 orphan 自動刪除。
 
-## 測試方法清單（30 項）
+## 測試方法清單（31 項）
 
 1. `test_dirty_head_index_worktree_bytes_and_source_unchanged`
 2. `test_named_untracked_and_deleted_tracked_files`
@@ -75,6 +75,7 @@
 28. `test_ignore_rules_changes_invalidate_even_when_selection_stays_allowed`
 29. `test_mode_map_and_reparse_attribute`
 30. `test_existing_snapshot_and_invalid_ids_do_not_overwrite`
+31. `test_windows_short_root_names_are_canonicalized_after_link_checks`
 
 預算測試用縮小的相同 policy 驗證等於／+1，另驗固定上限不可放大。真實 junction、hardlink 測外部 canary 不變；symlink 測試不以權限不足自動 skip。Linux mode 分支待 Linux 執行環境驗證。
 
@@ -83,7 +84,8 @@
 - 本機沙盒外：`python -B -m unittest discover -s tests/v1 -q`：29 tests，OK。
 - 本機沙盒外完整 V2：原目錄跑完 643 tests，47 failures／93 errors／1 skip。外層 make video 本身是 Git repo，干擾既有同層暫存 fixture；改用系統暫存區乾淨 clone 重跑，最終結果見交付回報。測試程序清除繼承的 `GIT_CONFIG_*`，避免 Windows 空值環境還原造成既有 fixture 假失敗。
 - 本機真實 symlink：帳號沒有 SeCreateSymbolicLinkPrivilege，Developer Mode 未啟用，WinError 1314。保留失敗，不跳過；由 GitHub Windows runner 驗證真實 symlink 門檻。
-- 分支 CI 與最終 commit／run ID 由交付回報記錄；可在 GitHub Actions 依 `phase5b-c1` 分支核對同一個 commit。
+- 初次 C1 CI `47045544966`：V1 通過、V2 的 24 個 C1 案例因 runner 8.3 短名與 Git 完整根路徑比較而誤拒；已修正並新增短名回歸測試。
+- 最終完整 V2 與分支 CI 的 commit／run ID 由交付回報記錄，可依 `phase5b-c1` 分支核對。
 
 ## 與規格的差異及後續接點
 
