@@ -5,13 +5,13 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from hmac import compare_digest
 import json
-from os.path import normcase
+from os.path import lexists, normcase
 from pathlib import Path
 import re
 from stat import S_ISDIR
 from uuid import uuid4
 
-from .adapters.registry import policy_for, refused_model_reason
+from .adapters.registry import AGY_WORKTREE_REFUSED, policy_for, refused_model_reason, workspace_support
 from .db import connect, initialize, transaction
 
 BRAND_NAME = "zMAHarness"
@@ -103,6 +103,10 @@ def workspace_binding(value):
     except (OSError, RuntimeError, TypeError, ValueError):
         pass
     raise LedgerError(2, "Worktree must be an identifiable local directory")
+
+
+def inside_git_workspace(path: Path) -> bool:
+    return any(lexists(parent / ".git") for parent in (path, *path.parents))
 
 
 def require_bound_workspace(value, scope):
@@ -236,6 +240,10 @@ class GrantLedger:
                     or not workspace_path or not valid_id(SHA256, task_sha256)):
                 raise LedgerError(2, "Card requires a valid timeout_seconds, workspace_path and task_sha256")
             scope = {"timeout_seconds": timeout_seconds, "task_sha256": task_sha256} | workspace_binding(workspace_path)
+            if ("worktree" not in workspace_support("agy-print")
+                    and any(target["adapter"] == "agy-print" for target in allowed_targets)
+                    and (snapshot_head is not None or inside_git_workspace(Path(scope["workspace_path"])))):
+                raise LedgerError(17, AGY_WORKTREE_REFUSED)
             if snapshot_head is not None:
                 scope[SNAPSHOT_HEAD_FIELD] = snapshot_head
         content = dump({

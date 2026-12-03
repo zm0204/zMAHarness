@@ -16,9 +16,9 @@ from ..context_bundle import _workspace_snapshot, _worktree_baseline, bundle_man
 from ..db import transaction
 from ..ledger import (AGY_OUTPUT_CONFLICT, PRE_SUBMIT_REASONS, READ_ONLY_TEMPLATES, TARGET_ID, TEMPLATE_TIMEOUTS,
                       TERMINAL_STATES, TEMPLATES,
-                      LedgerError, valid_id)
+                      LedgerError, inside_git_workspace, valid_id)
 from ..run_manager import _bytes, _publish, _read, record_observation
-from .registry import refused_model_reason
+from .registry import AGY_WORKTREE_REFUSED, refused_model_reason, workspace_support
 from ..verifier import Verifier, requirements_for
 # Shared helpers, re-exported under their historical names (imports and test patch targets use them).
 from .cli_common import (CAPTURE_STATES, WORKER_ENV, InvocationPlan, _bundle_workspace_snapshot,  # noqa: F401
@@ -309,6 +309,10 @@ class AgyPrintAdapter(CliWorkerAdapter):
             raise LedgerError(17, "agy requires a sealed Manifest v2 bundle and a read-only analysis template")
         return bundle
 
+    def _require_supported_workspace(self, is_bundle, cwd):
+        if "worktree" not in workspace_support(self.id) and (not is_bundle or inside_git_workspace(cwd)):
+            raise LedgerError(17, AGY_WORKTREE_REFUSED)
+
     def prepare_invocation(self, *, run_id, repo_root, template, model, effort, task, workspace,
                            worktree_root, timeout_s, requirements):
         if template not in TEMPLATES or not valid_id(TARGET_ID, model) or effort not in AGY_EFFORTS:
@@ -332,6 +336,7 @@ class AgyPrintAdapter(CliWorkerAdapter):
         repo = Path(repo_root).resolve()
         root = Path(worktree_root).resolve()
         bundle = self._bundle_for_launch(task, template)
+        self._require_supported_workspace(bundle is not None, cwd)
         if bundle is None:
             baseline = _worktree_baseline(repo, cwd, root, template, run_id)
         else:
@@ -431,7 +436,7 @@ class AgyPrintAdapter(CliWorkerAdapter):
         _check_readonly_flags(plan)
 
     def _guard_argv(self, plan):
-        # agy is checked by its fixed read-only profile only, as before the move onto the base.
+        self._require_supported_workspace(plan.workspace_kind == "read_only", plan.cwd)
         _check_readonly_flags(plan)
 
     def invocation_mismatch(self):

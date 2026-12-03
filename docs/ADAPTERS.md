@@ -56,7 +56,7 @@
   讓舊卡也在探測與預留 Grant 之前被擋下。目前 `agy-print` 拒絕 `gemini-pro-orchestrator-`：Orchestrator 會自行派出子代理，
   `--settings` 的 deny 規則能否約束子代理尚未驗證。
 - `MODEL_LISTERS[name]`（選用）：`lister(config, executable) -> ListResult(status, ids, efforts, detail)`，供 `mah models` 與 `mah route` 唯讀偵測帳號可用模型（不推論；失敗時回傳 `status="unknown"`，路由採 fail-open）。目前 `agy-print`、`codex-exec` 已註冊；`claude-print` 使用伺服器端別名（`sonnet`、`opus`），刻意不註冊。
-- `WORKSPACE_SUPPORT[name]`（選用）：`frozenset({"bundle", "worktree"})` 的子集，供 `mah route` 做模式篩選；未註冊預設同時支援 `bundle` 與 `worktree`。這是安全屬性，由程式註冊表維護，不放進模型目錄檔。目前 `codex-exec` 註冊為 `frozenset({"bundle"})`。`register(workspace_support=...)` 會檢查其為 `{"bundle", "worktree"}` 的子集，`unregister(name)` 會連同上述表一併移除。
+- `WORKSPACE_SUPPORT[name]`（選用）：`frozenset({"bundle", "worktree"})` 的子集，供 `mah route` 做模式篩選；未註冊預設同時支援 `bundle` 與 `worktree`。這是安全屬性，由程式註冊表維護，不放進模型目錄檔。目前 `agy-print`、`codex-exec` 和 `openai-api` 註冊為 `frozenset({"bundle"})`。`register(workspace_support=...)` 會檢查其為 `{"bundle", "worktree"}` 的子集，`unregister(name)` 會連同上述表一併移除。
 
 工廠與檢查函式請在函式內延遲 import Adapter 模組，避免 registry 載入時就載入 Worker 實作或造成循環 import。測試中可以用 `registry.register(...)` 與 `registry.unregister(...)` 暫時註冊。
 
@@ -80,6 +80,9 @@
 - `invocation_files(run_id, template)`：在啟動前寫入 Run 目錄的檔案（`{名稱: 位元組}`），雜湊綁定在 `invocation.json` 的 `launch_files`。
 - `output_files`：CLI 自己寫進 Run 目錄的檔案名稱。結束後封存進收據（`outputs_sha256`），`collect_saved` 與 `capture_matches` 都會核對雜湊。
 - `normalize_capture(capture)`：解析整份收據；預設只讀 stdout。
+
+**agy-print 只支援 Context-Bundle。** 2026-12-03 安全實測確認，agy 的唯讀模式無法把檔案讀取限制在工作區內，因此停用 Disposable Worktree。
+出卡與派工會以結束碼 17 拒絕，派工在預留 Grant 前就會停止。既有 Run 的收集與收據查詢照常運作。
 
 `agy-print` 另外用下列掛鉤保留它原本的收據位元組，新的 Adapter 通常不需要：
 

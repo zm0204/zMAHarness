@@ -34,7 +34,7 @@ def _completed(returncode=0, stdout=b"", stderr=b""):
 class WorkspaceSupportAndPreflightSplitTests(unittest.TestCase):
     def test_workspace_support_registry_and_custom_registration(self):
         self.assertEqual(registry.workspace_support("codex-exec"), frozenset({"bundle"}))
-        self.assertEqual(registry.workspace_support("agy-print"), frozenset({"bundle", "worktree"}))
+        self.assertEqual(registry.workspace_support("agy-print"), frozenset({"bundle"}))
         self.assertEqual(registry.workspace_support("claude-print"), frozenset({"bundle", "worktree"}))
         self.assertEqual(registry.workspace_support("unregistered-x"), frozenset({"bundle", "worktree"}))
 
@@ -482,30 +482,24 @@ class RouteTests(unittest.TestCase):
             # (controller, task, level, mode, expected_opt2_display, expected_opt2_adapter, expected_opt3_display)
             ("codex", "review", "standard", "bundle", "gemini-4-neon-medium · medium", "agy-print",
              "gemini-4-hydrogen-low · low"),
-            ("codex", "review", "standard", "worktree", "gemini-4-neon-medium · medium", "agy-print",
-             "gemini-4-hydrogen-low · low"),
+            ("codex", "review", "standard", "worktree", "sonnet · medium", "claude-print", "sonnet · low"),
             ("codex", "review", "deep", "bundle", "gemini-4-neon-high · high", "agy-print",
              "gemini-4-hydrogen-low · low"),
-            ("codex", "review", "deep", "worktree", "gemini-4-neon-high · high", "agy-print",
-             "gemini-4-hydrogen-low · low"),
+            ("codex", "review", "deep", "worktree", "opus · high", "claude-print", "sonnet · low"),
             ("codex", "second_opinion", "deep", "bundle", "gemini-4-neon-high · high", "agy-print",
              "gemini-4-hydrogen-low · low"),
-            ("codex", "second_opinion", "deep", "worktree", "gemini-4-neon-high · high", "agy-print",
-             "gemini-4-hydrogen-low · low"),
+            ("codex", "second_opinion", "deep", "worktree", "opus · high", "claude-print", "sonnet · low"),
             ("codex", "research", "light", "bundle", "gemini-4-hydrogen-low · low", "agy-print",
              "gemini-4-neon-high · high"),
-            ("codex", "review", "light", "worktree", "gemini-4-hydrogen-low · low", "agy-print",
-             "gemini-4-neon-high · high"),
+            ("codex", "review", "light", "worktree", "sonnet · low", "claude-print", None),
             ("codex", "research", "standard", "bundle", "gemini-4-hydrogen-medium · medium", "agy-print",
              "gemini-4-neon-high · high"),
             ("claude", "review", "standard", "bundle", "gpt-6.2-sol · medium", "codex-exec",
              "gemini-4-neon-high · high"),
             ("claude", "second_opinion", "deep", "bundle", "gpt-6.2-sol · high", "codex-exec",
              "gemini-4-neon-high · high"),
-            ("claude", "review", "standard", "worktree", "gemini-4-neon-medium · medium", "agy-print",
-             "gemini-4-hydrogen-low · low"),
-            ("claude", "second_opinion", "deep", "worktree", "gemini-4-neon-high · high", "agy-print",
-             "gemini-4-hydrogen-low · low"),
+            ("claude", "review", "standard", "worktree", None, None, None),
+            ("claude", "second_opinion", "deep", "worktree", None, None, None),
             ("claude", "research", "light", "bundle", "gemini-4-hydrogen-low · low", "agy-print",
              "gemini-4-neon-high · high"),
             ("claude", "review", "light", "bundle", "gemini-4-hydrogen-low · low", "agy-print",
@@ -514,12 +508,28 @@ class RouteTests(unittest.TestCase):
         for controller, task, level, mode, exp2, exp_adapter, exp3 in cases:
             with self.subTest(controller=controller, task=task, level=level, mode=mode):
                 res = self._run_route(task=task, level=level, mode=mode, controller=controller)
-                self.assertTrue(res["ok"], res)
-                self.assertTrue(res["card"])
-                self.assertEqual(res["recommended"]["display"], exp2)
-                self.assertEqual(res["recommended"]["adapter"], exp_adapter)
-                self.assertEqual(res["alternate"]["display"], exp3)
+                self.assertEqual((res["ok"], res["card"]), (exp2 is not None,) * 2, res)
+                self.assertEqual((res["recommended"] or {}).get("display"), exp2)
+                self.assertEqual((res["recommended"] or {}).get("adapter"), exp_adapter)
+                self.assertEqual((res["alternate"] or {}).get("display"), exp3)
                 self.assertIsNone(res["note"])
+
+    def test_worktree_route_excludes_agy_for_gemini_and_claude_models(self):
+        args = dict(task="review", level="deep", controller="other", verbose=True)
+        worktree = self._run_route(mode="worktree", **args)
+        self.assertEqual(worktree["recommended"]["adapter"], "claude-print")
+        self.assertNotEqual((worktree["alternate"] or {}).get("adapter"), "agy-print")
+        self.assertNotIn("agy-print", worktree["detection"])
+        for family in ("gemini-4-neon", "claude-opus"):
+            with self.subTest(family=family):
+                manual = self._run_route(mode="worktree", override=family, adapter="agy-print", **args)
+                self.assertFalse(manual["card"], manual)
+                self.assertIn("agy-print 不支援 worktree 模式", manual["reasons"])
+                bundle = self._run_route(mode="bundle", override=family, adapter="agy-print", **args)
+                self.assertTrue(bundle["card"], bundle)
+                self.assertEqual(bundle["recommended"]["adapter"], "agy-print")
+        unknown = self._run_route(mode="worktree", override="new-model", **args)
+        self.assertNotIn("agy-print", {option["adapter"] for option in unknown["choices"]})
 
     def test_rule1_never_recommends_same_family_and_other_allows_all(self):
         for controller, forbidden in (("gpt", "gpt"), ("claude", "claude"), ("gemini", "gemini")):
@@ -527,6 +537,10 @@ class RouteTests(unittest.TestCase):
                 for level in ("light", "standard", "deep"):
                     for mode in ("bundle", "worktree"):
                         res = self._run_route(task=task, level=level, mode=mode, controller=controller)
+                        if mode == "worktree" and controller == "claude":
+                            self.assertFalse(res["card"])
+                            self.assertIsNone(res["recommended"])
+                            continue
                         self.assertTrue(res["ok"])
                         self.assertNotEqual(res["recommended"]["family"], forbidden)
                         if res["alternate"]:

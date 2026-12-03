@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from mah import cli
 from mah.adapters.agy_print import AgyPrintAdapter
-from mah.adapters.registry import REFUSED_MODELS
+from mah.adapters.registry import AGY_WORKTREE_REFUSED, REFUSED_MODELS, WORKSPACE_SUPPORT
 from mah.context_bundle import bundle_manifest, prepare_bundle
 from mah.db import SCHEMA
 from mah.ledger import GrantLedger, LedgerError, dump
@@ -175,6 +175,9 @@ class AgyProcessTests(unittest.TestCase):
         self.ledger = GrantLedger(self.state / "ledger.sqlite3")
         self.manager = RunManager(self.ledger)
         self.adapter = AgyPrintAdapter(self.manager, command=sys.executable)
+        # Historical worktree lifecycle tests launch only the Python stand-in and keep
+        # covering existing receipts, permission checks and state transitions.
+        self.enterContext(patch.dict(WORKSPACE_SUPPORT, {"agy-print": frozenset({"bundle", "worktree"})}))
         self.grant = self.make_grant()
         self.run = f"agy-{uuid4().hex}"
         self.directory = self.state / "runs" / self.run
@@ -227,6 +230,52 @@ class AgyProcessTests(unittest.TestCase):
         with patch.object(self.adapter, "probe", return_value={
                 "available": True, "cli_version": "fake-agy", "flags": dict.fromkeys(reported_flags.split(), True)}):
             return self.manager.dispatch(self.adapter, **(supplied | options))
+
+    def test_agy_worktree_dispatch_exits_17_before_probe_or_grant_reservation(self):
+        worktree = self.workspace
+        legacy_grant = self.grant
+        self.prepare_bundle_case()
+        settings = self.state / "lockdown.toml"
+        settings.write_text(
+            '[paths]\nstate_dir = "."\nworktree_root = "../trees"\n[adapters]\nenabled = ["agy-print"]\n',
+            encoding="utf-8",
+        )
+        plain = self.state / "plain-task.md"
+        plain.write_bytes(self.task_bytes())
+        grants_before = self.ledger.list_grants()
+        for task in (plain, self.smoke_task):
+            with self.subTest(task=task.name), patch.dict(
+                    WORKSPACE_SUPPORT, {"agy-print": frozenset({"bundle"})}), patch.object(
+                    AgyPrintAdapter, "probe", side_effect=AssertionError("must not probe agy")), patch(
+                    "mah.adapters.agy_print.Popen", side_effect=AssertionError("must not launch")), patch.object(
+                    GrantLedger, "check_and_reserve", side_effect=AssertionError("must not reserve")), redirect_stdout(
+                    StringIO()), redirect_stderr(StringIO()) as stderr:
+                code = cli.main([
+                    "--config", str(settings), "dispatch", "--grant", legacy_grant, "--run-id", self.run,
+                    "--template", "review", "--adapter", "agy-print", "--model", MODEL, "--effort", "low",
+                    "--task-file", str(task), "--workspace", str(worktree),
+                ])
+                self.assertEqual(code, 17, stderr.getvalue())
+                self.assertIn(AGY_WORKTREE_REFUSED, stderr.getvalue())
+        self.assertIsNone(self.ledger.get_run(self.run))
+        self.assertEqual(self.ledger.list_grants(), grants_before)
+        self.assertEqual(self.ledger.get_grant(legacy_grant)["used_dispatches"], 0)
+
+    def test_agy_worktree_launch_rejects_prepared_legacy_plan_before_claim(self):
+        with patch.object(self.adapter, "probe", return_value={
+            "available": True, "cli_version": "fake-agy", "flags": dict.fromkeys(FAKE_HELP.split(), True),
+        }):
+            plan = self.adapter.prepare_invocation(
+                run_id=self.run, repo_root=self.repo, template="review", model=MODEL, effort="low",
+                task=self.task_bytes(), workspace=self.workspace, worktree_root=self.trees,
+                timeout_s=5, requirements=None,
+            )
+        with patch.dict(WORKSPACE_SUPPORT, {"agy-print": frozenset({"bundle"})}), patch.object(
+                self.manager, "claim_launch", side_effect=AssertionError("must not claim")), patch(
+                "mah.adapters.agy_print.Popen", side_effect=AssertionError("must not launch")):
+            with self.assertRaisesRegex(LedgerError, AGY_WORKTREE_REFUSED) as error:
+                self.adapter.launch(plan)
+        self.assertEqual(error.exception.code, 17)
 
     def test_plan_slash_conflict_is_rejected_before_reservation_or_launch(self):
         build = self.adapter.build_invocation
@@ -343,7 +392,7 @@ class AgyProcessTests(unittest.TestCase):
 
     def test_bundle_uses_inline_context_without_plan_or_read_tool_and_requires_verifier(self):
         task = self.prepare_bundle_case()
-        with patch(
+        with patch.dict(WORKSPACE_SUPPORT, {"agy-print": frozenset({"bundle"})}), patch(
                 "mah.adapters.agy_print.Popen", side_effect=self.substitute):
             view = self.dispatch_bundle(task)
         self.assertEqual(len(self.started), 1)

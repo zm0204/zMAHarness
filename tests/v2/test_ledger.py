@@ -116,7 +116,8 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(self.count("cards"), 0)
 
     def test_agy_neon_hydrogen_and_other_adapters_are_not_refused(self):
-        scope = dict(timeout_seconds=60, workspace_path=self.directory, task_sha256=sha256(b"task").hexdigest())
+        bundle_workspace = Path(self.enterContext(TemporaryDirectory(prefix="mah-ledger-bundle-")))
+        scope = dict(timeout_seconds=60, workspace_path=bundle_workspace, task_sha256=sha256(b"task").hexdigest())
         for index, (adapter, model) in enumerate((
                 ("agy-print", "gemini-4-neon-high"), ("agy-print", "gemini-4-hydrogen-high"),
                 ("agy-print", "gemini-pro-neon"), ("legacy-fixture", "gemini-pro-orchestrator-neon"))):

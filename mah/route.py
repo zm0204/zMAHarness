@@ -822,8 +822,8 @@ def _route_override(common, catalog, *, task, level, mode, controller, override,
     # Check detected lists of enabled lister adapters.
     lister_adapters = [
         a for a in registry.MODEL_LISTERS
-        if adapter_enabled(config, a) and (not adapter_hint or a == adapter_hint)
-        and (a != "openai-api" or ":" in text)
+        if adapter_enabled(config, a) and mode in registry.workspace_support(a)
+        and (not adapter_hint or a == adapter_hint) and (a != "openai-api" or ":" in text)
     ]
     exclude_roots = (common.repo_root,) if common.repo_root else ()
     detected = detect_adapters(
@@ -852,7 +852,7 @@ def _route_override(common, catalog, *, task, level, mode, controller, override,
         choices = [
             {"adapter": a, "model": text}
             for a in registry.dispatchable_names()
-            if adapter_enabled(config, a)
+            if adapter_enabled(config, a) and mode in registry.workspace_support(a)
         ]
         return {
             **base_meta, "ok": True, "card": False, "resolved": False, "choices": choices,

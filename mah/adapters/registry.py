@@ -14,6 +14,7 @@ DEFAULT_POLICY = AdapterPolicy()
 # also bind those subagents has not been verified, so the read-only guarantee cannot be claimed for them.
 # No trailing hyphen: agy 1.5.14 added the bare ID "gemini-pro-orchestrator" (Orchestrator (Carbon)).
 AGY_ORCHESTRATOR_PREFIX = "gemini-pro-orchestrator"
+AGY_WORKTREE_REFUSED = "agy 無法限制工作區外讀取（2026-12-03 實測），只支援 Context-Bundle"
 AGY_ORCHESTRATOR_REASON = ("agy-print 不接受 Orchestrator 模型 {model}：Orchestrator 會自行派出子代理，"
                            "--settings 的 deny 規則能否約束這些子代理尚未驗證，無法保證唯讀。"
                            "請改用一般 Gemini 模型（例如 gemini-4-neon-high）。")
@@ -159,7 +160,9 @@ MODEL_LISTERS = {"agy-print": _agy_print_model_lister, "codex-exec": _codex_exec
 PREFLIGHT_CHECKS = {"openai-api": _openai_api_preflight_check}
 # Supported workspace modes per Adapter (safety property owned by code, not the catalog).
 DEFAULT_WORKSPACE_SUPPORT = frozenset({"bundle", "worktree"})
-WORKSPACE_SUPPORT = {"codex-exec": frozenset({"bundle"}), "openai-api": frozenset({"bundle"})}
+WORKSPACE_SUPPORT = {
+    name: frozenset({"bundle"}) for name in ("agy-print", "codex-exec", "openai-api")
+}
 # The preflight reason when the lookup finds nothing; a generic sentence is used otherwise.
 EXECUTABLE_MISSING_REASONS = {
     "claude-print": ("找不到 claude 的原生執行檔（.exe）。zMAHarness 不經由 .cmd、.bat、.ps1 轉呼啟動；"
