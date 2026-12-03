@@ -1,0 +1,496 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "zMAHarness delivery check report v1 (SARIF 2.1.0)",
+  "description": "A delivery profile of SARIF. Unknown metadata is ignored and never affects the verdict. The validator also checks cross-references, paths, regions, input binding and aggregate limits. Revision phase5b-1. Effective invocation status and manifest references are checked by validator.py.",
+  "type": "object",
+  "required": [
+    "version",
+    "runs"
+  ],
+  "properties": {
+    "version": {
+      "const": "2.1.0"
+    },
+    "runs": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/run"
+      }
+    }
+  },
+  "$defs": {
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "minLength": 64,
+      "maxLength": 64
+    },
+    "text": {
+      "type": "string",
+      "maxLength": 4000
+    },
+    "message": {
+      "type": "object",
+      "required": [
+        "text"
+      ],
+      "properties": {
+        "text": {
+          "$ref": "#/$defs/text"
+        },
+        "markdown": {
+          "$ref": "#/$defs/text"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        }
+      }
+    },
+    "error": {
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/id"
+        },
+        "message": {
+          "$ref": "#/$defs/text"
+        }
+      }
+    },
+    "runProperties": {
+      "type": "object",
+      "required": [
+        "input_digest",
+        "scan_id",
+        "status",
+        "coverage",
+        "ruleset_sha256"
+      ],
+      "properties": {
+        "input_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "scan_id": {
+          "$ref": "#/$defs/id"
+        },
+        "status": {
+          "enum": [
+            "complete",
+            "error"
+          ]
+        },
+        "coverage": {
+          "enum": [
+            "diff",
+            "worktree"
+          ]
+        },
+        "ruleset_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "errors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/error"
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "status": {
+            "const": "complete"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "errors": {
+            "maxItems": 0
+          }
+        }
+      }
+    },
+    "run": {
+      "type": "object",
+      "required": [
+        "tool",
+        "results",
+        "properties"
+      ],
+      "properties": {
+        "tool": {
+          "type": "object",
+          "required": [
+            "driver"
+          ],
+          "properties": {
+            "driver": {
+              "$ref": "#/$defs/driver"
+            }
+          }
+        },
+        "results": {
+          "type": "array",
+          "maxItems": 1000,
+          "items": {
+            "$ref": "#/$defs/result"
+          }
+        },
+        "properties": {
+          "$ref": "#/$defs/runProperties"
+        },
+        "externalPropertyFileReferences": false,
+        "invocations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/invocation"
+          }
+        }
+      }
+    },
+    "driver": {
+      "type": "object",
+      "required": [
+        "name",
+        "version",
+        "rules"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/id"
+        },
+        "version": {
+          "$ref": "#/$defs/id"
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/id"
+              }
+            }
+          }
+        }
+      }
+    },
+    "result": {
+      "type": "object",
+      "required": [
+        "ruleId",
+        "message",
+        "locations"
+      ],
+      "properties": {
+        "ruleId": {
+          "$ref": "#/$defs/id"
+        },
+        "ruleIndex": {
+          "type": "integer",
+          "minimum": -1
+        },
+        "level": {
+          "enum": [
+            "error",
+            "warning",
+            "note"
+          ],
+          "description": "error maps to high, warning to medium and note to low. An explicit critical or info mapping must agree with its level."
+        },
+        "message": {
+          "$ref": "#/$defs/message"
+        },
+        "locations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/location"
+          }
+        },
+        "fixes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/fix"
+          }
+        },
+        "properties": {
+          "type": "object",
+          "properties": {
+            "severity": {
+              "enum": [
+                "critical",
+                "info"
+              ]
+            },
+            "remediation": {
+              "$ref": "#/$defs/text",
+              "minLength": 1
+            },
+            "side": {
+              "enum": [
+                "before",
+                "after"
+              ]
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "properties"
+            ],
+            "properties": {
+              "properties": {
+                "required": [
+                  "severity"
+                ],
+                "properties": {
+                  "severity": {
+                    "const": "critical"
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "level": {
+                "const": "error"
+              }
+            },
+            "required": [
+              "level"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "properties"
+            ],
+            "properties": {
+              "properties": {
+                "required": [
+                  "severity"
+                ],
+                "properties": {
+                  "severity": {
+                    "const": "info"
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "level": {
+                "const": "note"
+              }
+            },
+            "required": [
+              "level"
+            ]
+          }
+        }
+      ]
+    },
+    "artifactLocation": {
+      "type": "object",
+      "required": [
+        "uri"
+      ],
+      "properties": {
+        "uri": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "uriBaseId": false,
+        "index": {
+          "const": -1
+        }
+      }
+    },
+    "line": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "region": {
+      "type": "object",
+      "required": [
+        "startLine"
+      ],
+      "properties": {
+        "startLine": {
+          "$ref": "#/$defs/line"
+        },
+        "endLine": {
+          "$ref": "#/$defs/line"
+        },
+        "startColumn": {
+          "$ref": "#/$defs/line"
+        },
+        "endColumn": {
+          "$ref": "#/$defs/line"
+        },
+        "byteOffset": false,
+        "byteLength": false,
+        "charOffset": false,
+        "charLength": false
+      }
+    },
+    "location": {
+      "type": "object",
+      "required": [
+        "physicalLocation"
+      ],
+      "properties": {
+        "physicalLocation": {
+          "type": "object",
+          "required": [
+            "artifactLocation"
+          ],
+          "properties": {
+            "artifactLocation": {
+              "$ref": "#/$defs/artifactLocation"
+            },
+            "region": {
+              "$ref": "#/$defs/region"
+            }
+          }
+        },
+        "properties": {
+          "type": "object",
+          "properties": {
+            "side": false
+          }
+        }
+      }
+    },
+    "fix": {
+      "type": "object",
+      "required": [
+        "description",
+        "artifactChanges"
+      ],
+      "properties": {
+        "description": {
+          "$ref": "#/$defs/message"
+        },
+        "artifactChanges": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/artifactChange"
+          }
+        }
+      }
+    },
+    "artifactChange": {
+      "type": "object",
+      "required": [
+        "artifactLocation",
+        "replacements"
+      ],
+      "properties": {
+        "artifactLocation": {
+          "$ref": "#/$defs/artifactLocation"
+        },
+        "replacements": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "deletedRegion"
+            ],
+            "properties": {
+              "deletedRegion": {
+                "$ref": "#/$defs/region"
+              },
+              "insertedContent": {
+                "type": "object",
+                "required": [
+                  "text"
+                ],
+                "properties": {
+                  "text": {
+                    "$ref": "#/$defs/text"
+                  },
+                  "binary": false
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "notification": {
+      "type": "object",
+      "required": [
+        "message"
+      ],
+      "properties": {
+        "message": {
+          "$ref": "#/$defs/message"
+        },
+        "level": {
+          "enum": [
+            "error",
+            "warning",
+            "note"
+          ]
+        }
+      }
+    },
+    "invocation": {
+      "type": "object",
+      "required": [
+        "executionSuccessful"
+      ],
+      "properties": {
+        "executionSuccessful": {
+          "type": "boolean"
+        },
+        "toolExecutionNotifications": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/notification"
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "executionSuccessful": {
+            "const": false
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "toolExecutionNotifications"
+        ],
+        "properties": {
+          "toolExecutionNotifications": {
+            "minItems": 1
+          }
+        }
+      }
+    }
+  }
+}

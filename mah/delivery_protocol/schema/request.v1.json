@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "zMAHarness delivery check request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "scan_id", "artifact", "base_manifest_path", "candidate_manifest_path", "input_digest", "policy"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "scan_id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "path"],
+      "properties": {
+        "kind": {"enum": ["diff", "worktree"]},
+        "path": {"$ref": "#/$defs/localPath"}
+      }
+    },
+    "base_manifest_path": {"$ref": "#/$defs/localPath"},
+    "candidate_manifest_path": {"$ref": "#/$defs/localPath"},
+    "input_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$", "minLength": 64, "maxLength": 64},
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "config_path"],
+      "properties": {
+        "id": {"const": "delivery-v1"},
+        "config_path": {"$ref": "#/$defs/localPath"}
+      }
+    }
+  },
+  "$defs": {
+    "localPath": {
+      "description": "Absolute path on the runner's local host. The runner validates native path semantics.",
+      "type": "string",
+      "pattern": "^(?:/(?!/)|[A-Za-z]:[/\\\\])",
+      "minLength": 1,
+      "maxLength": 1024
+    }
+  }
+}

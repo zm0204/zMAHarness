@@ -6,3 +6,6 @@
 /tests/v2/fixtures/codex-0.154.0-bundle-smoke-redacted.jsonl -text
 /tests/v2/fixtures/codex-0.154.0-bundle-smoke-last-message.json -text
 /tests/v2/fixtures/agy-golden/** -text
+/mah/delivery_protocol/** text eol=lf
+/tests/delivery_protocol/** text eol=lf
+/docs/DELIVERY_PROTOCOL.md text eol=lf

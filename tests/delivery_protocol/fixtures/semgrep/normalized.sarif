@@ -1,0 +1,85 @@
+{
+  "version": "2.1.0",
+  "runs": [
+    {
+      "invocations": [
+        {
+          "executionSuccessful": true,
+          "toolExecutionNotifications": []
+        }
+      ],
+      "results": [
+        {
+          "fingerprints": {
+            "matchBasedId/v1": "requires login"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "sample.py"
+                },
+                "region": {
+                  "endColumn": 51,
+                  "endLine": 9,
+                  "snippet": {
+                    "text": "        subprocess.run(untrusted_text, shell=True)"
+                  },
+                  "startColumn": 9,
+                  "startLine": 9
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "User-provided text reaches a shell-enabled subprocess."
+          },
+          "properties": {
+            "remediation": "Supply a fixed executable and structured arguments with shell disabled."
+          },
+          "ruleId": "delivery-example-shell",
+          "level": "error"
+        }
+      ],
+      "tool": {
+        "driver": {
+          "name": "Semgrep OSS",
+          "rules": [
+            {
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "fullDescription": {
+                "text": "User-provided text reaches a shell-enabled subprocess."
+              },
+              "help": {
+                "markdown": "User-provided text reaches a shell-enabled subprocess.",
+                "text": "User-provided text reaches a shell-enabled subprocess."
+              },
+              "id": "delivery-example-shell",
+              "name": "delivery-example-shell",
+              "properties": {
+                "precision": "very-high",
+                "tags": []
+              },
+              "shortDescription": {
+                "text": "Semgrep Finding: delivery-example-shell"
+              }
+            }
+          ],
+          "semanticVersion": "1.188.0",
+          "version": "1.188.0"
+        }
+      },
+      "properties": {
+        "input_digest": "ac3d7286fbe1b3645a52efad9fee1a8e61024742fcb039ef4eb1375ba2591941",
+        "scan_id": "semgrep-smoke",
+        "status": "complete",
+        "coverage": "worktree",
+        "ruleset_sha256": "d2953f5a93665c0eb50ef83bd324c7d1fde5c3a090afaf6a1370f58048a2bbd0",
+        "errors": []
+      }
+    }
+  ],
+  "$schema": "https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json"
+}
