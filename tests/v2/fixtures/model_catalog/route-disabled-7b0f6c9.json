@@ -6,7 +6,7 @@
       "mode": "bundle",
       "controller": "codex"
     },
-    "stdout": "{\"alternate\": {\"adapter\": \"agy-print\", \"display\": \"gemini-3.8-flash-low · low\", \"effort\": \"low\", \"model\": \"gemini-3.8-flash-low\", \"purpose\": \"save\"}, \"card\": true, \"catalog\": {\"local_overrides\": false, \"updated\": \"2026-11-19\"}, \"fallback\": null, \"needs_unsandboxed_dispatch\": false, \"note\": null, \"note_data\": null, \"ok\": true, \"reasons\": [], \"recommended\": {\"adapter\": \"agy-print\", \"billing\": \"subscription\", \"display\": \"gemini-4-neon-medium · medium\", \"effort\": \"medium\", \"family\": \"gemini\", \"model\": \"gemini-4-neon-medium\", \"status\": \"recommended\"}, \"warnings\": []}\n"
+    "stdout": "{\"alternate\": {\"adapter\": \"agy-print\", \"display\": \"gemini-4-hydrogen-low · low\", \"effort\": \"low\", \"model\": \"gemini-4-hydrogen-low\", \"purpose\": \"save\"}, \"card\": true, \"catalog\": {\"local_overrides\": false, \"updated\": \"2026-11-19\"}, \"fallback\": null, \"needs_unsandboxed_dispatch\": false, \"note\": null, \"note_data\": null, \"ok\": true, \"reasons\": [], \"recommended\": {\"adapter\": \"agy-print\", \"billing\": \"subscription\", \"display\": \"gemini-4-neon-medium · medium\", \"effort\": \"medium\", \"family\": \"gemini\", \"model\": \"gemini-4-neon-medium\", \"status\": \"recommended\"}, \"warnings\": []}\n"
   },
   {
     "args": {
@@ -25,7 +25,7 @@
       "mode": "bundle",
       "controller": "other"
     },
-    "stdout": "{\"alternate\": {\"adapter\": \"agy-print\", \"display\": \"gemini-4-neon-high · high\", \"effort\": \"high\", \"model\": \"gemini-4-neon-high\", \"purpose\": \"upgrade\"}, \"card\": true, \"catalog\": {\"local_overrides\": false, \"updated\": \"2026-11-19\"}, \"fallback\": null, \"needs_unsandboxed_dispatch\": false, \"note\": null, \"note_data\": null, \"ok\": true, \"reasons\": [], \"recommended\": {\"adapter\": \"agy-print\", \"billing\": \"subscription\", \"display\": \"gemini-3.8-flash-low · low\", \"effort\": \"low\", \"family\": \"gemini\", \"model\": \"gemini-3.8-flash-low\", \"status\": \"recommended\"}, \"warnings\": []}\n"
+    "stdout": "{\"alternate\": {\"adapter\": \"agy-print\", \"display\": \"gemini-4-neon-high · high\", \"effort\": \"high\", \"model\": \"gemini-4-neon-high\", \"purpose\": \"upgrade\"}, \"card\": true, \"catalog\": {\"local_overrides\": false, \"updated\": \"2026-11-19\"}, \"fallback\": null, \"needs_unsandboxed_dispatch\": false, \"note\": null, \"note_data\": null, \"ok\": true, \"reasons\": [], \"recommended\": {\"adapter\": \"agy-print\", \"billing\": \"subscription\", \"display\": \"gemini-4-hydrogen-low · low\", \"effort\": \"low\", \"family\": \"gemini\", \"model\": \"gemini-4-hydrogen-low\", \"status\": \"recommended\"}, \"warnings\": []}\n"
   },
   {
     "args": {

@@ -19,7 +19,7 @@ DEFAULTS = {
     "limits": {"max_dispatches_per_grant": 5, "max_concurrency": 1, "max_effort": "high",
                "max_task_bytes": 32768, "max_result_summary_chars": 2000},
     "defaults": {
-        **{template: {"adapter": "agy-print", "model": "gemini-3.8-flash-low", "effort": "low"}
+        **{template: {"adapter": "agy-print", "model": "gemini-4-hydrogen-low", "effort": "low"}
            for template in ("review", "second_opinion", "research")},
         "delegate_implement": {"adapter": "codex-exec", "model": "", "effort": "medium"},
     },

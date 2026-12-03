@@ -294,7 +294,7 @@ base_url = "http://127.0.0.1:11434/v1"
         self.assertFalse(result["card"])
         self.assertTrue(any("未在本機設定啟用" in r for r in result["reasons"]))
         self.assertEqual(self.calls, [])
-        # These snapshots were captured from main 7b0f6c9 before implementation.
+        # These snapshots originated on main 7b0f6c9 and track built-in catalog changes.
         baseline = json.loads((FIXTURES / "route-disabled-7b0f6c9.json").read_text(encoding="utf-8"))
         original = RouteTests()
         original.setUp()
@@ -401,34 +401,34 @@ class RouteTests(unittest.TestCase):
         cases = [
             # (controller, task, level, mode, expected_opt2_display, expected_opt2_adapter, expected_opt3_display)
             ("codex", "review", "standard", "bundle", "gemini-4-neon-medium · medium", "agy-print",
-             "gemini-3.8-flash-low · low"),
+             "gemini-4-hydrogen-low · low"),
             ("codex", "review", "standard", "worktree", "gemini-4-neon-medium · medium", "agy-print",
-             "gemini-3.8-flash-low · low"),
+             "gemini-4-hydrogen-low · low"),
             ("codex", "review", "deep", "bundle", "gemini-4-neon-high · high", "agy-print",
-             "gemini-3.8-flash-low · low"),
+             "gemini-4-hydrogen-low · low"),
             ("codex", "review", "deep", "worktree", "gemini-4-neon-high · high", "agy-print",
-             "gemini-3.8-flash-low · low"),
+             "gemini-4-hydrogen-low · low"),
             ("codex", "second_opinion", "deep", "bundle", "gemini-4-neon-high · high", "agy-print",
-             "gemini-3.8-flash-low · low"),
+             "gemini-4-hydrogen-low · low"),
             ("codex", "second_opinion", "deep", "worktree", "gemini-4-neon-high · high", "agy-print",
-             "gemini-3.8-flash-low · low"),
-            ("codex", "research", "light", "bundle", "gemini-3.8-flash-low · low", "agy-print",
+             "gemini-4-hydrogen-low · low"),
+            ("codex", "research", "light", "bundle", "gemini-4-hydrogen-low · low", "agy-print",
              "gemini-4-neon-high · high"),
-            ("codex", "review", "light", "worktree", "gemini-3.8-flash-low · low", "agy-print",
+            ("codex", "review", "light", "worktree", "gemini-4-hydrogen-low · low", "agy-print",
              "gemini-4-neon-high · high"),
-            ("codex", "research", "standard", "bundle", "gemini-3.8-flash-medium · medium", "agy-print",
+            ("codex", "research", "standard", "bundle", "gemini-4-hydrogen-medium · medium", "agy-print",
              "gemini-4-neon-high · high"),
             ("claude", "review", "standard", "bundle", "gpt-6.2-sol · medium", "codex-exec",
              "gemini-4-neon-high · high"),
             ("claude", "second_opinion", "deep", "bundle", "gpt-6.2-sol · high", "codex-exec",
              "gemini-4-neon-high · high"),
             ("claude", "review", "standard", "worktree", "gemini-4-neon-medium · medium", "agy-print",
-             "gemini-3.8-flash-low · low"),
+             "gemini-4-hydrogen-low · low"),
             ("claude", "second_opinion", "deep", "worktree", "gemini-4-neon-high · high", "agy-print",
-             "gemini-3.8-flash-low · low"),
-            ("claude", "research", "light", "bundle", "gemini-3.8-flash-low · low", "agy-print",
+             "gemini-4-hydrogen-low · low"),
+            ("claude", "research", "light", "bundle", "gemini-4-hydrogen-low · low", "agy-print",
              "gemini-4-neon-high · high"),
-            ("claude", "review", "light", "bundle", "gemini-3.8-flash-low · low", "agy-print",
+            ("claude", "review", "light", "bundle", "gemini-4-hydrogen-low · low", "agy-print",
              "gemini-4-neon-high · high"),
         ]
         for controller, task, level, mode, exp2, exp_adapter, exp3 in cases:
@@ -699,7 +699,7 @@ picks = [
         self.assertTrue(res["ok"] and res["card"])
         self.assertEqual(res["fallback"], "defaults")
         self.assertEqual(res["recommended"]["adapter"], "agy-print")
-        self.assertEqual(res["recommended"]["model"], "gemini-3.8-flash-low")
+        self.assertEqual(res["recommended"]["model"], "gemini-4-hydrogen-low")
         self.assertEqual(res["recommended"]["family"], "gemini")
         self.assertIsNone(res["alternate"])
 
@@ -723,7 +723,7 @@ picks = [
                         self.assertFalse(res["card"])
                         self.assertIsNone(res["recommended"])
                         self.assertEqual(res["reasons"], [
-                            "本機預設 gemini-3.8-flash-low 與主控同家族，不推薦",
+                            "本機預設 gemini-4-hydrogen-low 與主控同家族，不推薦",
                         ])
                     else:
                         self.assertTrue(res["ok"] and res["card"])
@@ -759,7 +759,7 @@ picks = [
     def test_defaults_fallback_uses_catalog_family_even_after_unexpected_exception(self):
         catalog, _warnings = load_catalog()
         catalog = replace(catalog, models=tuple(
-            replace(model, family="claude") if model.key == "gemini-3.8-flash" else model
+            replace(model, family="claude") if model.key == "gemini-4-hydrogen" else model
             for model in catalog.models
         ))
         for kind in ("missing_cell", "exception"):
@@ -780,7 +780,7 @@ picks = [
         self.assertFalse(res["ok"])
         self.assertFalse(res["card"])
         self.assertEqual(res["fallback"], "defaults")
-        self.assertEqual(res["reasons"], ["本機預設 gemini-3.8-flash-low 與主控同家族，不推薦"])
+        self.assertEqual(res["reasons"], ["本機預設 gemini-4-hydrogen-low 與主控同家族，不推薦"])
 
     def test_defaults_fallback_handles_catalog_lookup_failure_after_routing_error(self):
         catalog, _warnings = load_catalog()
@@ -791,12 +791,12 @@ picks = [
                            side_effect=RuntimeError("catalog lookup failed")) as classify):
             res = self._run_route(task="review", level="standard", mode="bundle", controller="gemini")
         normal.assert_called_once()
-        classify.assert_called_once_with("agy-print", "gemini-3.8-flash-low")
+        classify.assert_called_once_with("agy-print", "gemini-4-hydrogen-low")
         self.assertFalse(res["ok"])
         self.assertFalse(res["card"])
         self.assertIsNone(res["recommended"])
         self.assertEqual(res["fallback"], "defaults")
-        self.assertEqual(res["reasons"], ["本機預設 gemini-3.8-flash-low 與主控同家族，不推薦"])
+        self.assertEqual(res["reasons"], ["本機預設 gemini-4-hydrogen-low 與主控同家族，不推薦"])
         self.assertTrue(any("RuntimeError: routing failed" in w for w in res["warnings"]))
 
     def test_default_family_adapter_rules_do_not_guess_for_other_adapters(self):

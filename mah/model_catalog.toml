@@ -3,7 +3,7 @@
 # 目錄只影響推薦，不影響授權：card create／dispatch 不讀這個檔；Orchestrator 由 registry 硬性拒絕。
 schema_version = 1
 updated = "2026-11-19"
-tested_cli = { agy = "1.5.14", codex = "0.169.0", claude = "2.1.325" }
+tested_cli = { agy = "1.5.16", codex = "0.169.0", claude = "2.1.325" }
 
 [routing]
 tight_percent = 90
@@ -17,13 +17,13 @@ agy_cooldown_horizon_days = 8
 key = "gemini-3.8-flash"
 display = "Gemini 3.8 Flash"
 family = "gemini"
-status = "recommended"
+status = "selectable"
 cost = "economy"
 billing = "subscription"
 efforts = ["low", "medium", "high"]
 aliases = ["flash"]
 routes = [{ adapter = "agy-print", id = "gemini-3.8-flash-{effort}", quota = "agy:gemini" }]
-note = "T3 大量整理與小型常規檢查；省額度備選。2026-11-19 重構後真實派工通過（flash-low）。"
+note = "agy 1.5.16 起帳號未列出（2026-12-03）"
 
 [[models]]
 key = "gemini-4-neon"
@@ -54,13 +54,27 @@ routes = [{ adapter = "agy-print", id = "gemini-4-argon-{effort}", quota = "agy:
 key = "gemini-4-hydrogen"
 display = "Gemini 4 Hydrogen"
 family = "gemini"
-status = "selectable"
-cost = "premium"
+status = "recommended"
+cost = "economy"
 billing = "subscription"
 efforts = ["low", "medium", "high", "xhigh"]
 aliases = ["hydrogen", "4hydrogen"]
 alias_effort = "high"
 routes = [{ adapter = "agy-print", id = "gemini-4-hydrogen-{effort}", quota = "agy:gemini" }]
+note = "接替 gemini-3.8-flash（2026-12-03 作者決定）。agy-print 真實派工 SUCCEEDED（2026-12-03）"
+
+[[models]]
+key = "gemini-4-carbon"
+display = "Gemini 4 Carbon"
+family = "gemini"
+status = "selectable"
+cost = "premium"
+billing = "subscription"
+efforts = ["low", "medium", "high"]
+aliases = ["carbon", "4carbon"]
+alias_effort = "high"
+routes = [{ adapter = "agy-print", id = "gemini-4-carbon-{effort}", quota = "agy:gemini" }]
+note = "以 Argon 為基礎的前沿 agentic 模型；尚未真實派工驗證"
 
 [[models]]
 key = "gemini-pro-orchestrator"
@@ -218,7 +232,7 @@ routes = [{ adapter = "codex-exec", id = "gpt-5.6-luna", quota = "chatgpt" }]
 task = "review"
 level = "light"        # 小型常規檢查
 picks = [
-  { model = "gemini-3.8-flash", effort = "low" },
+  { model = "gemini-4-hydrogen", effort = "low" },
   { model = "claude-sonnet", effort = "low" },       # 額度備援
   { model = "gpt-6.2-sol", effort = "low" },         # 額度備援（Codex 主控會被排除）
 ]
@@ -256,7 +270,7 @@ picks = [
 task = "research"
 level = "light"        # T3 大量資料整理
 picks = [
-  { model = "gemini-3.8-flash", effort = "low" },
+  { model = "gemini-4-hydrogen", effort = "low" },
   { model = "claude-sonnet", effort = "low" },       # 額度備援
   { model = "gpt-6.2-sol", effort = "low" },         # 額度備援
 ]
@@ -265,7 +279,7 @@ picks = [
 task = "research"
 level = "standard"     # 需要整合較多線索
 picks = [
-  { model = "gemini-3.8-flash", effort = "medium" },
+  { model = "gemini-4-hydrogen", effort = "medium" },
   { model = "claude-sonnet", effort = "medium" },    # 額度備援
   { model = "gpt-6.2-sol", effort = "medium" },      # 額度備援
 ]
@@ -274,7 +288,7 @@ picks = [
 [option3]
 # 選項 2 是 premium 時（附錄 C D7：含非 Gemini 省額度備選）
 save = [
-  { model = "gemini-3.8-flash", effort = "low" },
+  { model = "gemini-4-hydrogen", effort = "low" },
   { model = "claude-sonnet", effort = "low" },
   { model = "gpt-6-luna", effort = "low" },
 ]

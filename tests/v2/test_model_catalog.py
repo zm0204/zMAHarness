@@ -66,7 +66,7 @@ class RepoCatalogValidationTests(unittest.TestCase):
         save_picks = [(pick.model, pick.effort) for pick in catalog.option3["save"]]
         self.assertEqual(
             save_picks,
-            [("gemini-3.8-flash", "low"), ("claude-sonnet", "low"), ("gpt-6-luna", "low")],
+            [("gemini-4-hydrogen", "low"), ("claude-sonnet", "low"), ("gpt-6-luna", "low")],
         )
         self.assertEqual(catalog.model_by_key("gpt-6-luna").status, "recommended")
 
@@ -278,7 +278,8 @@ upgrade = [{ model = "gemini-4-argon", effort = "high" }]
         catalog, warnings = load_catalog(local_path=local, repo_path=REPO_CATALOG_PATH)
         self.assertIsNotNone(catalog)
         self.assertTrue(catalog.local_overrides)
-        self.assertEqual(warnings, [])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("gemini-3.8-flash 狀態為 selectable", warnings[0])
         self.assertEqual(catalog.routing.tight_percent, 85)
         self.assertEqual(catalog.routing.detect_ttl_hours, 6)
         self.assertEqual(catalog.routing.quota_ttl_minutes, 10)  # preserved from repo
@@ -288,8 +289,7 @@ upgrade = [{ model = "gemini-4-argon", effort = "high" }]
         self.assertEqual(argon.aliases, ("argon",))  # whole-entry replace drops 4argon
         self.assertEqual(argon.efforts, ("medium", "high"))
         cell = catalog.find_cell("research", "light")
-        self.assertEqual([(p.model, p.effort) for p in cell.picks],
-                         [("gemini-3.8-flash", "low"), ("gpt-oss-120b", "medium")])
+        self.assertEqual([(p.model, p.effort) for p in cell.picks], [("gpt-oss-120b", "medium")])
         self.assertEqual([(p.model, p.effort) for p in catalog.option3["upgrade"]],
                          [("gemini-4-argon", "high")])
         # Unmodified option3.save kept intact.
@@ -353,7 +353,7 @@ routes = [{ adapter = "agy-print", id = "custom-{effort}", quota = "agy:custom" 
                 self.assertEqual(len(warnings), 1)
                 self.assertEqual(catalog.routing.tight_percent, 90)
 
-    def test_local_override_pick_referencing_missing_model_skips_only_that_pick(self):
+    def test_local_override_skips_missing_and_selectable_models(self):
         local = self.write("models.local.toml", """
 schema_version = 1
 
@@ -368,10 +368,11 @@ picks = [
         catalog, warnings = load_catalog(local_path=local, repo_path=REPO_CATALOG_PATH)
         self.assertIsNotNone(catalog)
         self.assertTrue(catalog.local_overrides)
-        self.assertEqual(len(warnings), 1)
+        self.assertEqual(len(warnings), 2)
         self.assertIn("does-not-exist", warnings[0])
+        self.assertIn("gemini-3.8-flash 狀態為 selectable", warnings[1])
         cell = catalog.find_cell("research", "light")
-        self.assertEqual([(p.model, p.effort) for p in cell.picks], [("gemini-3.8-flash", "low")])
+        self.assertEqual(cell.picks, ())
 
     def test_effective_efforts_intersects_model_adapter_detected_and_max_effort(self):
         catalog = load_repo_catalog()

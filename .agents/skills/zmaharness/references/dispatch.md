@@ -31,6 +31,8 @@ Codex 請求沙盒外或提權執行，Claude Code 使用一般的權限確認�
 Card 的 `allowed_targets` 與 `dispatch` 的 `--adapter`、`--model`、`--effort` 一律照抄 `mah route` 輸出的 `adapter`、`model`、`effort`（不得自行改寫模型 ID 或補尾綴）。
 所有 Worker 目前只支援唯讀分析模板（`review`、`second-opinion`、`research`）；`delegate-implement` 對所有 Worker 都是延後階段的功能，`card create` 會以結束碼 2 拒絕，不要提議。
 `codex-exec` 只支援 Context-Bundle，Disposable Worktree 會在預留 Grant 之前以結束碼 17 拒絕；Worker 輸出出現任何工具呼叫時，結果以 `codex_tool_item_observed` 判為失敗。
+`openai-api` 本機 provider 的 `billing` 為 `local`，`billing_notice` 為 `null`，卡片不顯示計費行。
+`state_reason` 為 `model_mismatch` 時，回應的模型與核准的不同，請告知使用者；不自動重派。
 `dispatch` 回報 `SUBMISSION_UNKNOWN` 且原因是 `process_not_started` 時，代表 Worker 沒有啟動，不會產生任何費用；
 可以直接執行 `python -B -m mah resolve <run_id> --mark-failed` 收尾，再請使用者決定要不要重新提議。
 `dispatch` 回傳 `14` 且訊息說明派工必須在沙盒外執行時，這次沒有建立 Run，也沒有消耗 Grant。
