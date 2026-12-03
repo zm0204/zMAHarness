@@ -356,6 +356,7 @@ def _run_gate(request, module_config, patch_path=None, core_evidence=None, *,
                                 save_report(raw, {"name": module.identity[0],
                                                   "config_sha256": module.config_sha256})
                             except Exception as exc:
+                                outcome["report_base64"] = base64.b64encode(raw).decode("ascii")
                                 raise ProtocolError("raw report preservation failed") from exc
         except FileNotFoundError:
             outcome["reason"] = "configured checker executable is missing"

@@ -322,6 +322,7 @@ class DeliveryTest(unittest.TestCase):
         result = self.gate(self.request, [self.run_config()], save_report=fail)
         self.assertEqual(result["category"], "checker_error", result)
         self.assertIn("preservation failed", result["modules"][0]["reason"])
+        self.assertEqual(base64.b64decode(result["modules"][0]["report_base64"]), self.fixture("clean"))
 
     def test_invalid_report_bytes_are_also_preserved(self):
         saved = []
