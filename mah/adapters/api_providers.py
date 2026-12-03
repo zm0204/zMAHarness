@@ -75,6 +75,7 @@ class ProviderCheck:
     local: bool
     billing: str
     billing_notice: str | None
+    model_confirmed: bool = False
 
 
 @dataclass(frozen=True)
@@ -164,9 +165,14 @@ def parse_providers(raw_providers, *, api_defaults: dict) -> dict[str, ApiProvid
         raise _config_error("api.max_output_tokens 超出允許範圍")
 
     providers: dict[str, ApiProviderConfig] = {}
+    names_by_case: dict[str, str] = {}
     for name, table in raw_providers.items():
         if not isinstance(name, str) or ":" in name or not valid_id(IDENTIFIER, name):
             raise _config_error(f"api.providers 名稱無效：{name}")
+        folded = name.casefold()
+        if folded in names_by_case:
+            raise _config_error(f"API provider 名稱僅大小寫不同：{names_by_case[folded]}、{name}")
+        names_by_case[folded] = name
         if type(table) is not dict:
             raise _config_error(f"api.providers.{name} 必須是 TOML 表格")
         for key in table:
@@ -248,6 +254,13 @@ def split_provider_model(model: str) -> tuple[str, str]:
 
 def configured_providers(config):
     return config.values.get("api", {}).get("providers", {}) if config else {}
+
+
+def resolve_provider(providers, name):
+    if name in providers:
+        return providers[name]
+    matches = [provider for key, provider in providers.items() if key.casefold() == name.casefold()]
+    return matches[0] if len(matches) == 1 else None
 
 
 def route_providers(config, route):
@@ -366,6 +379,7 @@ def _probe_single_provider(
     from .api_transport import classify_connect_error, execute_request
 
     reasons: list[str] = []
+    model_confirmed = False
     try:
         parse_base_url(provider.base_url, label=f"api.providers.{provider.name}.base_url")
     except ConfigError as exc:
@@ -418,8 +432,10 @@ def _probe_single_provider(
             except (ValueError, UnicodeDecodeError, RecursionError):
                 reasons.append(f"provider {provider.name} 的 /models 回應不是有效的模型清單 JSON")
             else:
-                if expected_model is not None and expected_model not in ids:
-                    reasons.append(f"provider {provider.name} 的 /models 清單找不到模型 {expected_model}")
+                if expected_model is not None:
+                    model_confirmed = expected_model in ids
+                    if not model_confirmed:
+                        reasons.append(f"provider {provider.name} 的 /models 清單找不到模型 {expected_model}")
 
     return ProviderCheck(
         ok=not reasons,
@@ -427,6 +443,7 @@ def _probe_single_provider(
         local=provider.local,
         billing=provider.billing(),
         billing_notice=provider.billing_notice(),
+        model_confirmed=model_confirmed,
     )
 
 

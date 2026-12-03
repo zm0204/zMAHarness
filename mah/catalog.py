@@ -96,6 +96,7 @@ class CellSpec:
     task: str
     level: str
     picks: tuple[PickSpec, ...]
+    local_override: bool = False
 
 
 @dataclass(frozen=True)
@@ -587,13 +588,13 @@ def _merge_local_catalog(repo, local_path):
             # Untouched repo cell: silently prune picks whose model was downgraded/refused by local override.
             picks = _validate_picks(repo_cell.picks, merged_models,
                                     label=f"cells[{repo_cell.task}.{repo_cell.level}]", strict=False, warnings=None)
-        merged_cells.append(CellSpec(task=pair[0], level=pair[1], picks=picks))
+        merged_cells.append(CellSpec(task=pair[0], level=pair[1], picks=picks, local_override=pair in local_cells))
     for pair, source in local_cells.items():
         if pair in seen_pairs:
             continue
         picks = _validate_picks(source.picks, merged_models,
                                 label=f"cells[{source.task}.{source.level}]", strict=False, warnings=warnings)
-        merged_cells.append(CellSpec(task=pair[0], level=pair[1], picks=picks))
+        merged_cells.append(CellSpec(task=pair[0], level=pair[1], picks=picks, local_override=True))
 
     merged_option3 = {}
     for key in ("save", "upgrade"):

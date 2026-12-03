@@ -136,6 +136,86 @@ base_url = "http://127.0.0.1:11434/v1"
         self.assertEqual((result["recommended"]["model"], result["recommended"]["effort"],
                           result["recommended"]["billing"]), ("astudio:unclassified", "medium", "local"))
 
+    def test_api_provider_names_that_differ_only_by_case_are_rejected(self):
+        from mah.config import ConfigError
+        with self.env.cfg_path.open("a", encoding="utf-8") as cfg:
+            cfg.write('[api.providers.ASTUDIO]\nkind = "lmstudio"\nbase_url = "http://127.0.0.1:9876/v1"\n')
+        with self.assertRaisesRegex(ConfigError, "astudio、ASTUDIO"):
+            load_config(self.env.cfg_path)
+
+    def test_api_override_provider_resolution_prefers_exact_and_rejects_ambiguous(self):
+        original_checks = common_checks
+
+        def add_conflicting_provider(*args):
+            report = original_checks(*args)
+            providers = report.config.values["api"]["providers"]
+            providers["ASTUDIO"] = replace(providers["astudio"], name="ASTUDIO", port=9876,
+                                          base_url="http://127.0.0.1:9876/v1")
+            return report
+
+        self.ids["ASTUDIO"] = ["qwen:7b"]
+        self.ids["astudio"].append("new")
+        with patch("mah.route.common_checks", side_effect=add_conflicting_provider):
+            exact = self.run_route(override="astudio:qwen:7b", adapter="openai-api")
+            self.assertEqual(exact["recommended"]["model"], "astudio:qwen:7b")
+            self.assertEqual({name for name, _, _ in self.calls}, {"astudio"})
+            ambiguous = self.run_route(override="AsTuDiO:qwen:7b", adapter="openai-api")
+            self.assertFalse(ambiguous["card"])
+        unique = self.run_route(override="AsTuDiO:new", adapter="openai-api")
+        self.assertEqual(unique["recommended"]["model"], "astudio:new")
+
+    def test_api_catalog_paths_require_preflight_to_confirm_exact_model(self):
+        from mah.model_detect import ListResult
+
+        def unknown(config, *, providers, **kwargs):
+            return {name: ListResult("unknown", detail="models_request_failed") for name in providers}
+
+        self.ids = {name: [] for name in self.ids}
+        with patch.dict(registry.MODEL_LISTERS, {"openai-api": unknown}):
+            for override in (None, "local-qwen", "astudio:qwen:7b", "astudio:unclassified"):
+                with self.subTest(override=override):
+                    args = {"override": override, "verbose": True}
+                    if override and ":" in override:
+                        args["adapter"] = "openai-api"
+                    result = self.run_route(**args)
+                    self.assertFalse(result["card"], result)
+                    self.assertIn("/models 清單找不到模型", json.dumps(result, ensure_ascii=False))
+
+    def test_api_refused_prefix_applies_to_provider_qualified_unclassified_override(self):
+        local = self.env.cfg_path.parent / "models.local.toml"
+        local.write_text("""
+schema_version = 1
+
+[[models]]
+key = "blocked-family"
+display = "Blocked"
+family = "blocked"
+status = "refused"
+billing = "local"
+routes = [{adapter = "openai-api", provider_kind = "lmstudio", prefix = "blocked-", quota = "local:lmstudio"}]
+""", encoding="utf-8")
+        self.ids["astudio"].append("blocked-model")
+        self.ids["ollama"].append("blocked-model")
+        for hint in (None, "openai-api"):
+            for target in ("blocked-family", "ASTUDIO:blocked-model"):
+                result = self.run_route(override=target, adapter=hint)
+                self.assertFalse(result["card"], result)
+                self.assertIn("不接受模型", result["reasons"][0])
+        self.assertEqual(self.calls, [])
+        allowed = self.run_route(override="ollama:blocked-model", adapter="openai-api")
+        self.assertEqual(allowed["recommended"]["model"], "ollama:blocked-model")
+
+    def test_disabled_api_warns_when_all_local_cell_candidates_are_disabled(self):
+        local = self.env.cfg_path.parent / "models.local.toml"
+        local.write_bytes((FIXTURES / "api-local.toml").read_bytes())
+        self.env.cfg_path.write_text(self.env.cfg_path.read_text(encoding="utf-8").replace(
+            'enabled = ["agy-print", "openai-api"]', 'enabled = ["agy-print"]'), encoding="utf-8")
+        result = self.run_route(repo_catalog_path=None, controller="codex", verbose=True)
+        self.assertFalse(result["card"])
+        self.assertIn("本機目錄的候選都需要已停用的 Adapter", result["warnings"])
+        self.assertEqual({item["reason"] for item in result["skipped"]}, {"adapter_disabled"})
+        self.assertEqual(self.calls, [])
+
     def test_api_provider_failures_and_missing_are_isolated(self):
         self.failed.add("astudio")
         result = self.run_route(verbose=True)
