@@ -36,3 +36,22 @@ jobs:
           python-version: '3.13'
       - name: Delivery protocol tests
         run: python -B -m unittest discover -s tests/delivery_protocol -q
+
+  directory-snapshots-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: C1 directory snapshots (Linux modes)
+        shell: bash
+        run: |
+          for git_config_key in ${!GIT_CONFIG@}; do unset "$git_config_key"; done
+          python -B -m unittest discover -s tests/v2 -p test_delegate_workspace.py -v
+      - name: C2 delivery artifacts (Linux modes)
+        shell: bash
+        run: |
+          for git_config_key in ${!GIT_CONFIG@}; do unset "$git_config_key"; done
+          python -B -m unittest discover -s tests/v2 -p test_delivery_artifact.py -v
