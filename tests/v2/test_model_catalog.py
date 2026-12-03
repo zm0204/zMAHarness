@@ -16,7 +16,7 @@ class RepoCatalogValidationTests(unittest.TestCase):
     def test_repo_catalog_loads_and_passes_all_validations(self):
         catalog = load_repo_catalog()
         self.assertEqual(catalog.schema_version, 1)
-        self.assertEqual(catalog.updated, "2026-11-19")
+        self.assertEqual(catalog.updated, "2026-12-03")
         self.assertFalse(catalog.local_overrides)
         self.assertEqual(catalog.routing.tight_percent, 90)
         self.assertEqual(catalog.routing.detect_ttl_hours, 12)
