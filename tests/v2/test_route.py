@@ -143,6 +143,36 @@ base_url = "http://127.0.0.1:11434/v1"
         with self.assertRaisesRegex(ConfigError, "astudio、ASTUDIO"):
             load_config(self.env.cfg_path)
 
+    def test_api_embedding_override_and_card_are_refused(self):
+        from mah.ledger import LedgerError
+        target = "astudio:text-embedding-nomic-embed-text-v1.5"
+        self.ids["astudio"].append(target.split(":", 1)[1])
+        for hint in (None, "openai-api"):
+            result = self.run_route(override=target, adapter=hint)
+            self.assertFalse(result["ok"], result)
+            self.assertIsNone(result["recommended"])
+            self.assertIn("embedding", result["reasons"][0])
+        self.assertEqual(self.calls, [])
+        ledger = GrantLedger(self.env.root / "embedding.sqlite3")
+        with self.assertRaisesRegex(LedgerError, "embedding"):
+            ledger.create_card(
+                "embedding-card", repo_root=str(self.env.repo), task_key="test", trigger_ids=["T5"],
+                prepare_mode="card", max_dispatches=1, ttl_minutes=10,
+                allowed_templates=["review"],
+                allowed_targets=[{"adapter": "openai-api", "model": target, "effort_max": "medium"}],
+            )
+
+    def test_api_embedding_catalog_candidate_is_never_recommended(self):
+        catalog, _warnings = load_catalog(repo_path=FIXTURES / "api-local.toml")
+        qwen = catalog.model_by_key("qwen")
+        embedding = replace(qwen, routes=(replace(qwen.routes[0], id_template="text-embedding-nomic-embed-text-v1.5"),))
+        catalog = replace(catalog, models=(embedding,))
+        with patch("mah.route.load_catalog", return_value=(catalog, [])):
+            result = self.run_route()
+        self.assertFalse(result["ok"], result)
+        self.assertIsNone(result["recommended"])
+        self.assertEqual(self.calls, [])
+
     def test_api_override_provider_resolution_prefers_exact_and_rejects_ambiguous(self):
         original_checks = common_checks
 
@@ -513,6 +543,48 @@ class RouteTests(unittest.TestCase):
                 self.assertEqual((res["recommended"] or {}).get("adapter"), exp_adapter)
                 self.assertEqual((res["alternate"] or {}).get("display"), exp3)
                 self.assertIsNone(res["note"])
+
+    def test_no_candidates_suggests_available_mode_without_switching(self):
+        result = self._run_route(task="research", level="light", mode="worktree", controller="claude")
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["card"])
+        self.assertIsNone(result["recommended"])
+        self.assertIsNone(result["alternate"])
+        self.assertIn("mode=worktree", result["reasons"][0])
+        self.assertEqual(result["reasons"][1],
+                         "改用 --mode bundle 可用 agy-print（gemini-4-hydrogen-low · low）")
+
+    def test_mode_hint_requires_available_models_login_and_quota(self):
+        args = dict(task="research", level="light", mode="worktree", controller="claude")
+        until = (self.now + timedelta(hours=1)).isoformat()
+        exhausted = {pool: QuotaState(pool=pool, state="exhausted",
+                                      windows=(QuotaWindow("weekly", 100, until),))
+                     for pool in ("agy:gemini", "chatgpt")}
+        for env in (
+            dict(agy_ids=["unrelated-model"], codex_login=["not logged in"]),
+            dict(agy_ids=["unrelated-model"], quota_overrides=exhausted),
+            dict(quota_overrides=exhausted),
+        ):
+            with self.subTest(env=env):
+                result = self._run_route(**args, **env)
+                self.assertFalse(result["ok"])
+                self.assertFalse(any("改用 --mode" in reason for reason in result["reasons"]), result)
+
+    def test_no_mode_hint_when_only_same_family_or_disabled_workers_exist(self):
+        with self.cfg_path.open("a", encoding="utf-8") as config:
+            config.write('\nenabled = ["claude-print"]\n')
+        result = self._run_route(task="research", level="light", mode="worktree", controller="claude")
+        self.assertFalse(result["ok"])
+        self.assertEqual(len(result["reasons"]), 1)
+
+    def test_mode_hint_probe_failure_preserves_original_result(self):
+        with patch("mah.route._parallel_probe", side_effect=RuntimeError("probe failed")):
+            result = self._run_route(task="research", level="light", mode="worktree", controller="claude")
+        self.assertFalse(result["ok"])
+        self.assertIsNone(result["fallback"])
+        self.assertIsNone(result["recommended"])
+        self.assertEqual(len(result["reasons"]), 1)
+        self.assertIn("mode=worktree", result["reasons"][0])
 
     def test_worktree_route_excludes_agy_for_gemini_and_claude_models(self):
         args = dict(task="review", level="deep", controller="other", verbose=True)
@@ -956,6 +1028,18 @@ picks = [
                 ])
             self.assertEqual(bad_code, 30)
             self.assertFalse(json.loads(out_err.getvalue())["ok"])
+
+            no_candidates = io.StringIO()
+            with redirect_stdout(no_candidates), redirect_stderr(io.StringIO()):
+                code = cli.main([
+                    "--config", str(self.cfg_path), "route", "--repo", str(self.repo),
+                    "--task", "research", "--level", "light", "--mode", "worktree", "--controller", "claude",
+                ])
+            payload = json.loads(no_candidates.getvalue())
+            self.assertEqual(code, 30)
+            self.assertFalse(payload["ok"])
+            self.assertIsNone(payload["recommended"])
+            self.assertIn("改用 --mode bundle 可用 agy-print", payload["reasons"][1])
 
         after_hash = sha256(cfg.database.read_bytes()).hexdigest()
         self.assertEqual(before_hash, after_hash)

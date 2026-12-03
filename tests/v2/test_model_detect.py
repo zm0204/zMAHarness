@@ -79,6 +79,30 @@ base_url = "http://127.0.0.1:11434/v1"
         from mah.model_detect import read_routing_cache
         self.assertNotIn("openai-api", read_routing_cache(cache_path(self.cfg))["detect"])
 
+    def test_api_embedding_models_are_filtered_from_unclassified(self):
+        from mah.adapters.api_providers import list_provider_models
+        embeddings = ["text-embedding-nomic-embed-text-v1.5", "TEXT-EMBEDDING-3-SMALL",
+                      "nomic-ai/nomic-embed-text-v1.5:latest", "Qwen/Qwen3-Embedding-0.6B"]
+        self.ids["studio"].extend(embeddings)
+        with patch("mah.adapters.api_transport.execute_request", side_effect=self.request):
+            listed = list_provider_models(self.cfg, providers=("studio",))["studio"]
+            report = models_report(self.cfg, include_all=True, now=self.now)
+        self.assertEqual(listed.ids, ("studio:qwen:7b",))
+        studio = report["detection"]["openai-api"]["providers"]["studio"]
+        self.assertEqual(studio["unclassified"], ["studio:qwen:7b"])
+        self.assertEqual(studio["unclassified_count"], 1)
+        self.assertFalse(listed.undispatchable)
+        for model in embeddings:
+            self.assertNotIn(model, json.dumps(report))
+
+    def test_api_embedding_only_list_is_successfully_empty(self):
+        from mah.adapters.api_providers import list_provider_models
+        self.ids["studio"] = ["text-embedding-nomic-embed-text-v1.5"]
+        with patch("mah.adapters.api_transport.execute_request", side_effect=self.request):
+            listed = list_provider_models(self.cfg, providers=("studio",))["studio"]
+        self.assertEqual(listed.status, "ok")
+        self.assertEqual(listed.ids, ())
+
     def test_api_models_expand_all_providers_and_isolate_unknown(self):
         from mah.model_detect import DetectionRecord, _format_models_section
         catalog = load_repo_catalog(FIXTURES / "api-local.toml")
