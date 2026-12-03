@@ -141,6 +141,18 @@ class SnapshotTests(unittest.TestCase):
         with self.assertRaises(LedgerError):
             self.prepare(["a.txt/child"])
 
+    def test_reserved_device_names_are_platform_independent(self):
+        for name in ("CON", "prn.txt", "Aux .log", "nul", "CONIN$", "conout$.txt",
+                     "COM1", "com9.txt", "LPT1", "lpt9.log", "COM¹", "LPT².txt", "COM³"):
+            with self.subTest(name=name):
+                self.assertTrue(dw._reserved_name(name))
+                with self.assertRaises(LedgerError):
+                    dw._path("parent/" + name + "/file.txt")
+        for name in ("console.txt", "COM0", "COM10", "LPT0", "LPT10", "company", "auxiliary"):
+            with self.subTest(name=name):
+                self.assertFalse(dw._reserved_name(name))
+                self.assertEqual(dw._path(name), name)
+
     def test_case_unicode_and_file_directory_collisions(self):
         for paths in (["a.txt", "A.TXT"], ["Src/a", "src/b"], ["é/a", "e\u0301/b"], ["x", "x/y"]):
             with self.subTest(paths=paths), self.assertRaises(LedgerError):

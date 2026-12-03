@@ -1,13 +1,12 @@
 # Phase 5b C1：純目錄快照交接
 
-日期：2026-12-03（台灣）。來源：頻道主本輪明確指派；只實作 C1，不接 Adapter、帳本 schema 或 CLI。
+日期：2026-12-03（台灣）。只實作 C1，不接 Adapter、帳本 schema 或 CLI。
 
 ## 基準與已決範圍
 
 - 公開程式基準：`a69012e732a8548be988905df874511624ee6882`。
 - main 已依指示 fast-forward，原 `agy-worktree-lockdown` 分支保留；main CI：`47041078895`，success。
-- 私有規格庫另行 clone 至工作區同層 `zMAHarness-plans-c1`，基準 `b2bfb43f13ea1f10f3d35facce596436804eb8ff`。
-- 依 `spec-5b-delivery-core.md` §2、§7.1 Snapshot 組及優先裁定 §9.1／§9.3／§9.4。
+- 依 5b 規格 §9。
 - 沒有 `source.guard.json`、沒有全 repo bytes 掃描、沒有 ADS 列舉、沒有晚置換 handle 防護；這些依 §9.1 刪減／延後。
 - 保留 symlink、junction、所有 reparse point、hardlink、`.git`／短名別名拒絕；收集目錄不使用 Git ignore。
 - 固定預算最多 10,000 選中路徑、工作區內容 100 MiB、單檔 1 MiB；可縮小，不可放大。
@@ -43,7 +42,7 @@
 - 不呼叫 Git 清理命令、不寫帳本事件，保留控制區證據給既有 Run 留存流程處理。
 - 準備中斷的 `.pending` 目錄保留診斷，不把沒有正式收據的陌生目錄當作 orphan 自動刪除。
 
-## 測試方法清單（31 項）
+## 測試方法清單（32 項）
 
 1. `test_dirty_head_index_worktree_bytes_and_source_unchanged`
 2. `test_named_untracked_and_deleted_tracked_files`
@@ -76,6 +75,7 @@
 29. `test_mode_map_and_reparse_attribute`
 30. `test_existing_snapshot_and_invalid_ids_do_not_overwrite`
 31. `test_windows_short_root_names_are_canonicalized_after_link_checks`
+32. `test_reserved_device_names_are_platform_independent`
 
 預算測試用縮小的相同 policy 驗證等於／+1，另驗固定上限不可放大。真實 junction、hardlink 測外部 canary 不變；symlink 測試不以權限不足自動 skip。Linux mode 分支待 Linux 執行環境驗證。
 
@@ -93,4 +93,3 @@
 - 額外提供兩個必填儲存根路徑與 `check_source`／`expand_read_scope`，讓無帳本的 C1 可獨立使用。
 - index tree 使用不寫入來源 Git 的語意指紋，與 Git OID 分開命名。
 - 核心程式約 504 行，超過 §9.4 的 350–450 行估計；保留完整路徑／index flags／ignore 指紋／清理檢查，未砍必要負例。
-- 這份文件記錄本輪指派與限制；未變更動漫製作規範或私有 plans 內容。
