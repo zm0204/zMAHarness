@@ -183,10 +183,10 @@ class DeliveryService:
                             kind='check_finished', payload=payload)
         return self.show(delivery_id)
 
-    def _external(self, run_id, path):
+    def _external(self, run_id, path, *, directory=False):
         run, _, snapshot, _ = self.context(run_id)
         path = Path(path).absolute()
-        dw._directory(path.parent)
+        path = dw._directory(path) if directory else dw._directory(path.parent) / path.name
         _require(not any(path.is_relative_to(p) for p in (snapshot.repo, snapshot.workspace, self.manager.root)),
                  '證據與輸出必須位於來源、Worker、Run 與掃描根以外')
         return path
@@ -264,7 +264,7 @@ class DeliveryService:
         if not data['confirmed'] or any(t['exit_code'] != 0 for t in tests):
             self._append(delivery_id, 'discarded', dict(reason='verification_failed', observation_sha256=evidence_hash))
             return self.result(run_id)
-        root = self._external(run_id, data['acceptance_root'])
+        root = self._external(run_id, data['acceptance_root'], directory=True)
         _require(not any(Path(t[s + '_path']).absolute().is_relative_to(root)
                          for t in tests for s in ('stdout', 'stderr')), '測試 log 必須位於驗收目錄以外')
         manifest = dw.inventory(root, allow_empty=True)
