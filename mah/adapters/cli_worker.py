@@ -426,11 +426,10 @@ class CliWorkerAdapter:
         refuse_inside_roots(executable, (snapshot.repo, cwd, snapshot.worktree_root, snapshot.runs_root))
         refuse_inside_roots(sys.executable, (snapshot.repo, cwd, snapshot.worktree_root, snapshot.runs_root))
         model, effort = run["model_requested"], run["effort_requested"]
-        argv = self.build_write_argv(executable, model=model, effort=effort)
-        schema = _response_schema(run_id, run["template"], self.manager.max_summary_chars)
+        argv = self.build_write_argv(executable, run_id=run_id, model=model, effort=effort)
         prompt = (task + b"\n\n" + (
-            "只用 Read 與 Edit 在核准範圍內工作。回傳符合下列 schema 的單一 JSON 物件，"
-            "commands_run 必須是空陣列，請勿加 Markdown。\n").encode() + dw.canonical(schema))
+            "只用 Read 與 Edit 在核准範圍內工作。用 StructuredOutput 回傳單一結果，"
+            "commands_run 必須是空陣列。\n").encode())
         prompt_path = directory / self._file("prompt.txt")
         auth = artifact._authorization(run | dict(card_sha256=card_hash,
             permission_profile_sha256=digest(scope["profile"]), delivery_limits=scope["limits"]), snapshot)
@@ -443,7 +442,7 @@ class CliWorkerAdapter:
                               snapshot.receipt_sha256, run["task_sha256"], model, effort, run["template"], prompt_path)
         self.check_write(plan)
         manager = self.manager
-        audit = self.write_audit()
+        audit = self.write_audit(cwd, version)
         with TemporaryDirectory(prefix="delegate-stream-") as temporary:
             _publish(prompt_path, prompt)
             launch_scope = manager.claim_launch(run_id, invocation=plan.metadata)
@@ -456,12 +455,14 @@ class CliWorkerAdapter:
                     result = _result_document(audit.result_bytes(), run, manager.max_summary_chars)
                     if not audit.initialized:
                         failure = "claude_profile_mismatch"
+                    elif audit.unconfirmed_boundary:
+                        failure = "boundary_breach"
                     elif exit_code != 0 or result is None or result["status"] != "completed":
                         failure = "nonzero_exit" if exit_code != 0 else "schema_invalid"
                     else:
                         payload = result["template_payload"]
                         declared = payload.get("changed_files")
-                        if (not isinstance(declared, list) or any(not isinstance(path, str) for path in declared)
+                        if (not isinstance(declared, list) or any(not isinstance(path, str) or not path for path in declared)
                                 or not _template_valid(run["template"], payload | {"changed_files": []})):
                             failure = "schema_invalid"
                         elif payload["commands_run"]:
@@ -472,16 +473,16 @@ class CliWorkerAdapter:
                             except (OSError, ValueError):
                                 failure = "delivery_collection_failed"
                 raw = dw.canonical(result) if result is not None and failure is None else None
-                self._seal_write(plan, owner, exit_code, termination, failure, raw, audit.denials)
+                self._seal_write(plan, owner, exit_code, termination, failure, raw, audit)
             except (OSError, ValueError, KeyboardInterrupt) as exc:
                 state = manager.ledger.get_run(run_id)["state"]
                 manager.ledger.transition(run_id, state, "SUBMISSION_UNKNOWN")
                 raise LedgerError(21, "無法封存 Claude 執行證據，請保留 Run 檢查") from exc
         manager.record_write_exit(run_id, exit_code, termination, failure)
         report = service.collect(run_id) if raw is not None else service.result(run_id)
-        if audit.denials:
-            report.update(permission_denials=audit.denials,
-                          notice=f"Worker 嘗試存取範圍外 {audit.denials} 次，皆被拒絕")
+        report.update(audit.counts())
+        if audit.boundary_attempts and not audit.unconfirmed_boundary and failure != "boundary_breach":
+            report["notice"] = f"Worker 嘗試存取範圍外 {audit.boundary_attempts} 次，皆被擋下"
         return report
 
     def _run_write(self, plan, audit, folder):
@@ -550,7 +551,7 @@ class CliWorkerAdapter:
         return sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path)
                       or receipt["modes"].get(path) != modes.get(path))
 
-    def _seal_write(self, plan, owner, exit_code, termination, failure, raw, denials):
+    def _seal_write(self, plan, owner, exit_code, termination, failure, raw, audit):
         from ..delegate_workspace import canonical
         from ..delivery_service import digest
 
@@ -561,7 +562,7 @@ class CliWorkerAdapter:
         capture = dict(**binding, result_sha256=result_hash, exit_code=exit_code, termination=termination,
             capture_complete=complete, timed_out=termination == "timeout", rate_limited=False,
             cancelled=termination == "interrupted", partial=not complete, truncated=failure == "capture_truncated",
-            command_violation=failure == "command_violation", permission_denials=denials)
+            command_violation=failure == "command_violation", agents=audit.agents, **audit.counts())
         if failure is not None:
             capture["failure_reason"] = failure
         process = dict(**binding, owner_identity=owner, containment="windows-job" if os.name == "nt" else "linux-subreaper",
