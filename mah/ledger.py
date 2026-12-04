@@ -230,6 +230,14 @@ class GrantLedger:
                 raise LedgerError(16, "Requested effort exceeds the hard limit")
         if delegate_deferred(allowed_templates, [target["adapter"] for target in allowed_targets]):
             raise LedgerError(2, DELEGATE_DEFERRED)
+        if delivery_scope is not None or (DELEGATE_TEMPLATE in allowed_templates
+                                          and any(target["adapter"] != "fake" for target in allowed_targets)):
+            if tuple(trigger_ids) != ("T5",) or prepare_mode != "explicit":
+                raise LedgerError(2, "委派實作僅接受使用者明確要求的 T5 派工")
+            if any(target["adapter"] == "claude-print" for target in allowed_targets):
+                version = delivery_scope.get("cli_version") if isinstance(delivery_scope, dict) else None
+                if not isinstance(version, str) or not version.strip() or not version.isprintable():
+                    raise LedgerError(2, "委派實作須記錄 Claude CLI 版本")
         if snapshot_head is not None and not valid_id(SNAPSHOT_HEAD, snapshot_head):
             raise LedgerError(2, "snapshot_head must be a 40- or 64-digit lowercase commit ID")
         if type(max_dispatches) is not int or type(ttl_minutes) is not int or min(max_dispatches, ttl_minutes) < 1:
@@ -254,7 +262,8 @@ class GrantLedger:
                 scope[SNAPSHOT_HEAD_FIELD] = snapshot_head
         if delivery_scope is not None:
             if (allowed_templates != ['delegate-implement'] or len(allowed_targets) != 1 or max_dispatches != 1
-                    or not scope or delivery_scope.get('workspace_format') != 'directory-v1'):
+                    or not scope or not isinstance(delivery_scope, dict)
+                    or delivery_scope.get('workspace_format') != 'directory-v1'):
                 raise LedgerError(2, '實作交付需要單次、單模板、單目標與純目錄快照')
             scope['delivery_scope'] = delivery_scope
         content = dump({

@@ -187,6 +187,18 @@ class DeliveryArtifactTests(unittest.TestCase):
         final = self.snapshot.control.parent / 'delivery' / self.snapshot.run_id
         self.assertFalse(final.exists())
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows alternate data streams')
+    def test_collection_checks_streams_on_changed_and_unchanged_workspace_files(self):
+        self.prepare()
+        self.execute()
+        for name in ('a.txt', 'context.txt'):
+            stream = Path(str(self.snapshot.workspace / name) + ':metadata')
+            stream.write_bytes(b'alternate content')
+            with self.subTest(file=name):
+                self.rejected('ADS')
+            stream.unlink()
+        self.assertTrue(da.verify_delivery(self.collect())['complete'])
+
     def test_real_worker_create_modify_delete_unicode_bom_crlf_and_source_unchanged(self):
         self.put('remove.txt', b'old\n')
         self.prepare(reads=['a.txt', 'context.txt', 'remove.txt'], writes=[
