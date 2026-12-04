@@ -355,6 +355,8 @@ class DeliveryServiceTests(unittest.TestCase):
             target.write_bytes(path.read_bytes())
             with self.assertRaises((LedgerError, validator.ProtocolError)):
                 self.service.verify(self.run_id, target)
+            with self.assertRaises((LedgerError, validator.ProtocolError)):
+                self.service.verify(self.run_id, root / '..' / root.name / 'evidence.json')
             target.unlink()
         with self.assertRaises(validator.ProtocolError):
             self.service.verify(self.run_id, self.write('large.json', {'pad': 'x' * 65536}))
