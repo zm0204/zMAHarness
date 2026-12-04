@@ -562,7 +562,8 @@ class CliWorkerAdapter:
         capture = dict(**binding, result_sha256=result_hash, exit_code=exit_code, termination=termination,
             capture_complete=complete, timed_out=termination == "timeout", rate_limited=False,
             cancelled=termination == "interrupted", partial=not complete, truncated=failure == "capture_truncated",
-            command_violation=failure == "command_violation", agents=audit.agents, **audit.counts())
+            command_violation=failure == "command_violation", agents=audit.agents, plugins=audit.plugins,
+            **audit.counts())
         if failure is not None:
             capture["failure_reason"] = failure
         process = dict(**binding, owner_identity=owner, containment="windows-job" if os.name == "nt" else "linux-subreaper",
