@@ -230,7 +230,8 @@ class GrantLedger:
                 raise LedgerError(16, "Requested effort exceeds the hard limit")
         if delegate_deferred(allowed_templates, [target["adapter"] for target in allowed_targets]):
             raise LedgerError(2, DELEGATE_DEFERRED)
-        if DELEGATE_TEMPLATE in allowed_templates:
+        if delivery_scope is not None or (DELEGATE_TEMPLATE in allowed_templates
+                                          and any(target["adapter"] != "fake" for target in allowed_targets)):
             if tuple(trigger_ids) != ("T5",) or prepare_mode != "explicit":
                 raise LedgerError(2, "委派實作僅接受使用者明確要求的 T5 派工")
             if any(target["adapter"] == "claude-print" for target in allowed_targets):

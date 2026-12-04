@@ -173,8 +173,8 @@ def read_card(path, config):
 
 def show_card(card):
     content = json.loads(card["content_json"])
-    if DELEGATE_TEMPLATE in content["allowed_templates"]:
-        if content["trigger_ids"] != ["T5"] or content["prepare_mode"] != "explicit" or "delivery_scope" not in content:
+    if DELEGATE_TEMPLATE in content["allowed_templates"] and "delivery_scope" in content:
+        if content["trigger_ids"] != ["T5"] or content["prepare_mode"] != "explicit":
             raise LedgerError(2, "委派實作需要使用者明確要求的 T5 派工與綁定範圍")
         print(delegate_card_text(content))
         return
@@ -229,7 +229,7 @@ def approve(ledger, args, mode):
         show_card(card)
         confirmation = f"APPROVE {card['card_id']} {secrets.token_hex(4).upper()}"
         details = json.loads(card["content_json"])
-        prompt = "確認卡片與範圍" if DELEGATE_TEMPLATE in details["allowed_templates"] else "確認卡片、範圍與完整雜湊"
+        prompt = "確認卡片與範圍" if "delivery_scope" in details else "確認卡片、範圍與完整雜湊"
         try:
             answer = input(f"{prompt}後，請親自輸入 {confirmation}：")
         except (EOFError, KeyboardInterrupt):
