@@ -9,9 +9,9 @@ from uuid import uuid4
 from . import delegate_workspace as dw, delivery_artifact as artifact
 from .atomic_io import atomic_write
 from .db import connect, transaction
-from .delivery_ledger import DeliveryLedger, CORE, _events, _require
+from .delivery_ledger import CORE, FIELDS, ID, DeliveryLedger, _events, _payload, _require
 from .delivery_protocol import runner, validator
-from .ledger import LedgerError, event, timestamp, path_identity
+from .ledger import SHA256, LedgerError, event, path_identity, timestamp, valid_id
 from .run_manager import _publish, _result_document
 
 
@@ -19,12 +19,36 @@ def digest(value):
     return sha256(dw.canonical(value)).hexdigest()
 
 
-def snapshot_scope(snapshot, policy, acceptance_plan):
+def snapshot_scope(snapshot, policy, acceptance_plan, *, cli_version=None):
     receipt = dw.check_snapshot(snapshot)
-    return dict(snapshot={k: str(v) if isinstance(v, Path) else v for k, v in asdict(snapshot).items()},
-                workspace_format='directory-v1', read_scope=receipt['read_scope'], write_scope=receipt['write_scope'],
-                profile='offline-fake-v1', policy=policy, limits=asdict(artifact.DeliveryLimits()),
-                acceptance_plan=acceptance_plan)
+    scope = dict(snapshot={k: str(v) if isinstance(v, Path) else v for k, v in asdict(snapshot).items()},
+                 workspace_format='directory-v1', read_scope=receipt['read_scope'], write_scope=receipt['write_scope'],
+                 profile='offline-fake-v1', policy=policy, limits=asdict(artifact.DeliveryLimits()),
+                 acceptance_plan=acceptance_plan)
+    if cli_version is not None:
+        scope['cli_version'] = cli_version
+    return scope
+
+
+def _verify_document(data):
+    hashes = ('task_sha256', 'result_sha256', 'delivery_receipt_sha256', 'reviewed_patch_sha256',
+              'apply_base_source_sha256', 'applied_manifest_sha256', 'applied_modes_sha256')
+    _require(all(valid_id(ID, data.get(key)) for key in ('run_id', 'delivery_id', 'check_id'))
+             and all(valid_id(SHA256, data.get(key)) for key in hashes)
+             and type(data.get('confirmed')) is bool
+             and isinstance(data.get('acceptance_root'), str) and bool(data['acceptance_root'].strip())
+             and isinstance(data.get('difference_reason', ''), str)
+             and isinstance(data.get('tests'), list), '驗收證據缺少必要欄位或欄位格式錯誤')
+    for test in data['tests']:
+        _require(isinstance(test, dict)
+                 and isinstance(test.get('test_id'), str) and bool(test['test_id'].strip())
+                 and isinstance(test.get('argv'), list) and bool(test['argv'])
+                 and all(isinstance(arg, str) for arg in test['argv'])
+                 and all(isinstance(test.get(key), str) and bool(test[key].strip())
+                         for key in ('cwd_relative', 'stdout_path', 'stderr_path'))
+                 and all(valid_id(SHA256, test.get(key))
+                         for key in ('environment_policy_sha256', 'stdout_sha256', 'stderr_sha256'))
+                 and type(test.get('exit_code')) is int, '測試證據缺少必要欄位或欄位格式錯誤')
 
 
 class DeliveryService:
@@ -193,10 +217,28 @@ class DeliveryService:
 
     def _document(self, run_id, path):
         path = self._external(run_id, path)
-        raw = validator.read_file(path, 65536, '主控證據')
-        value = validator.decode_json(raw)
-        _require(isinstance(value, dict), '證據必須是 JSON object')
+        try:
+            raw = validator.read_file(path, 65536, '主控證據')
+            value = validator.decode_json(raw)
+        except validator.ProtocolError as exc:
+            raise LedgerError(20, '無法讀取主控決定或證據的 JSON 檔案') from exc
+        _require(isinstance(value, dict), '主控決定或證據必須是 JSON 物件')
         return value, sha256(raw).hexdigest()
+
+    def _decision_document(self, run_id, delivery_id, path, kind):
+        data, decision_hash = self._document(run_id, path)
+        fields = (FIELDS[kind] - {'decision_sha256'}) | {'operation_id', 'delivery_id'}
+        _require(data.keys() == fields and valid_id(ID, data['operation_id']),
+                 '決定檔缺少必要欄位、含有未知欄位或操作識別碼格式錯誤')
+        _require(data.pop('delivery_id') == delivery_id, '決定屬於另一份交付')
+        _require(all(isinstance(data[k], str) and 0 < len(data[k].strip()) and len(data[k]) <= 2048
+                     for k in ('reason', 'decision_ref'))
+                 and data['approved_via'] in ('codex_prompt', 'manual_cli', 'windows_gui'),
+                 '決定檔的原因、核准來源或參照格式錯誤')
+        _require(not data['decision_ref'].lower().startswith(('card:', 'grant:')),
+                 '派工卡或授權不能作為使用者決定')
+        operation = data.pop('operation_id')
+        return data, operation, decision_hash
 
     def export(self, delivery_id, output):
         view, sealed, receipt = self._observe(delivery_id)
@@ -215,48 +257,43 @@ class DeliveryService:
 
     def override(self, delivery_id, decision_file):
         view = self.journal.show(delivery_id)
-        document, decision_hash = self._document(view['run_id'], decision_file)
-        operation = document.pop('operation_id')
-        _require(document.pop('delivery_id') == delivery_id, '決定屬於另一份交付')
-        self._append(delivery_id, 'override', document | dict(decision_sha256=decision_hash),
-                     actor='user', operation_id=operation)
+        document, operation, decision_hash = self._decision_document(view['run_id'], delivery_id, decision_file, 'override')
+        payload = document | dict(decision_sha256=decision_hash)
+        try:
+            _payload('override', 'user', payload | dict(schema_version=1, receipt_sha256=view['receipt_sha256']))
+        except LedgerError as exc:
+            raise LedgerError(20, '覆寫決定檔欄位格式錯誤') from exc
+        self._append(delivery_id, 'override', payload, actor='user', operation_id=operation)
         return self.show(delivery_id)
 
     def verify(self, run_id, evidence_file=None):
         delivery_id = self._find(run_id)
         _require(delivery_id is not None, '沒有封存交付可驗收')
-        view, sealed, receipt = self._observe(delivery_id)
         if evidence_file is None:
+            self._observe(delivery_id)
             return self.result(run_id)
         data, evidence_hash = self._document(run_id, evidence_file)
-        required = {'run_id', 'delivery_id', 'task_sha256', 'result_sha256', 'delivery_receipt_sha256', 'check_id',
-                    'reviewed_patch_sha256', 'confirmed', 'apply_base_source_sha256', 'applied_manifest_sha256',
-                    'applied_modes_sha256', 'tests', 'acceptance_root'}
+        _verify_document(data)
+        view, sealed, receipt = self._observe(delivery_id)
         expected = dict(run_id=run_id, delivery_id=delivery_id, task_sha256=receipt['task_sha256'],
             result_sha256=receipt['result_sha256'], delivery_receipt_sha256=sealed.receipt_sha256,
             check_id=view['check_id'], reviewed_patch_sha256=receipt['patch_sha256'],
             apply_base_source_sha256=receipt['source_manifest_sha256'])
-        _require(all(data[k] == v for k, v in expected.items() if k in data), '驗收證據交付或雜湊不符')
-        if not required <= data.keys():
-            return self.result(run_id)
+        _require(all(data[k] == v for k, v in expected.items()), '驗收證據交付或雜湊不符')
         if view['verified']:
             previous = next(e['payload'] for e in reversed(self.history(delivery_id)) if e['kind'] == 'verified')
             _require(previous['review_sha256'] == evidence_hash, '已凍結不同驗收證據')
             return self.result(run_id)
         _require(view['gate'] == 'ready' and view['validity'] == 'valid', '交付尚未通過檢查')
         run, scope, _, _ = self.context(run_id)
-        _require(run['state'] == 'DELIVERED' and type(data['confirmed']) is bool, '驗收狀態或 confirmed 不正確')
+        _require(run['state'] == 'DELIVERED', '交付狀態不允許驗收')
         tests, plan = data['tests'], scope['acceptance_plan']
-        fields = {'test_id', 'argv', 'cwd_relative', 'environment_policy_sha256', 'exit_code',
-                  'stdout_path', 'stderr_path', 'stdout_sha256', 'stderr_sha256'}
-        if isinstance(tests, list) and any(isinstance(t, dict) and not fields <= t.keys() for t in tests):
-            return self.result(run_id)
-        _require(isinstance(tests, list) and len(tests) == len(plan)
+        _require(len(tests) == len(plan)
                  and {t['test_id'] for t in tests} == {t['test_id'] for t in plan}, '測試清單不符')
         for test in tests:
             approved = next(t for t in plan if t['test_id'] == test['test_id'])
-            _require(all(test[k] == approved[k] for k in ('argv', 'cwd_relative', 'environment_policy_sha256'))
-                     and type(test['exit_code']) is int, '測試 argv/cwd/env 不符')
+            _require(all(test[k] == approved[k] for k in ('argv', 'cwd_relative', 'environment_policy_sha256')),
+                     '測試指令、工作目錄或環境不符')
             for stream in ('stdout', 'stderr'):
                 log = self._external(run_id, test[stream + '_path'])
                 _require(sha256(validator.read_file(log, 8 * artifact.MIB, '測試 log')).hexdigest()
@@ -297,15 +334,14 @@ class DeliveryService:
 
     def decide(self, run_id, decision_file, *, accepted):
         delivery_id = self._find(run_id)
-        data, decision_hash = self._document(run_id, decision_file)
-        operation = data.pop('operation_id')
-        _require(data.pop('delivery_id') == delivery_id and data['decision'] == ('accept' if accepted else 'reject'),
+        data, operation, decision_hash = self._decision_document(run_id, delivery_id, decision_file, 'decision')
+        _require(data['decision'] == ('accept' if accepted else 'reject'),
                  '決定與交付不符')
+        verification_hash = data['verification_receipt_sha256']
+        _require(valid_id(SHA256, verification_hash) if accepted else verification_hash is None,
+                 '決定檔的驗收收據雜湊格式錯誤')
         if delivery_id is None:
-            _require(not accepted and data.get('verification_receipt_sha256') is None
-                     and data.get('approved_via') in {'codex_prompt', 'manual_cli', 'windows_gui'}
-                     and all(isinstance(data.get(k), str) and bool(data[k].strip()) for k in ('reason', 'decision_ref'))
-                     and not data['decision_ref'].startswith(('card:', 'grant:')), '需要使用者明確拒絕')
+            _require(not accepted, '沒有封存交付可採納')
             with transaction(self.manager.database) as db:
                 run = self.manager._run(db, run_id)
                 detail = dict(operation_id=operation, decision_sha256=decision_hash, decision=data)
@@ -323,16 +359,24 @@ class DeliveryService:
                     event(db, run_id, timestamp(self.ledger.clock()), run['state'], 'REJECTED', detail, actor='user')
             return self.result(run_id)
         if accepted:
-            view, sealed, _ = self._observe(delivery_id, source=False)
+            view = self.journal.show(delivery_id)
             _require(view['verified'] and self.ledger.get_run(run_id)['state'] == 'SUCCEEDED', '需要已凍結且成功的驗收收據')
             verified = next(e['payload'] for e in reversed(self.history(delivery_id)) if e['kind'] == 'verified')
+            _require(verification_hash == verified['verification_receipt_sha256'], '決定檔的驗收收據雜湊不符')
             folder = self.manager.root / run_id / 'verification' / verified['review_sha256']
             raw = dw._read(folder, 'verification.receipt.json', 32 * artifact.MIB)
-            _require(raw is not None and sha256(raw).hexdigest() == data['verification_receipt_sha256'], '驗收收據已損毀')
-            for index, test in enumerate(validator.decode_json(raw)['evidence']['tests']):
+            _require(raw is not None and sha256(raw).hexdigest() == verification_hash, '驗收收據已損毀')
+            try:
+                frozen = validator.decode_json(raw)
+            except validator.ProtocolError as exc:
+                raise LedgerError(20, '驗收收據的 JSON 格式錯誤') from exc
+            _require(isinstance(frozen, dict) and isinstance(frozen.get('evidence'), dict), '驗收收據缺少驗收證據')
+            _verify_document(frozen['evidence'])
+            for index, test in enumerate(frozen['evidence']['tests']):
                 for stream in ('stdout', 'stderr'):
                     log = dw._read(folder, f'{index}.{stream}.log', 8 * artifact.MIB)
                     _require(log is not None and sha256(log).hexdigest() == test[stream + '_sha256'], '封存測試 log 已損毀')
+            self._observe(delivery_id, source=False)
         self._append(delivery_id, 'decision', data | dict(decision_sha256=decision_hash), actor='user', operation_id=operation)
         return self.result(run_id)
 
