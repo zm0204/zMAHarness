@@ -404,6 +404,9 @@ class DeliveryServiceTests(unittest.TestCase):
             self.service.check(self.run_id)
         with self.assertRaises(LedgerError):
             self.service.resolve(self.run_id)
+        with self.assertRaises(LedgerError) as blocked:
+            self.service.check(self.run_id)
+        self.assertEqual(blocked.exception.code, 30)
         self.assertEqual(self.service.export(self.run_id, self.root / 'pending.patch'), dict(exit_code=30, findings=[]))
 
     def test_export_rechecks_latest_gate_after_source_observation(self):

@@ -137,7 +137,8 @@ class DeliveryService:
         history = self.history(delivery_id)
         pending = view['gate'] == 'pending' and view['check_id'] is not None
         if pending:
-            _require(resume, '檢查仍待完成，請使用 resolve')
+            if not resume:
+                raise LedgerError(30, '檢查仍待完成，請使用 resolve')
             started = next(e for e in reversed(history) if e['kind'] == 'check_started')
         else:
             payload = dict(check_id=uuid4().hex, predecessor_seq=view['seq'], input_digests=inputs,
