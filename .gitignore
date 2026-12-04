@@ -68,6 +68,7 @@
 !/tests/v2/test_codex_exec.py
 !/tests/v2/test_cli_worker.py
 !/tests/v2/test_claude_print.py
+!/tests/v2/test_claude_write.py
 !/tests/v2/fixtures/claude-2.1.325-bundle-smoke-redacted.json
 !/tests/v2/fixtures/codex-0.154.0-bundle-smoke-redacted.jsonl
 !/tests/v2/fixtures/codex-0.154.0-bundle-smoke-last-message.json

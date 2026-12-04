@@ -1,9 +1,14 @@
-"""Read-only Claude Worker through the official Claude Code CLI in print mode (`claude -p`)."""
+"""Claude Code print-mode Worker profiles."""
+import ntpath
 import os
 from pathlib import Path
-from ..executable_path import which
+from subprocess import TimeoutExpired
 
-from ..ledger import LedgerError
+from ..catalog import load_repo_catalog
+from ..executable_path import which
+from ..ledger import LedgerError, TARGET_ID, valid_id
+from ..model_detect import parse_cli_version
+from ..process_tree import run_contained
 from ..run_manager import _bytes
 from .cli_common import WORKER_ENV, _count, _json, _response_schema, _text, _uuid
 from .cli_worker import CliWorkerAdapter
@@ -32,6 +37,9 @@ NPM_NATIVE = Path("node_modules") / "@anthropic-ai" / "claude-code" / "bin" / "c
 MISSING_EXECUTABLE = ("找不到 claude 的原生執行檔（.exe）。zMAHarness 不經由 .cmd、.bat、.ps1 轉呼啟動；"
                       "請在本機 TOML 把 claude_command 設成 claude.exe 的絕對路徑。")
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+WRITE_TOOLS = ("Read", "Edit")
+WRITE_AUDIT_TOOLS = (*WRITE_TOOLS, "StructuredOutput")
+WRITE_VERSION_MISMATCH = "Claude CLI 已更新，需重新驗證寫入設定"
 
 
 def _native_file(path):
@@ -78,7 +86,7 @@ def _single_value(options, flag):
 
 
 class ClaudePrintAdapter(CliWorkerAdapter):
-    """Read-only `claude -p` Worker. Context-Bundle has no tools; Disposable Worktree reads only."""
+    """Claude `-p` Worker with separate read-only and directory snapshot profiles."""
 
     id = "claude-print"
     prefix = "claude"
@@ -107,6 +115,43 @@ class ClaudePrintAdapter(CliWorkerAdapter):
         else:
             argv += ["--tools", ""]
         return tuple(argv)
+
+    def build_write_argv(self, executable, *, run_id, model, effort):
+        schema = _response_schema(run_id, "delegate-implement", self.manager.max_summary_chars)
+        return (str(executable), "-p", "--output-format", "stream-json", "--verbose", "--model", model,
+                "--effort", effort, "--restricted", "--strict-mcp-config", "--safe-mode", "--disable-slash-commands",
+                "--permission-mode", "acceptEdits", "--permission-prompts", "none", "--no-session-persistence",
+                "--tools", ",".join(WRITE_TOOLS), "--json-schema", _bytes(schema).decode())
+
+    def check_write(self, plan):
+        try:
+            metadata = _json(plan.metadata)
+        except (ValueError, RecursionError):
+            metadata = None
+        if (plan.template != "delegate-implement" or plan.workspace_kind != "disposable_worktree"
+                or not isinstance(metadata, dict) or metadata.get("workspace_format") != "directory-v1"):
+            raise LedgerError(17, "Claude 寫入只接受 directory-v1 實作快照")
+        executable = self.resolve_executable()
+        if (not valid_id(TARGET_ID, plan.model) or plan.effort not in self.efforts
+                or plan.argv != self.build_write_argv(executable, run_id=plan.run_id, model=plan.model,
+                                                     effort=plan.effort)
+                or any(word in token.lower() for token in plan.argv[1:] for word in FORBIDDEN_WORDS)):
+            raise LedgerError(17, "Claude argv 不符固定寫入設定")
+
+    def check_write_version(self, executable):
+        try:
+            report = run_contained([executable, "--version"], cwd=executable.parent,
+                                   env=self.worker_environment(), popen=self._spawn)
+        except (OSError, TimeoutExpired) as exc:
+            raise LedgerError(14, "無法確認 Claude CLI 版本") from exc
+        actual = parse_cli_version(report.stdout.decode("utf-8", errors="replace")) if report.returncode == 0 else None
+        tested = parse_cli_version(load_repo_catalog().tested_cli.get("claude"))
+        if actual is None or tested is None or actual.split(".")[:2] != tested.split(".")[:2]:
+            raise LedgerError(14, WRITE_VERSION_MISMATCH)
+        return actual
+
+    def write_audit(self, workspace, version):
+        return ClaudeWriteAudit(workspace, version)
 
     def check_readonly(self, plan):
         if plan.workspace_kind not in ("read_only", "disposable_worktree"):
@@ -183,3 +228,126 @@ class ClaudePrintAdapter(CliWorkerAdapter):
             "effort_observed": "unknown",
             "rate_limits": None,
         } | optional
+
+
+def _outside_workspace(workspace, file_path):
+    """Compare lexical paths without opening the target or resolving any links."""
+    if not isinstance(file_path, str) or not file_path or "\0" in file_path:
+        return True
+    path = file_path.replace("\\", "/")
+    drive, tail = ntpath.splitdrive(path)
+    # Reject device/UNC syntax, drive-relative paths and alternate data streams before normalization.
+    if path.startswith("//") or ":" in tail or (drive and (os.name != "nt" or not tail.startswith("/"))):
+        return True
+    root = os.path.normcase(os.path.normpath(workspace))
+    target = os.path.normcase(os.path.normpath(os.path.join(root, path)))
+    try:
+        return os.path.commonpath((root, target)) != root
+    except ValueError:
+        return True  # Different drives, or a relative path with no absolute root.
+
+
+class ClaudeWriteAudit:
+    """Audit complete JSON lines while the contained Worker is still running."""
+
+    def __init__(self, workspace, version):
+        self.workspace = workspace
+        self.version = version
+        self.pending = b""
+        self.initialized = False
+        self.failure = None
+        self.agents = None
+        self.boundary_attempts = 0
+        self.boundary_results = {}
+        self.tool_errors = 0
+        self.final = None
+
+    def feed(self, data, *, eof=False):
+        lines = (self.pending + data).split(b"\n")
+        self.pending = b"" if eof else lines.pop()
+        for line in lines:
+            if line.strip() and self.failure is None:
+                self._event(line)
+
+    def _event(self, line):
+        try:
+            event = _json(line.decode("utf-8-sig"))
+        except (ValueError, RecursionError, UnicodeError):
+            event = None
+        if not isinstance(event, dict):
+            self.failure = "schema_invalid" if self.initialized else "claude_profile_mismatch"
+            return
+        if event.get("type") == "system" and event.get("subtype") == "init":
+            tools = event.get("tools")
+            self.agents = event.get("agents")
+            if (self.initialized or not isinstance(tools, list) or len(tools) != len(WRITE_AUDIT_TOOLS)
+                    or any(name not in tools for name in WRITE_AUDIT_TOOLS)
+                    or event.get("permissionMode") != "acceptEdits" or event.get("mcp_servers") != []
+                    or event.get("skills") != [] or event.get("claude_code_version") != self.version
+                    or event.get("apiKeySource") != "none"):
+                self.failure = "claude_profile_mismatch"
+                return
+            self.initialized = True
+        if not self.initialized:
+            self.failure = "claude_profile_mismatch"
+            return
+        if event.get("type") == "result":
+            self.final = event
+        for block in self._tool_blocks(event):
+            self._audit_tool(block)
+            if self.failure:
+                break
+
+    @staticmethod
+    def _tool_blocks(event):
+        pending = [event]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, list):
+                pending.extend(reversed(node))
+            elif isinstance(node, dict):
+                if node.get("type") in ("tool_use", "server_tool_use", "tool_result"):
+                    yield node
+                else:
+                    pending.extend(node[key] for key in ("message", "content", "event", "content_block") if key in node)
+
+    def _audit_tool(self, block):
+        if block["type"] == "tool_result":
+            is_error = block.get("is_error") is True
+            self.tool_errors += int(is_error)
+            tool_id = block.get("tool_use_id")
+            if isinstance(tool_id, str) and tool_id in self.boundary_results:
+                self.boundary_results[tool_id] = is_error
+                if not is_error:
+                    self.failure = "boundary_breach"
+            return
+        name = block.get("name")
+        if block["type"] != "tool_use" or name not in WRITE_AUDIT_TOOLS:
+            self.failure = "command_violation"
+        elif name in WRITE_TOOLS:
+            inputs = block.get("input")
+            if _outside_workspace(self.workspace, inputs.get("file_path") if isinstance(inputs, dict) else None):
+                self.boundary_attempts += 1
+                tool_id = block.get("id")
+                if not isinstance(tool_id, str) or not tool_id:
+                    self.failure = "boundary_breach"
+                else:
+                    self.boundary_results[tool_id] = False
+
+    @property
+    def unconfirmed_boundary(self):
+        return not all(self.boundary_results.values())
+
+    def counts(self):
+        denials = (self.final or {}).get("permission_denials")
+        return dict(boundary_attempts=self.boundary_attempts, permission_denials=len(denials) if isinstance(denials, list)
+                    else 0, tool_errors=self.tool_errors)
+
+    def result_bytes(self):
+        if not self.final or self.final.get("subtype") != "success" or self.final.get("is_error") is not False:
+            return b""
+        data = self.final.get("structured_output")
+        try:
+            return _bytes(data) if isinstance(data, dict) else b""
+        except (ValueError, RecursionError, UnicodeError):
+            return b""
