@@ -78,6 +78,8 @@ class DeliveryServiceTests(unittest.TestCase):
         self.traps = dict(network=0, real_cli=0)
         original = subprocess.Popen
         def popen(argv, *args, **kwargs):
+            if str(FIXTURES / 'delivery_worker.py') in argv:
+                self.assertEqual(Path(kwargs['cwd']), self.snapshot.workspace)
             executable = Path(argv[0]).resolve()
             allowed = executable == Path(dw.TRUSTED_GIT).resolve() or (
                 executable == Path(sys.executable).resolve() and

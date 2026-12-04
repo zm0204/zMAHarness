@@ -210,7 +210,7 @@ def _stop(process, job):
             raise ProtocolError("checker process-tree cleanup could not be confirmed") from exc
 
 
-def _invoke(argv, staged_request, output, folder, deadline, *, observe_process=None):
+def _invoke(argv, staged_request, output, folder, deadline, *, observe_process=None, working_directory=None):
     if sys.platform not in ("linux", "win32"):
         raise ProtocolError("checker runner requires Windows or Linux")
     windows = os.name == "nt"
@@ -222,7 +222,7 @@ def _invoke(argv, staged_request, output, folder, deadline, *, observe_process=N
     readers = []
     with scope as job:
         process = subprocess.Popen(
-            command, cwd=folder, env=environment, shell=False, stdin=subprocess.PIPE,
+            command, cwd=working_directory or folder, env=environment, shell=False, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
             start_new_session=not windows,
             creationflags=subprocess.CREATE_NO_WINDOW if windows else 0,

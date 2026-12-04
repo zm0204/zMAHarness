@@ -116,7 +116,8 @@ class FakeAdapter:
             request.write_bytes(dw.canonical(dict(workspace=str(snapshot.workspace), result=result)))
             try:
                 runner._invoke([sys.executable, '-I', '-B', str(fixture), edit_plan], request, output,
-                               folder, monotonic() + scope['timeout_seconds'], observe_process=observe)
+                               folder, monotonic() + scope['timeout_seconds'], observe_process=observe,
+                               working_directory=snapshot.workspace)
                 exit_code = 0
             except validator.ProtocolError as exc:
                 if 'exited nonzero' not in str(exc):
