@@ -19,11 +19,15 @@ import signal
 import subprocess
 import sys
 from subprocess import Popen
-from time import monotonic
+from tempfile import TemporaryDirectory
+from time import monotonic, sleep
 
 from ..context_bundle import _workspace_snapshot, _worktree_baseline, bundle_manifest
 from ..db import transaction
 from .. import process_tree
+from ..delivery_protocol import runner as contained_runner
+from ..delivery_protocol.validator import ProtocolError
+from ..executable_path import refuse_inside_roots
 from ..ledger import (AGY_OUTPUT_CONFLICT, READ_ONLY_TEMPLATES, TARGET_ID, TEMPLATE_TIMEOUTS,
                       EXECUTION_TERMINAL_STATES as TERMINAL_STATES,
                       LedgerError, event, path_identity, require_bound_workspace, timestamp, valid_id)
@@ -412,6 +416,164 @@ class CliWorkerAdapter:
         plan = self.build_invocation(**inputs)
         profile = self.invocation_profile(plan)
         return plan if profile is None else self.build_invocation(**inputs, profile=profile)
+
+    def dispatch_write(self, service, run_id, task, executable, version, timeout_s):
+        from .. import delegate_workspace as dw, delivery_artifact as artifact
+        from ..delivery_service import digest
+
+        run, scope, snapshot, card_hash = service.context(run_id)
+        directory, cwd = snapshot.control.parent, snapshot.workspace
+        refuse_inside_roots(executable, (snapshot.repo, cwd, snapshot.worktree_root, snapshot.runs_root))
+        refuse_inside_roots(sys.executable, (snapshot.repo, cwd, snapshot.worktree_root, snapshot.runs_root))
+        model, effort = run["model_requested"], run["effort_requested"]
+        argv = self.build_write_argv(executable, model=model, effort=effort)
+        schema = _response_schema(run_id, run["template"], self.manager.max_summary_chars)
+        prompt = (task + b"\n\n" + (
+            "只用 Read 與 Edit 在核准範圍內工作。回傳符合下列 schema 的單一 JSON 物件，"
+            "commands_run 必須是空陣列，請勿加 Markdown。\n").encode() + dw.canonical(schema))
+        prompt_path = directory / self._file("prompt.txt")
+        auth = artifact._authorization(run | dict(card_sha256=card_hash,
+            permission_profile_sha256=digest(scope["profile"]), delivery_limits=scope["limits"]), snapshot)
+        binding = dict(run_id=run_id, task_sha256=run["task_sha256"])
+        metadata = dict(**binding, argv=list(argv), cwd=str(cwd), workspace_path=str(cwd),
+            workspace_format=scope["workspace_format"], template=run["template"], timeout_s=timeout_s,
+            authorization_sha256=digest(auth), snapshot_receipt_sha256=snapshot.receipt_sha256,
+            cli_version=version, stdin_file=prompt_path.name, prompt_sha256=sha256(prompt).hexdigest())
+        plan = InvocationPlan(run_id, argv, cwd, run["workspace_kind"], timeout_s, dw.canonical(metadata),
+                              snapshot.receipt_sha256, run["task_sha256"], model, effort, run["template"], prompt_path)
+        self.check_write(plan)
+        manager = self.manager
+        audit = self.write_audit()
+        with TemporaryDirectory(prefix="delegate-stream-") as temporary:
+            _publish(prompt_path, prompt)
+            launch_scope = manager.claim_launch(run_id, invocation=plan.metadata)
+            try:
+                require_bound_workspace(cwd, launch_scope)
+                owner, exit_code, termination = self._run_write(plan, audit, Path(temporary))
+                failure = audit.failure
+                result = None
+                if termination == "exited" and failure is None:
+                    result = _result_document(audit.result_bytes(), run, manager.max_summary_chars)
+                    if not audit.initialized:
+                        failure = "claude_profile_mismatch"
+                    elif exit_code != 0 or result is None or result["status"] != "completed":
+                        failure = "nonzero_exit" if exit_code != 0 else "schema_invalid"
+                    else:
+                        payload = result["template_payload"]
+                        declared = payload.get("changed_files")
+                        if (not isinstance(declared, list) or any(not isinstance(path, str) for path in declared)
+                                or not _template_valid(run["template"], payload | {"changed_files": []})):
+                            failure = "schema_invalid"
+                        elif payload["commands_run"]:
+                            failure = "command_violation"
+                        else:
+                            try:
+                                payload["changed_files"] = self._snapshot_changes(snapshot)
+                            except (OSError, ValueError):
+                                failure = "delivery_collection_failed"
+                raw = dw.canonical(result) if result is not None and failure is None else None
+                self._seal_write(plan, owner, exit_code, termination, failure, raw, audit.denials)
+            except (OSError, ValueError, KeyboardInterrupt) as exc:
+                state = manager.ledger.get_run(run_id)["state"]
+                manager.ledger.transition(run_id, state, "SUBMISSION_UNKNOWN")
+                raise LedgerError(21, "無法封存 Claude 執行證據，請保留 Run 檢查") from exc
+        manager.record_write_exit(run_id, exit_code, termination, failure)
+        report = service.collect(run_id) if raw is not None else service.result(run_id)
+        if audit.denials:
+            report.update(permission_denials=audit.denials,
+                          notice=f"Worker 嘗試存取範圍外 {audit.denials} 次，皆被拒絕")
+        return report
+
+    def _run_write(self, plan, audit, folder):
+        if sys.platform not in ("win32", "linux"):
+            raise LedgerError(17, "Claude 寫入需要 Windows 或 Linux 的程序樹隔離")
+        windows = os.name == "nt"
+        windows_scope = contained_runner.process_scope.WindowsJob() if windows else nullcontext()
+        argv = [sys.executable, "-I", "-B", "-S", str(contained_runner.LAUNCHER),
+                "--prompt-file", str(plan.stdin_file), *plan.argv]
+        out_path, err_path = folder / "stdout", folder / "stderr"
+        deadline = self._clock() + plan.timeout_s
+        termination = "exited"
+        with windows_scope as job, out_path.open("xb") as stdout, err_path.open("xb") as stderr, out_path.open("rb") as reader:
+            process = self._spawn(argv, cwd=plan.cwd, env=self.worker_environment(), shell=False,
+                stdin=subprocess.PIPE, stdout=stdout, stderr=stderr, start_new_session=not windows,
+                creationflags=subprocess.CREATE_NO_WINDOW if windows else 0)
+            assigned = False
+            identity = None
+            try:
+                if job is not None:
+                    job.assign(process.pid)
+                    assigned = True
+                identity = self.manager.mark_running(plan.run_id, pid=process.pid)
+                if self._clock() < deadline:
+                    process.stdin.write(b"1")
+                    process.stdin.flush()
+                while True:
+                    self._audit_write_output(audit, reader, err_path)
+                    if audit.failure or process.poll() is not None:
+                        break
+                    remaining = deadline - self._clock()
+                    if remaining <= 0:
+                        termination = "timeout"
+                        break
+                    sleep(min(0.02, remaining))
+            except KeyboardInterrupt:
+                termination = "interrupted"
+            finally:
+                contained_runner._stop(process, job if assigned else None)
+            if identity is None or (not windows and process.returncode < 0):
+                raise ProtocolError("Claude process-tree observation could not be confirmed")
+            self._audit_write_output(audit, reader, err_path, eof=True)
+        return dict(pid=identity["pid"], creation_identity=identity["identity"]), process.returncode, termination
+
+    @staticmethod
+    def _audit_write_output(audit, reader, err_path, *, eof=False):
+        if audit.failure is None:
+            remaining = contained_runner.MAX_LOG_BYTES - reader.tell() - err_path.stat().st_size
+            if remaining < 0:
+                audit.failure = "capture_truncated"
+                return
+            data = reader.read(remaining + 1)
+            if len(data) > remaining:
+                audit.failure = "capture_truncated"
+            else:
+                audit.feed(data, eof=eof)
+
+    @staticmethod
+    def _snapshot_changes(snapshot):
+        from .. import delegate_workspace as dw, delivery_artifact as artifact
+
+        receipt, _, base = dw._load(snapshot)
+        before = base["files"]
+        after = dw.inventory(snapshot.workspace, receipt["limits"], allow_empty=True)["files"]
+        modes = artifact._modes(snapshot.workspace, after, receipt["modes"])
+        return sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path)
+                      or receipt["modes"].get(path) != modes.get(path))
+
+    def _seal_write(self, plan, owner, exit_code, termination, failure, raw, denials):
+        from ..delegate_workspace import canonical
+        from ..delivery_service import digest
+
+        binding = dict(run_id=plan.run_id, invocation_sha256=sha256(plan.metadata).hexdigest(),
+                       task_sha256=plan.task_sha256)
+        result_hash = sha256(raw).hexdigest() if raw is not None else None
+        complete = termination == "exited" and failure is None
+        capture = dict(**binding, result_sha256=result_hash, exit_code=exit_code, termination=termination,
+            capture_complete=complete, timed_out=termination == "timeout", rate_limited=False,
+            cancelled=termination == "interrupted", partial=not complete, truncated=failure == "capture_truncated",
+            command_violation=failure == "command_violation", permission_denials=denials)
+        if failure is not None:
+            capture["failure_reason"] = failure
+        process = dict(**binding, owner_identity=owner, containment="windows-job" if os.name == "nt" else "linux-subreaper",
+                       tree_empty=True, capture_complete=complete, capture_sha256=digest(capture))
+        directory = plan.stdin_file.parent
+        _publish(directory / "capture.json", canonical(capture))
+        _publish(directory / "process.receipt.json", canonical(process))
+        if raw is not None:
+            _publish(directory / "result.json", raw)
+            _publish(directory / "DONE", canonical(dict(run_id=plan.run_id, result_sha256=result_hash,
+                capture_sha256=process["capture_sha256"], invocation_sha256=binding["invocation_sha256"],
+                finished_at=timestamp(self.manager.ledger.clock()))))
 
     def build_invocation(self, *, run_id, template, model, effort, task, task_text, cwd, directory, timeout_s,
                          executable, baseline, cli_version, requirements, profile=None):
