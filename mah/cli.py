@@ -84,7 +84,7 @@ def parser():
     collect.add_argument("--replay-output", action="store_true", help="僅用原始 agy 收據重收集結構化輸出衝突")
     verify = groups.add_parser("verify")
     verify.add_argument("run_id")
-    verify.add_argument("--evidence-file", type=Path, help="Controller 獨立驗收證據（唯讀分析模板）")
+    verify.add_argument("--evidence-file", type=Path, help="主控獨立驗收證據（分析或實作交付）")
     for action in ("accept", "reject", "reject-result"):
         adoption = groups.add_parser(action)
         adoption.add_argument("run_id")
