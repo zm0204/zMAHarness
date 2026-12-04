@@ -127,6 +127,8 @@ def bound_scope(content, card_sha256):
     scope = {key: content[key] for key in BOUND_SCOPE_FIELDS} | {"card_sha256": card_sha256}
     if SNAPSHOT_HEAD_FIELD in content:
         scope[SNAPSHOT_HEAD_FIELD] = content[SNAPSHOT_HEAD_FIELD]
+    if 'delivery_scope' in content:
+        scope['delivery_scope'] = content['delivery_scope']
     return scope
 
 
@@ -201,7 +203,7 @@ class GrantLedger:
     def create_card(self, card_id, *, repo_root, task_key, trigger_ids, prepare_mode,
                     allowed_templates, allowed_targets, max_dispatches, ttl_minutes,
                     override_suggestion_limit=False, enabled_adapters=None,
-                    timeout_seconds=None, workspace_path=None, task_sha256=None, snapshot_head=None):
+                    timeout_seconds=None, workspace_path=None, task_sha256=None, snapshot_head=None, delivery_scope=None):
         if not valid_id(IDENTIFIER, card_id) or not valid_id(IDENTIFIER, task_key):
             raise LedgerError(2, "Invalid card or task identifier")
         if prepare_mode not in ("card", "prep_then_card", "explicit"):
@@ -250,6 +252,11 @@ class GrantLedger:
                 raise LedgerError(17, AGY_WORKTREE_REFUSED)
             if snapshot_head is not None:
                 scope[SNAPSHOT_HEAD_FIELD] = snapshot_head
+        if delivery_scope is not None:
+            if (allowed_templates != ['delegate-implement'] or len(allowed_targets) != 1 or max_dispatches != 1
+                    or not scope or delivery_scope.get('workspace_format') != 'directory-v1'):
+                raise LedgerError(2, '實作交付需要單次、單模板、單目標與純目錄快照')
+            scope['delivery_scope'] = delivery_scope
         content = dump({
             "card_id": card_id, "repo_root": repo, "task_key": task_key, "trigger_ids": trigger_ids,
             "prepare_mode": prepare_mode, "allowed_templates": allowed_templates,
@@ -484,6 +491,8 @@ class GrantLedger:
     def _transition(self, db, run, state, *, reason=None, evidence=None, pid=None,
                     conversation_id=None, exit_code=None, result_sha256=None):
         expected = run["state"]
+        if run['template'] == 'delegate-implement' and state == 'SUCCEEDED' and expected != 'DELIVERED':
+            raise LedgerError(30, '實作交付必須先 DELIVERED 再驗收')
         if state == "DELIVERED" or (expected == "DELIVERED" and state in {"SUCCEEDED", "FAILED"}):
             from .delivery_ledger import require_run_evidence
             require_run_evidence(db, run, state, evidence)

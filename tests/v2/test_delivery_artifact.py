@@ -87,6 +87,24 @@ class DeliveryArtifactTests(unittest.TestCase):
         root = self.snapshot.control.parent
         return da.ExecutionBinding(*(digest((root / n).read_bytes()) for n in da.EVIDENCE_FILES[:-1]))
 
+    def test_malformed_receipt_and_execution_types_are_always_ledger_errors(self):
+        self.prepare()
+        self.execute()
+        sealed = self.collect()
+        original = da.verify_delivery(sealed)
+        for document in ({}, [], original | {'files': []}, original | {'roundtrip': None},
+                         original | {'base_modes': None}):
+            with self.subTest(document_type=type(document).__name__):
+                raw = dw.canonical(document)
+                (sealed.path / 'delivery.receipt.json').write_bytes(raw)
+                checksum = digest(raw)
+                (sealed.path / 'SEALED').write_bytes(dw.canonical({'receipt_sha256': checksum}))
+                with self.assertRaises(LedgerError):
+                    da.verify_delivery(da.SealedDelivery(sealed.run_id, sealed.path, checksum))
+        # Missing authorization fields must not escape as KeyError either.
+        with self.assertRaises(LedgerError):
+            da.collect_candidate({}, self.snapshot, self.expected())
+
     def bind(self):
         inv = digest((self.snapshot.control.parent / 'invocation.json').read_bytes())
         result_hash = digest((self.snapshot.control.parent / 'result.json').read_bytes())

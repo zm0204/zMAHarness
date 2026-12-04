@@ -954,6 +954,18 @@ class OpenAIApiAdapterTests(unittest.TestCase):
         )
         return grant_id, run_id, view
 
+    def test_delivered_recollect_is_terminal_without_classifying_again(self):
+        from mah.db import transaction
+        self.install_chat_completion()
+        _, run_id, _ = self.dispatch_once()
+        with transaction(self.ledger.database) as db:
+            db.execute("UPDATE runs SET state='DELIVERED' WHERE run_id=?", (run_id,))
+        directory = self.manager._directory(run_id)
+        before = {p.name: p.read_bytes() for p in directory.iterdir() if p.is_file()}
+        with patch.object(self.adapter, '_classify', side_effect=AssertionError('terminal recollect')):
+            self.assertEqual(self.adapter.collect_saved(run_id)['state'], 'DELIVERED')
+        self.assertEqual(before, {p.name: p.read_bytes() for p in directory.iterdir() if p.is_file()})
+
     def test_model_mismatch_on_local_kinds_fails_without_result_and_keeps_grant_spent(self):
         for model, swapped in (
             ("lmstudio:qwen2.5-7b-instruct", "some-other-model"),

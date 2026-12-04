@@ -194,6 +194,7 @@ class Cleanup:
         self.repos = {}
         self.removing = {}  # repo key -> worktrees this cleanup deletes (or would delete when listing)
         self.awaiting = (set(), set())  # bound workspace paths; repos of unscoped open cards or live Grants
+        self.delivery_pending, self.directory_bindings = set(), {}
 
     def remove(self, repo, path):
         self.repos.setdefault(normcase(str(repo)), repo)
@@ -248,6 +249,8 @@ class Cleanup:
             reason = "run_not_finished"
         elif run["acceptance_status"] == "PENDING" and run["state"] not in UNACCEPTED_CLEANABLE:
             reason = "acceptance_pending"
+        elif run_id in self.delivery_pending:
+            reason = 'delivery_pending'
         elif not self.expired(run["finished_at"]):
             reason = "not_expired"
         elif has_directory and _is_link(directory):
@@ -256,7 +259,21 @@ class Cleanup:
             entry["bytes"], linked = _scan(directory)
             if reason is None and linked:
                 reason = "contains_link"
-        if reason is None and has_worktree:
+        directory_format = run_id in self.directory_bindings
+        if reason is None and has_worktree and directory_format:
+            from . import delegate_workspace as dw
+            try:
+                process = json.loads(dw._read(directory, 'process.receipt.json'))
+                result = dw.cleanup_snapshot(self.directory_bindings[run_id], apply=self.apply,
+                    state=run['state'], acceptance_status=run['acceptance_status'], expired=True,
+                    tree_empty=process.get('tree_empty') is True, active_checks=run_id in self.delivery_pending)
+                if not result['eligible']:
+                    reason = 'delivery_pending'
+                elif self.apply:
+                    entry['worktree_removed'] = True
+            except (OSError, LedgerError, ValueError, TypeError):
+                reason = 'worktree_contains_link'
+        if reason is None and has_worktree and not directory_format:
             repo = Path(run["repo_root"])
             if not (run["workspace_kind"] == "disposable_worktree"
                     and _same_path(workspace, self.worktree_root / run_id) and not _is_link(workspace)
@@ -282,7 +299,7 @@ class Cleanup:
             if _is_link(directory) or _scan(directory)[1] or self.manager._directory(run_id) != directory:
                 return entry | {"action": "keep", "reason": "link_refused"}
             try:
-                shutil.rmtree(directory)
+                (_delete_tree if directory_format else shutil.rmtree)(directory)
             except OSError as error:
                 return entry | {"action": "keep", "reason": "delete_failed", "delete_error": str(error)}
         return entry | {"action": "deleted" if self.apply else "delete"}
@@ -366,6 +383,27 @@ class Cleanup:
             with closing(connect_read_only(self.manager.database)) as db:
                 runs = db.execute("SELECT * FROM runs ORDER BY created_at, run_id").fetchall()
                 self.load_awaiting(db)
+                from . import delegate_workspace as dw
+                from .delivery_ledger import _events, project
+                for run in runs:
+                    if run['template'] != 'delegate-implement':
+                        continue
+                    row = db.execute('SELECT content_json FROM cards JOIN grants USING(card_id) WHERE grant_id=?',
+                                     (run['grant_id'],)).fetchone()
+                    try:
+                        binding = json.loads(row[0])['delivery_scope']['snapshot']
+                        self.directory_bindings[run['run_id']] = dw.SnapshotBinding(**{
+                            k: Path(v) if k in {'repo', 'worktree_root', 'runs_root'} else v for k, v in binding.items()})
+                    except (KeyError, TypeError, ValueError):
+                        self.delivery_pending.add(run['run_id'])
+                    delivery = db.execute('SELECT delivery_id FROM deliveries WHERE run_id=?', (run['run_id'],)).fetchone()
+                    if delivery:
+                        history = _events(db, delivery[0])
+                        view = project(history)
+                        started = max((e['seq'] for e in history if e['kind'] == 'check_started'), default=0)
+                        finished = max((e['seq'] for e in history if e['kind'] == 'check_finished'), default=0)
+                        if started > finished or (view['validity'] == 'valid' and view['accepted'] == 'pending'):
+                            self.delivery_pending.add(run['run_id'])
         entries = [entry for entry in (self.run_entry(run) for run in runs) if entry is not None]
         orphans = self.orphan_entries({run["run_id"] for run in runs})
         report = {

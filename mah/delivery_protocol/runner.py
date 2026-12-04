@@ -210,7 +210,7 @@ def _stop(process, job):
             raise ProtocolError("checker process-tree cleanup could not be confirmed") from exc
 
 
-def _invoke(argv, staged_request, output, folder, deadline):
+def _invoke(argv, staged_request, output, folder, deadline, *, observe_process=None):
     if sys.platform not in ("linux", "win32"):
         raise ProtocolError("checker runner requires Windows or Linux")
     windows = os.name == "nt"
@@ -232,6 +232,8 @@ def _invoke(argv, staged_request, output, folder, deadline):
             if job is not None:
                 job.assign(process.pid)
                 assigned = True
+            if observe_process is not None:
+                observe_process(process)
             for stream in (process.stdout, process.stderr):
                 reader = threading.Thread(target=counter.drain, args=(stream,), daemon=True)
                 reader.start()

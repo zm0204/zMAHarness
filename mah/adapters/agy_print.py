@@ -15,7 +15,7 @@ from ..config import user_local_appdata
 from ..context_bundle import _workspace_snapshot, _worktree_baseline, bundle_manifest
 from ..db import transaction
 from ..ledger import (AGY_OUTPUT_CONFLICT, PRE_SUBMIT_REASONS, READ_ONLY_TEMPLATES, TARGET_ID, TEMPLATE_TIMEOUTS,
-                      TERMINAL_STATES, TEMPLATES,
+                      EXECUTION_TERMINAL_STATES as TERMINAL_STATES, TEMPLATES,
                       LedgerError, inside_git_workspace, valid_id)
 from ..run_manager import _bytes, _publish, _read, record_observation
 from .registry import AGY_WORKTREE_REFUSED, refused_model_reason, workspace_support
