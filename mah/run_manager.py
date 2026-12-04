@@ -12,7 +12,7 @@ from .atomic_io import atomic_write
 from .context_bundle import _head, bundle_manifest
 from .db import connect, transaction
 from .executable_path import refuse_inside_roots
-from .ledger import (READ_ONLY_TEMPLATES, BUSY_QUERY, RUN_ID, SHA256, SNAPSHOT_HEAD_FIELD, TARGET_ID,
+from .ledger import (READ_ONLY_TEMPLATES, BUSY_QUERY, RUN_ID, SHA256, SNAPSHOT_HEAD_FIELD, TARGET_ID, TEMPLATE_TIMEOUTS,
                      EXECUTION_TERMINAL_STATES as TERMINAL_STATES,
                      LedgerError, event, path_identity, require_dispatch_scope, timestamp, valid_id)
 from .process_identity import probe_process
@@ -34,7 +34,10 @@ def _read(path):
 
 def _publish(path, content):
     try:
-        previous = _read(path)
+        if path.is_symlink():
+            raise OSError("Run artifacts must not be symbolic links")
+        with path.open("rb") as source:
+            previous = source.read(len(content) + 1)
     except FileNotFoundError:
         atomic_write(path, content)
     else:
@@ -129,6 +132,16 @@ class RunManager:
         directory = self._directory(run_id)
         task.decode("utf-8")
         bundle = bundle_manifest(task)
+        observed = self.ledger.get_run(run_id)
+        delegate = observed is not None and observed["template"] == "delegate-implement"
+        if delegate and bundle is None and observed["state"] in ("RESERVED", "PREPARED"):
+            if sha256(task).hexdigest() != observed["task_sha256"]:
+                raise LedgerError(20, "Task does not match the reservation")
+            if observed["state"] == "RESERVED":
+                directory.mkdir(parents=True, exist_ok=True)
+                _publish(directory / "task.md", task)
+            elif self._task_evidence(observed) != "verified":
+                raise LedgerError(20, "Published task is missing or changed")
         with transaction(self.database) as db:
             run = self._run(db, run_id)
             if bundle is not None and run["template"] not in READ_ONLY_TEMPLATES:
@@ -136,25 +149,29 @@ class RunManager:
             if run["state"] not in ("RESERVED", "PREPARED") or sha256(task).hexdigest() != run["task_sha256"]:
                 raise LedgerError(20, "Task does not match the reservation")
             if run["state"] == "PREPARED":
-                if self._task_evidence(run) != "verified":
+                if not delegate and self._task_evidence(run) != "verified":
                     raise LedgerError(20, "Published task is missing or changed")
                 return
-            directory.mkdir(parents=True, exist_ok=True)
-            _publish(directory / "task.md", task)
+            if not delegate:
+                directory.mkdir(parents=True, exist_ok=True)
+                _publish(directory / "task.md", task)
             self._change(db, run, "PREPARED", reason="task_published")
 
     def claim_launch(self, run_id, *, invocation=None):
         directory = self._directory(run_id)
         observed = self.ledger.get_run(run_id)
-        if observed is not None and observed['template'] == 'delegate-implement':
+        delegate = observed is not None and observed['template'] == 'delegate-implement'
+        if delegate:
             if not policy_for(observed['adapter']).allows_delegate_implement:
                 raise LedgerError(10, '正式 Worker 尚未開放實作派工')
+            if observed['state'] != 'PREPARED' or self._task_evidence(observed) != 'verified':
+                raise LedgerError(20, "A prepared run with an intact task is required")
             grant = self.ledger.get_grant(observed['grant_id'])
             scope = json.loads(grant['dispatch_scope_json']) if grant['dispatch_scope_json'] else None
             self._require_snapshot_head(observed, scope, observed['workspace_path'])
         with transaction(self.database) as db:
             run = self._run(db, run_id)
-            if run["state"] != "PREPARED" or self._task_evidence(run) != "verified":
+            if run["state"] != "PREPARED" or (not delegate and self._task_evidence(run) != "verified"):
                 raise LedgerError(20, "A prepared run with an intact task is required")
             for name in ("DONE", "result.json"):
                 try:
@@ -220,6 +237,10 @@ class RunManager:
         if adapter.manager is not self:
             raise LedgerError(20, "Adapter is bound to a different Run Manager")
         self._directory(run_id)
+        if (template == "delegate-implement" and adapter.id == "claude-print"
+                and policy_for(adapter.id).allows_delegate_implement):
+            return self._dispatch_write(adapter, grant_id, run_id, repo_root, model, effort, task,
+                                        workspace, worktree_root, timeout_s)
         # Before prepare_invocation, whose --version/--help probe already runs the executable.
         find_executable = getattr(adapter, "find_executable", None)
         if find_executable is not None:
@@ -253,6 +274,51 @@ class RunManager:
                     self._change(db, run, "SUBMISSION_UNKNOWN", reason="process_observation_unsealed")
             raise LedgerError(21, "Cannot seal the process observation; keep the partial evidence") from exc
         return adapter.collect_saved(run_id)
+
+    def _dispatch_write(self, adapter, grant_id, run_id, repo_root, model, effort, task,
+                        workspace, worktree_root, timeout_s):
+        from .delivery_service import DeliveryService
+
+        grant = self.ledger.get_grant(grant_id)
+        scope = json.loads(grant["dispatch_scope_json"] or "{}") if grant is not None else {}
+        if scope.get("delivery_scope", {}).get("workspace_format") != "directory-v1":
+            raise LedgerError(10, "缺少 directory-v1 實作快照授權")
+        timeout_s = scope["timeout_seconds"] if timeout_s is None else timeout_s
+        if type(timeout_s) is not int or not 1 <= timeout_s <= TEMPLATE_TIMEOUTS["delegate-implement"]:
+            raise LedgerError(2, "Worker timeout exceeds template limits")
+        if not valid_id(TARGET_ID, model) or effort not in adapter.efforts:
+            raise LedgerError(2, "Invalid Claude model or effort")
+        if not isinstance(task, bytes) or not 0 < len(task) <= adapter.max_task_bytes:
+            raise LedgerError(16, "Task exceeds the configured limit or is empty")
+        task_text = task.decode("utf-8-sig")
+        if "\0" in task_text or not task_text.strip() or bundle_manifest(task) is not None:
+            raise LedgerError(2, "實作任務需要非空白的 UTF-8 提示文字")
+        executable = adapter.resolve_executable()
+        refuse_inside_roots(executable, (repo_root, workspace, worktree_root, self.root))
+        version = adapter.check_write_version(executable)
+        self.ledger.check_and_reserve(grant_id, run_id, repo_root=repo_root, template="delegate-implement",
+            adapter=adapter.id, model=model, effort=effort, workspace_kind="disposable_worktree",
+            workspace_path=workspace, task_sha256=sha256(task).hexdigest(), timeout_seconds=timeout_s)
+        try:
+            self.prepare(run_id, task)
+            return adapter.dispatch_write(DeliveryService(self), run_id, task, executable, version, timeout_s)
+        except (OSError, ValueError, KeyboardInterrupt):
+            if self.ledger.get_run(run_id)["state"] in ("RESERVED", "PREPARED"):
+                self.cancel(run_id)
+            raise
+
+    def record_write_exit(self, run_id, exit_code, termination, failure):
+        with transaction(self.database) as db:
+            run = self._run(db, run_id)
+            if run["template"] != "delegate-implement" or run["state"] != "RUNNING":
+                raise LedgerError(20, "Recording a Claude exit requires a running delegate")
+            if termination != "exited" and failure is None:
+                state = "TIMED_OUT" if termination == "timeout" else "SUBMISSION_UNKNOWN"
+                self._change(db, run, state, reason=termination, exit_code=exit_code)
+            else:
+                run = self._change(db, run, "COLLECTING", reason="process_exited", exit_code=exit_code)
+                if failure is not None:
+                    self._change(db, run, "FAILED", reason=failure)
 
     def mark_running(self, run_id, *, pid=None, conversation_id=None):
         if conversation_id is not None and not valid_id(TARGET_ID, conversation_id):

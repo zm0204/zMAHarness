@@ -139,7 +139,7 @@ def _linux_reap():
         time.sleep(0.01)
 
 
-def _linux_launch(argv):
+def _linux_launch(argv, stdin=subprocess.DEVNULL):
     import select
 
     # PR_SET_CHILD_SUBREAPER. Orphan descendants are adopted here instead of by init.
@@ -148,7 +148,7 @@ def _linux_launch(argv):
     if libc.prctl(36, 1, 0, 0, 0) != 0 or not Path(f"/proc/self/task/{os.getpid()}/children").is_file():
         raise OSError("Linux subreaper or procfs is unavailable")
     try:
-        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, shell=False)
+        process = subprocess.Popen(argv, stdin=stdin, shell=False)
         # Closing the controller's end of stdin signals cancellation or controller exit.
         while process.poll() is None:
             if select.select([sys.stdin], [], [], 0.02)[0]:
@@ -161,10 +161,18 @@ def _linux_launch(argv):
 def _launcher(argv):
     if sys.stdin.buffer.read(1) != b"1":
         return 125
+    if argv[0] == "--prompt-file":
+        # Keep the control pipe separate from the Worker's stdin, also on Linux.
+        with Path(argv[1]).open("rb") as prompt:
+            return _launch(argv[2:], prompt)
+    return _launch(argv, subprocess.DEVNULL)
+
+
+def _launch(argv, stdin):
     if os.name == "nt":
-        return subprocess.run(argv, stdin=subprocess.DEVNULL, shell=False, check=False).returncode
+        return subprocess.run(argv, stdin=stdin, shell=False, check=False).returncode
     if sys.platform == "linux":
-        return _linux_launch(argv)
+        return _linux_launch(argv, stdin)
     return 125
 
 
