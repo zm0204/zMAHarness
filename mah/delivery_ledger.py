@@ -350,6 +350,8 @@ class DeliveryLedger:
         _require(sealed.path == self._seal({'run_id': sealed.run_id, 'receipt_sha256': sealed.receipt_sha256}).path,
                  'C2 archive must use its derived Run path')
         receipt = verify_delivery(sealed)  # potentially expensive: OUTSIDE the transaction
+        _require(isinstance(receipt, dict) and FIELDS['sealed'] - {'policy_sha256', 'modules'} <= receipt.keys(),
+                 'Malformed C2 receipt fields')
         payload = _payload('sealed', 'mah', {k: receipt[k] for k in FIELDS['sealed'] - {'policy_sha256', 'modules'}} |
                            dict(schema_version=1, receipt_sha256=sealed.receipt_sha256,
                                 policy_sha256=policy_sha256, modules=list(modules)))
@@ -368,6 +370,7 @@ class DeliveryLedger:
                                     (sealed.run_id, delivery_id)).fetchone(), 'Each Run has exactly one immutable delivery')
             now = timestamp(self.ledger.clock())
             db.execute('INSERT INTO deliveries VALUES (?,?,?,?)', (delivery_id, sealed.run_id, now, sealed.receipt_sha256))
+            db.execute('UPDATE runs SET result_sha256=? WHERE run_id=?', (receipt['result_sha256'], sealed.run_id))
             return self._insert(db, delivery_id, 1, operation_id, 'sealed', 'mah', now, payload)
 
     def append(self, delivery_id, *, expected_seq, operation_id, kind, payload, actor='mah'):
@@ -383,7 +386,8 @@ class DeliveryLedger:
             sealed = self._seal(row)
         if kind not in {'invalidated', 'discarded'} and not (kind == 'decision' and payload['decision'] == 'reject'):
             verify_delivery(sealed)  # no filesystem/Git/scanner work under the writer lock
-            self._source_binding(sealed)
+            if not (kind == 'decision' and payload['decision'] == 'accept'):
+                self._source_binding(sealed)
         if kind == 'check_finished':
             self._check_evidence(sealed, payload)
         with transaction(self.database) as db:
@@ -439,9 +443,13 @@ class DeliveryLedger:
         sealed = history[0]['payload']
         if kind == 'invalidated':
             return  # never rewrite success/acceptance history, but block future access
-        _require(view['validity'] == 'valid', 'Invalidated/discarded deliveries cannot be revived')
+        _require(view['validity'] == 'valid' or (kind == 'decision' and p['decision'] == 'reject'),
+                 'Invalidated/discarded deliveries cannot be revived')
         if kind == 'decision':
             _require(run['acceptance_status'] == 'PENDING', 'A decision is already final')
+            grant = db.execute('SELECT card_id FROM grants WHERE grant_id=?', (run['grant_id'],)).fetchone()
+            _require(p['decision_ref'] not in {run['grant_id'], grant['card_id'], sealed['card_sha256']},
+                     'Card approval cannot be reused as a final decision')
             if p['decision'] == 'accept':
                 verified = next((e['payload'] for e in reversed(history) if e['kind'] == 'verified'), None)
                 _require(run['state'] == 'SUCCEEDED' and view['verified'] and view['gate'] == 'ready'

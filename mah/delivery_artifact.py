@@ -7,6 +7,7 @@ ADS enumeration and adversarial handle replacement remain deferred by spec §9.
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
+from functools import wraps
 import json
 import math
 import os
@@ -260,7 +261,8 @@ class _Git:
 def _diff(store, base_tree, candidate_tree, changes, limits):
     common = (*DIFF_OPTIONS, base_tree, candidate_tree, "--")
     patch = store.run("diff", "--patch", *common, maximum=limits.max_patch_bytes)
-    raw = store.run("diff", *DIFF_OPTIONS, "--no-patch", "--numstat", "-z",
+    # --unified implies patch output on older Git; context does not affect numstat.
+    raw = store.run("diff", *(o for o in DIFF_OPTIONS if o != '--unified=3'), "--numstat", "-z",
                     base_tree, candidate_tree, "--", maximum=128 * 1024)
     seen, lines = set(), 0
     for row in raw.split(b"\0")[:-1]:
@@ -339,6 +341,19 @@ def _archive_manifest(root):
     return files
 
 
+def _receipt_errors(function):
+    @wraps(function)
+    def checked(*args, **kwargs):
+        try:
+            return function(*args, **kwargs)
+        except dw.LedgerError:
+            raise
+        except (KeyError, TypeError, AttributeError, ValueError, OverflowError, RecursionError) as exc:
+            _fail('malformed receipt or execution document: ' + type(exc).__name__)
+    return checked
+
+
+@_receipt_errors
 def verify_delivery(sealed):
     """Rehash every archived byte against an externally retained receipt hash."""
     raw = dw._read(sealed.path, "delivery.receipt.json", 32 * MIB)
@@ -376,6 +391,7 @@ def verify_delivery(sealed):
     return receipt
 
 
+@_receipt_errors
 def collect_candidate(run, snapshot, execution_evidence):
     """Seal one candidate per Run, or verify/reuse a previously published seal.
 

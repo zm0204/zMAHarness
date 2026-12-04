@@ -71,24 +71,17 @@ class VerifierTests(unittest.TestCase):
         with closing(sqlite3.connect(self.database)) as db:
             return db.execute("SELECT count(*) FROM run_events WHERE run_id=?", (run,)).fetchone()[0]
 
-    def test_four_templates_have_independent_evidence_and_remain_pending_adoption(self):
+    def test_readonly_templates_have_independent_evidence_and_remain_pending_adoption(self):
         cases = (
             ("review", {}, {"reviewed_findings": 1}),
             ("second-opinion", {}, {"experiments": ("重跑合成測試",)}),
             ("research", {"questions": ["合成問題？"]},
              {"checked_citations": (("sample.py", "L1-L2", "合成依據"),)}),
-            ("delegate-implement", {"allowed_files": ["sample.py"], "commands": [TEST_COMMAND]}, {}),
         )
         for template, requirements, extra in cases:
             with self.subTest(template=template):
                 run = self.dispatch(template, required_tools=["inspect"], **requirements)
                 self.assertEqual(self.verifier.verify(run)["state"], "COLLECTING")
-                if template == "delegate-implement":
-                    diff = b"diff --git a/sample.py b/sample.py\n"
-                    atomic_write(self.files(run) / "diff.patch", diff)
-                    test = subprocess.run(TEST_COMMAND, cwd=self.files(run) / "workspace", timeout=10)
-                    extra = {"diff_sha256": sha256(diff).hexdigest(), "changed_files": ("sample.py",),
-                             "command_results": ((TEST_COMMAND, test.returncode),)}
                 result = self.verifier.verify(run, evidence=self.evidence(run, **extra))
                 self.assertEqual((result["state"], result["acceptance_status"]), ("SUCCEEDED", "PENDING"))
                 self.assertIsNone(self.ledger.get_run(run)["model_observed"])
@@ -159,6 +152,16 @@ class VerifierTests(unittest.TestCase):
         run = self.dispatch("delegate-implement", commands=[TEST_COMMAND], allowed_files=["sample.py"])
         view = self.verifier.verify(run, evidence=self.evidence(run))
         self.assertEqual((view["state"], view["verification"]["reason"]), ("COLLECTING", "diff_missing"))
+
+    def test_legacy_delegate_diff_and_command_tuple_cannot_succeed(self):
+        run = self.dispatch('delegate-implement', commands=[TEST_COMMAND], allowed_files=['sample.py'])
+        diff = b'diff --git a/sample.py b/sample.py\n'
+        atomic_write(self.files(run) / 'diff.patch', diff)
+        evidence = self.evidence(run, diff_sha256=sha256(diff).hexdigest(), changed_files=('sample.py',),
+                                 command_results=((TEST_COMMAND, 0),))
+        with self.assertRaises(LedgerError):
+            self.verifier.verify(run, evidence=evidence)
+        self.assertEqual(self.ledger.get_run(run)['state'], 'COLLECTING')
 
     def test_interrupted_and_unknown_stay_unknown_without_resending(self):
         for scenario in ("interrupted", "unknown"):

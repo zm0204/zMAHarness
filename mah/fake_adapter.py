@@ -67,6 +67,82 @@ class FakeAdapter:
         return {"available": True, "cli_version": "local-fixture", "flags": {},
                 "auth_state": "ok", "notes": "Synthetic local Python worker; no external service"}
 
+    def dispatch_delivery(self, manager, grant_id, run_id, *, edit_plan='toy-update'):
+        """Internal Python API: a contained fixture really edits the approved snapshot."""
+        from tempfile import TemporaryDirectory
+        from time import monotonic
+        from .delivery_service import DeliveryService, digest
+        from .delivery_protocol import runner, validator
+        from . import delivery_artifact as artifact, delegate_workspace as dw
+        from .process_identity import probe_process
+        fixture = Path(__file__).resolve().parents[1] / 'tests/v2/fixtures/delivery_worker.py'
+        if edit_plan not in {'toy-update', 'partial', 'no-change'}:
+            raise LedgerError(2, '未知的具名編輯 fixture')
+        grant = manager.ledger.get_grant(grant_id)
+        scope = json.loads(grant['dispatch_scope_json'])
+        delivery = scope['delivery_scope']
+        binding = delivery['snapshot']
+        snapshot = dw.SnapshotBinding(**{k: Path(v) if k in {'repo', 'worktree_root', 'runs_root'} else v
+                                         for k, v in binding.items()})
+        dw.check_snapshot(snapshot)
+        manager.ledger.check_and_reserve(grant_id, run_id, repo_root=snapshot.repo, template='delegate-implement',
+            adapter='fake', model=json.loads(grant['allowed_targets'])[0]['model'], effort='low',
+            workspace_kind='disposable_worktree', workspace_path=snapshot.workspace,
+            task_sha256=scope['task_sha256'], timeout_seconds=scope['timeout_seconds'])
+        task = dw._read(snapshot.control.parent, 'task.md')
+        manager.prepare(run_id, task)
+        run, _, _, card_hash = DeliveryService(manager).context(run_id)
+        authorization = artifact._authorization(run | dict(card_sha256=card_hash,
+            permission_profile_sha256=digest(delivery['profile']), delivery_limits=delivery['limits']), snapshot)
+        invocation = dict(run_id=run_id, task_sha256=run['task_sha256'], cwd=str(snapshot.workspace),
+            workspace_path=str(snapshot.workspace), workspace_format='directory-v1', template='delegate-implement',
+            authorization_sha256=digest(authorization), snapshot_receipt_sha256=snapshot.receipt_sha256,
+            timeout_s=scope['timeout_seconds'], synthetic=True, edit_plan=edit_plan)
+        manager.claim_launch(run_id, invocation=dw.canonical(invocation))
+        invocation_hash = digest(invocation)
+        result = dict(schema_version='2.0', run_id=run_id, template='delegate-implement', status='completed',
+            summary='合成編輯完成', blocked_reason=None, open_questions=[],
+            template_payload=dict(changed_files=[], commands_run=[]))
+        owner = {}
+        def observe(process):
+            state, identity = probe_process(process.pid)
+            if state != 'alive' or identity is None:
+                raise LedgerError(20, '無法辨識 fixture launcher')
+            owner.update(pid=process.pid, creation_identity=identity)
+            manager.mark_running(run_id, pid=process.pid)
+        with TemporaryDirectory(prefix='delivery-worker-') as temporary:
+            folder = Path(temporary).resolve()
+            request, output = folder / 'request.json', folder / 'result.json'
+            request.write_bytes(dw.canonical(dict(workspace=str(snapshot.workspace), result=result)))
+            try:
+                runner._invoke([sys.executable, '-I', '-B', str(fixture), edit_plan], request, output,
+                               folder, monotonic() + scope['timeout_seconds'], observe_process=observe)
+                exit_code = 0
+            except validator.ProtocolError as exc:
+                if 'exited nonzero' not in str(exc):
+                    raise
+                exit_code = 7
+            raw = validator.read_file(output, 65536, 'fixture result') if output.exists() else b'{}'
+        if exit_code:
+            _publish(snapshot.control.parent / 'process.receipt.json', dw.canonical(dict(
+                run_id=run_id, owner_identity=owner, tree_empty=True, capture_complete=True,
+                containment='windows-job' if os.name == 'nt' else 'linux-subreaper')))
+            manager.record_exit(run_id, exit_code)
+            return DeliveryService(manager).result(run_id)
+        _publish(snapshot.control.parent / 'result.json', raw)
+        capture = dict(run_id=run_id, invocation_sha256=invocation_hash, task_sha256=run['task_sha256'],
+            result_sha256=sha256(raw).hexdigest(), exit_code=0, termination='exited', capture_complete=True,
+            **dict.fromkeys(('timed_out', 'rate_limited', 'cancelled', 'partial', 'truncated', 'command_violation'), False))
+        process = dict(run_id=run_id, invocation_sha256=invocation_hash, task_sha256=run['task_sha256'],
+            owner_identity=owner, containment='windows-job' if os.name == 'nt' else 'linux-subreaper',
+            tree_empty=True, capture_complete=True, capture_sha256=digest(capture))
+        done = dict(run_id=run_id, result_sha256=sha256(raw).hexdigest(), capture_sha256=digest(capture),
+                    invocation_sha256=invocation_hash, finished_at=timestamp(manager.ledger.clock()))
+        for name, document in (('capture.json', capture), ('process.receipt.json', process), ('DONE', done)):
+            _publish(snapshot.control.parent / name, dw.canonical(document))
+        manager.record_exit(run_id, 0)
+        return DeliveryService(manager).collect(run_id)
+
     def build_invocation(self, run, template, workspace):
         if run["adapter"] != self.id or run["template"] != template:
             raise LedgerError(20, "Run does not match the Fake Adapter")

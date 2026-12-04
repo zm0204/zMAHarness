@@ -24,7 +24,8 @@ from time import monotonic
 from ..context_bundle import _workspace_snapshot, _worktree_baseline, bundle_manifest
 from ..db import transaction
 from .. import process_tree
-from ..ledger import (AGY_OUTPUT_CONFLICT, READ_ONLY_TEMPLATES, TARGET_ID, TEMPLATE_TIMEOUTS, TERMINAL_STATES,
+from ..ledger import (AGY_OUTPUT_CONFLICT, READ_ONLY_TEMPLATES, TARGET_ID, TEMPLATE_TIMEOUTS,
+                      EXECUTION_TERMINAL_STATES as TERMINAL_STATES,
                       LedgerError, event, path_identity, require_bound_workspace, timestamp, valid_id)
 from ..run_manager import _bytes, _publish, _read, _result_document, record_observation
 from ..verifier import Verifier, _template_valid, requirements_for

@@ -209,6 +209,16 @@ class CliWorkerStateTests(WorkerFixture, unittest.TestCase):
                                                       receipt["result_sha256"]))
         self.assertEqual(self.verify()["state"], "SUCCEEDED")
 
+    def test_delivered_recollect_is_terminal_without_classifying_again(self):
+        from mah.db import transaction
+        self.dispatch()
+        with transaction(self.ledger.database) as db:
+            db.execute("UPDATE runs SET state='DELIVERED' WHERE run_id=?", (self.run_id,))
+        before = {p.name: p.read_bytes() for p in self.directory().iterdir() if p.is_file()}
+        with patch.object(self.adapter, '_classify', side_effect=AssertionError('terminal recollect')):
+            self.assertEqual(self.adapter.collect_saved(self.run_id)['state'], 'DELIVERED')
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.directory().iterdir() if p.is_file()})
+
     def test_bundle_dispatch_uses_an_empty_workspace(self):
         view = self.dispatch(bundle=True)
         self.assertEqual(view["state"], "COLLECTING")

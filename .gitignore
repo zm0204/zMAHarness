@@ -244,3 +244,6 @@
 !/mah/delivery_artifact.py
 !/tests/v2/test_delivery_artifact.py
 !/docs/v2/PHASE5B_C2.md
+!/mah/delivery_service.py
+!/tests/v2/test_delivery_service.py
+!/tests/v2/fixtures/delivery_worker.py

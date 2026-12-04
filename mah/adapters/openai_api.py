@@ -11,7 +11,7 @@ from ..db import transaction
 from ..ledger import (
     READ_ONLY_TEMPLATES,
     TEMPLATE_TIMEOUTS,
-    TERMINAL_STATES,
+    EXECUTION_TERMINAL_STATES as TERMINAL_STATES,
     LedgerError,
     event,
     require_bound_workspace,

@@ -85,10 +85,11 @@ def parser():
     verify = groups.add_parser("verify")
     verify.add_argument("run_id")
     verify.add_argument("--evidence-file", type=Path, help="Controller 獨立驗收證據（唯讀分析模板）")
-    for action in ("accept", "reject-result"):
+    for action in ("accept", "reject", "reject-result"):
         adoption = groups.add_parser(action)
         adoption.add_argument("run_id")
-        adoption.add_argument("--reason", required=True)
+        adoption.add_argument("--reason")
+        adoption.add_argument("--decision-file", type=Path)
         if action == "accept":
             adoption.add_argument("--adopted", type=int)
             adoption.add_argument("--total", type=int)
@@ -99,6 +100,14 @@ def parser():
         actions.add_argument("--" + action.replace("_", "-"), dest="resolution",
                              action="store_const", const=action)
     resolve.add_argument("--reason", help="--mark-failed 的原因；從 COLLECTING 標記失敗時必填")
+    delivery = groups.add_parser('delivery', help='交付查詢、檢查、匯出與覆寫').add_subparsers(dest='action', required=True)
+    for action in ('show', 'check', 'export', 'override'):
+        command = delivery.add_parser(action)
+        command.add_argument('delivery_id')
+        if action == 'export':
+            command.add_argument('--output', type=Path, required=True)
+        if action == 'override':
+            command.add_argument('--decision-file', type=Path, required=True)
     cleanup = groups.add_parser("cleanup", help="列出（預設）或刪除過期的 Run 目錄與 Disposable Worktree")
     cleanup.add_argument("--older-than-days", type=int, help="預設為 privacy.retain_run_dirs_days")
     cleanup.add_argument("--apply", action="store_true", help="實際刪除；未指定時只列出，不寫入任何東西")
@@ -359,6 +368,13 @@ def main(argv=None):
         config.database.parent.mkdir(parents=True, exist_ok=True)
         ledger = GrantLedger(config.database, limits=config.ledger_limits)
         manager = RunManager(ledger, max_summary_chars=config.values["limits"]["max_result_summary_chars"])
+        run = ledger.get_run(args.run_id) if getattr(args, 'run_id', None) else None
+        if args.group == 'delivery' or (run is not None and run['template'] == 'delegate-implement'
+                and args.group in {'collect', 'verify', 'accept', 'reject', 'reject-result', 'resolve'}):
+            from .delivery_service import DeliveryService
+            report, code = DeliveryService(manager).command(args)
+            output(report)
+            return code
         # resolve gives a result recovered in this call priority over --mark-failed, and both the scan
         # below and collect_saved can recover one, so remember the state the Run had before either.
         before = ledger.get_run(args.run_id) if args.group == "resolve" else None
@@ -401,7 +417,7 @@ def main(argv=None):
             output(resolved)
             if "resolution_notice" in resolved:
                 print(resolved["resolution_notice"], file=sys.stderr)
-        elif args.group in ("accept", "reject-result"):
+        elif args.group in ("accept", "reject", "reject-result"):
             output(manager.record_acceptance(
                 args.run_id, accepted=args.group == "accept", reason=args.reason,
                 adopted=getattr(args, "adopted", None), total=getattr(args, "total", None),

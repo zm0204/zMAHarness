@@ -145,6 +145,13 @@ class RunManager:
 
     def claim_launch(self, run_id, *, invocation=None):
         directory = self._directory(run_id)
+        observed = self.ledger.get_run(run_id)
+        if observed is not None and observed['template'] == 'delegate-implement':
+            if not policy_for(observed['adapter']).allows_delegate_implement:
+                raise LedgerError(10, '正式 Worker 尚未開放實作派工')
+            grant = self.ledger.get_grant(observed['grant_id'])
+            scope = json.loads(grant['dispatch_scope_json']) if grant['dispatch_scope_json'] else None
+            self._require_snapshot_head(observed, scope, observed['workspace_path'])
         with transaction(self.database) as db:
             run = self._run(db, run_id)
             if run["state"] != "PREPARED" or self._task_evidence(run) != "verified":
@@ -171,7 +178,8 @@ class RunManager:
                     db, grant, run["adapter"], workspace_path=metadata["cwd"], task_sha256=run["task_sha256"],
                     timeout_seconds=metadata.get("timeout_s"),
                 )
-                self._require_snapshot_head(run, scope, metadata["cwd"])
+                if run['template'] != 'delegate-implement':
+                    self._require_snapshot_head(run, scope, metadata["cwd"])
                 _publish(directory / "invocation.json", invocation)
                 # Written once at the claim; receipts are unchanged and terminal Runs are never backfilled.
                 version = _ledger_text(metadata.get("cli_version"))
@@ -186,6 +194,15 @@ class RunManager:
     def _require_snapshot_head(run, scope, cwd):
         """A card bound to a snapshot commit launches only on that commit (spec 2e); still PREPARED, so the
         caller cancels the Run and the Grant is refunded."""
+        if run['template'] == 'delegate-implement' and scope and 'delivery_scope' in scope:
+            from .delegate_workspace import SnapshotBinding, check_snapshot
+            binding = scope['delivery_scope']['snapshot']
+            snapshot = SnapshotBinding(**{k: Path(v) if k in {'repo', 'worktree_root', 'runs_root'} else v
+                                         for k, v in binding.items()})
+            if snapshot.run_id != run['run_id'] or path_identity(snapshot.workspace) != run['workspace_path']:
+                raise LedgerError(10, '交付快照與保留的 Run 不符')
+            check_snapshot(snapshot)
+            return
         if not scope or SNAPSHOT_HEAD_FIELD not in scope:
             return
         if run["workspace_kind"] != "disposable_worktree":
@@ -333,7 +350,8 @@ class RunManager:
             return "missing", None, None
         except (ValueError, OSError):
             return "unreadable", None, None
-        if (not isinstance(marker, dict) or marker.keys() != {"run_id", "result_sha256", "finished_at"}
+        extra = {'capture_sha256', 'invocation_sha256'} if run['template'] == 'delegate-implement' else set()
+        if (not isinstance(marker, dict) or marker.keys() - extra != {"run_id", "result_sha256", "finished_at"}
                 or marker["run_id"] != run["run_id"] or not valid_id(SHA256, marker["result_sha256"])
                 or not isinstance(marker["finished_at"], str)):
             return "invalid_done", None, None
@@ -564,6 +582,8 @@ class RunManager:
                                            reason=reason, adopted=adopted, total=total)
 
     def _record_acceptance(self, db, run, *, accepted, reason, adopted=None, total=None):
+        if run['template'] == 'delegate-implement':
+            raise LedgerError(30, '實作交付需要 DeliveryService 與使用者最終決定檔')
         if type(accepted) is not bool or not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
             raise LedgerError(2, "An acceptance decision and a short reason are required")
         if (adopted is not None or total is not None) and (

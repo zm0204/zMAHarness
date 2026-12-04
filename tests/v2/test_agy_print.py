@@ -151,6 +151,17 @@ class AgyPrintTests(unittest.TestCase):
         self.assertEqual(before, {p.name: p.read_bytes() for p in directory.iterdir() if p.is_file()})
         self.assertEqual(self.ledger.get_grant(self.grant)["used_dispatches"], 1)
 
+    def test_delivered_recollect_is_terminal_and_preserves_capture(self):
+        from mah.db import transaction
+        capture, _, directory = self.replay_review()
+        self.adapter.collect_saved(capture.run_id)
+        with transaction(self.ledger.database) as db:
+            db.execute("UPDATE runs SET state='DELIVERED' WHERE run_id=?", (capture.run_id,))
+        before = {p.name: p.read_bytes() for p in directory.iterdir() if p.is_file()}
+        with patch.object(self.adapter, '_classify', side_effect=AssertionError('terminal recollect')):
+            self.assertEqual(self.adapter.collect_saved(capture.run_id)['state'], 'DELIVERED')
+        self.assertEqual(before, {p.name: p.read_bytes() for p in directory.iterdir() if p.is_file()})
+
     def test_sealed_output_conflict_replays_without_launch_and_retains_original_receipts(self):
         capture, _, directory = self.replay_review(changed_draft=True)
         with patch.object(self.adapter, "_classify", return_value=("FAILED", "structured_output_conflict", None)):
