@@ -257,6 +257,7 @@ class ClaudeWriteAudit:
         self.initialized = False
         self.failure = None
         self.agents = None
+        self.plugins = None
         self.boundary_attempts = 0
         self.boundary_results = {}
         self.tool_errors = 0
@@ -279,12 +280,17 @@ class ClaudeWriteAudit:
             return
         if event.get("type") == "system" and event.get("subtype") == "init":
             tools = event.get("tools")
+            plugins = event.get("plugins")
             self.agents = event.get("agents")
+            if isinstance(plugins, list):
+                self.plugins = [plugin["name"] for plugin in plugins
+                                if isinstance(plugin, dict) and isinstance(plugin.get("name"), str)]
             if (self.initialized or not isinstance(tools, list) or len(tools) != len(WRITE_AUDIT_TOOLS)
                     or any(name not in tools for name in WRITE_AUDIT_TOOLS)
                     or event.get("permissionMode") != "acceptEdits" or event.get("mcp_servers") != []
                     or event.get("skills") != [] or event.get("claude_code_version") != self.version
-                    or event.get("apiKeySource") != "none"):
+                    or event.get("apiKeySource") != "none" or not isinstance(plugins, list)
+                    or any(not isinstance(plugin, dict) or plugin.get("path") != "builtin" for plugin in plugins)):
                 self.failure = "claude_profile_mismatch"
                 return
             self.initialized = True

@@ -281,8 +281,11 @@ class RunManager:
 
         grant = self.ledger.get_grant(grant_id)
         scope = json.loads(grant["dispatch_scope_json"] or "{}") if grant is not None else {}
-        if scope.get("delivery_scope", {}).get("workspace_format") != "directory-v1":
+        delivery_scope = scope.get("delivery_scope", {})
+        if delivery_scope.get("workspace_format") != "directory-v1":
             raise LedgerError(10, "缺少 directory-v1 實作快照授權")
+        if delivery_scope.get("profile") != "claude-write-v1":
+            raise LedgerError(10, "授權必須使用 claude-write-v1 設定，請重新出卡")
         timeout_s = scope["timeout_seconds"] if timeout_s is None else timeout_s
         if type(timeout_s) is not int or not 1 <= timeout_s <= TEMPLATE_TIMEOUTS["delegate-implement"]:
             raise LedgerError(2, "Worker timeout exceeds template limits")
@@ -296,6 +299,8 @@ class RunManager:
         executable = adapter.resolve_executable()
         refuse_inside_roots(executable, (repo_root, workspace, worktree_root, self.root))
         version = adapter.check_write_version(executable)
+        if delivery_scope.get("cli_version") != version:
+            raise LedgerError(10, "Claude CLI 版本與核准卡片不同，請重新出卡")
         self.ledger.check_and_reserve(grant_id, run_id, repo_root=repo_root, template="delegate-implement",
             adapter=adapter.id, model=model, effort=effort, workspace_kind="disposable_worktree",
             workspace_path=workspace, task_sha256=sha256(task).hexdigest(), timeout_seconds=timeout_s)

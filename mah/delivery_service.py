@@ -19,11 +19,11 @@ def digest(value):
     return sha256(dw.canonical(value)).hexdigest()
 
 
-def snapshot_scope(snapshot, policy, acceptance_plan, *, cli_version=None):
+def snapshot_scope(snapshot, policy, acceptance_plan, *, profile='offline-fake-v1', cli_version=None):
     receipt = dw.check_snapshot(snapshot)
     scope = dict(snapshot={k: str(v) if isinstance(v, Path) else v for k, v in asdict(snapshot).items()},
                  workspace_format='directory-v1', read_scope=receipt['read_scope'], write_scope=receipt['write_scope'],
-                 profile='offline-fake-v1', policy=policy, limits=asdict(artifact.DeliveryLimits()),
+                 profile=profile, policy=policy, limits=asdict(artifact.DeliveryLimits()),
                  acceptance_plan=acceptance_plan)
     if cli_version is not None:
         scope['cli_version'] = cli_version

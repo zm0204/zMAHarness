@@ -55,14 +55,14 @@ Path(__file__).with_suffix(".pid").write_text(str(os.getpid()), encoding="ascii"
 scenario = config["scenario"]
 if scenario != "missing-init":
     emit(dict(type="system", subtype="init", tools=["Edit", "StructuredOutput", "Read"], permissionMode="acceptEdits",
-              mcp_servers=[], skills=[], agents=["Explore", "Plan"], apiKeySource="none",
+              mcp_servers=[], skills=[], agents=["Explore", "Plan"], plugins=[], apiKeySource="none",
               claude_code_version=config["version"]) | config["init"])
 if scenario in ("Bash", "Write"):
     tool(scenario, "unexpected")
 for index, [name, path, outcome] in enumerate(config["attempts"]):
     tool(name, f"attempt-{index}", file_path=path)
     tool_result(f"attempt-{index}", outcome)
-if config["init"] or scenario in ("timeout", "Bash", "Write", "boundary-breach"):
+if scenario in ("invalid-init", "timeout", "Bash", "Write", "boundary-breach"):
     time.sleep(5)
     Path("continued.txt").write_text("unexpected execution")
     raise SystemExit(0)
@@ -109,7 +109,7 @@ class ClaudeWriteTests(unittest.TestCase):
         self.launches = []
         policy = replace(registry.policy_for("claude-print"), allows_delegate_implement=True)
         self.enterContext(patch.dict(registry.ADAPTER_POLICIES, {"claude-print": policy}))
-        self.enterContext(patch.object(self.adapter, "_spawn", side_effect=self.spawn))
+        self.spawn_mock = self.enterContext(patch.object(self.adapter, "_spawn", side_effect=self.spawn))
         self.tested = load_repo_catalog().tested_cli["claude"].split(".")
 
     def git(self, *argv):
@@ -135,7 +135,8 @@ class ClaudeWriteTests(unittest.TestCase):
         args[offset:offset] = [sys.executable, "-I", "-B"]
         return subprocess.Popen(args, **options)
 
-    def prepare(self, *, scenario="success", init=None, timeout=15, version=None, payload=None, create=False):
+    def prepare(self, *, scenario="success", init=None, timeout=15, version=None, card_version=None,
+                profile="claude-write-v1", payload=None, create=False):
         self.run_id = "claude-" + uuid4().hex
         self.exe.with_suffix(".pid").unlink(missing_ok=True)
         writes = [dict(path="answer.txt", action="modify")]
@@ -147,7 +148,9 @@ class ClaudeWriteTests(unittest.TestCase):
         self.task = b"Update answer.txt from 41 to 42."
         (self.directory / "task.md").write_bytes(self.task)
         policy = dict(kind="diff", modules=[], module_roots=[], core_version="directory-v1", limits=vars(DeliveryLimits()))
-        scope = snapshot_scope(self.snapshot, policy, []) | {"profile": "claude-write-v1"}
+        version = version or ".".join(self.tested[:2] + [str(int(self.tested[2]) + 1)])
+        scope = snapshot_scope(self.snapshot, policy, [], profile=profile,
+                               cli_version=version if card_version is None else card_version)
         card_id = "card-" + uuid4().hex
         card_hash = self.ledger.create_card(card_id, repo_root=self.repo, task_key=self.run_id, trigger_ids=["T5"],
             prepare_mode="explicit", allowed_templates=["delegate-implement"], max_dispatches=1, ttl_minutes=10,
@@ -158,7 +161,6 @@ class ClaudeWriteTests(unittest.TestCase):
         result = dict(schema_version="2.0", run_id=self.run_id, template="delegate-implement", status="completed",
             summary="Updated answer", blocked_reason=None, open_questions=[],
             template_payload=dict(changed_files=["../wrong.txt"], commands_run=[], notes="") | (payload or {}))
-        version = version or ".".join(self.tested[:2] + [str(int(self.tested[2]) + 1)])
         self.exe.with_suffix(".json").write_bytes(dw.canonical(dict(scenario=scenario, init=init or {},
             workspace=str(self.snapshot.workspace), result=result, version=version, attempts=[], create=create)))
 
@@ -221,8 +223,24 @@ class ClaudeWriteTests(unittest.TestCase):
                      {"mcp_servers": ["external"]}, {"skills": ["external"]}, {"apiKeySource": "environment"},
                      {"claude_code_version": ".".join(self.tested)}):
             with self.subTest(init=init):
-                self.prepare(init=init)
+                self.prepare(scenario="invalid-init", init=init)
                 self.assert_failed("claude_profile_mismatch")
+
+    def test_init_rejects_external_and_malformed_plugins(self):
+        builtin = dict(name="builtin-one", path="builtin")
+        for plugins in ([builtin, dict(name="external", path="/external")], None, builtin, ["builtin"], [{}]):
+            with self.subTest(plugins=plugins):
+                self.prepare(scenario="invalid-init", init={"plugins": plugins})
+                self.assert_failed("claude_profile_mismatch")
+
+    def test_approved_write_profile_and_version_accept_and_record_builtin_plugins(self):
+        version = ".".join(self.tested)
+        names = ["builtin-one", "builtin-two"]
+        plugins = [dict(name=name, path="builtin", source=f"{name}@builtin") for name in names]
+        self.prepare(version=version, card_version=version, profile="claude-write-v1", init={"plugins": plugins})
+        self.assertEqual(self.dispatch()["state"], "DELIVERED")
+        self.assertEqual(self.ledger.get_run(self.run_id)["cli_version"], version)
+        self.assertEqual(self.evidence("capture.json")["plugins"], names)
 
     def test_missing_init_fails(self):
         self.prepare(scenario="missing-init")
@@ -267,6 +285,7 @@ class ClaudeWriteTests(unittest.TestCase):
         self.assertTrue(all((self.directory / name).is_file() for name in EVIDENCE_FILES))
         self.assertEqual(self.evidence("capture.json")["permission_denials"], 1)
         self.assertEqual(self.evidence("capture.json")["agents"], ["Explore", "Plan"])
+        self.assertEqual(self.evidence("capture.json")["plugins"], [])
         self.assertEqual(self.evidence("result.json")["template_payload"]["changed_files"], ["answer.txt"])
         self.assertEqual((self.repo / "answer.txt").read_bytes(), b"41\n")
         self.assertEqual((self.snapshot.workspace / "answer.txt").read_bytes(), b"42\n")
@@ -304,6 +323,28 @@ class ClaudeWriteTests(unittest.TestCase):
         self.prepare()
         self.tool_attempts(("Edit", "../outside.txt", "unrelated"))
         self.assert_failed("boundary_breach")
+
+    def test_card_version_mismatch_refused_before_reservation(self):
+        version = ".".join(self.tested)
+        other_patch = ".".join(self.tested[:2] + [str(int(self.tested[2]) + 1)])
+        for card_version in (other_patch, version + " "):
+            with self.subTest(card_version=card_version):
+                self.spawn_mock.reset_mock()
+                self.prepare(version=version, card_version=card_version)
+                with self.assertRaisesRegex(LedgerError, "Claude CLI 版本與核准卡片不同，請重新出卡"):
+                    self.dispatch()
+                self.assertIsNone(self.ledger.get_run(self.run_id))
+                self.assertEqual(self.ledger.get_grant(self.grant)["used_dispatches"], 0)
+                self.spawn_mock.assert_called_once()
+                self.assertFalse(self.launches)
+
+    def test_wrong_card_profile_refused_before_reservation(self):
+        self.prepare(profile="offline-fake-v1")
+        with self.assertRaisesRegex(LedgerError, "授權必須使用 claude-write-v1 設定"):
+            self.dispatch()
+        self.assertIsNone(self.ledger.get_run(self.run_id))
+        self.assertEqual(self.ledger.get_grant(self.grant)["used_dispatches"], 0)
+        self.spawn_mock.assert_not_called()
 
     def test_minor_and_major_version_drift_refused_before_reservation(self):
         major, minor, _ = map(int, self.tested)
