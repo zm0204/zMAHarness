@@ -55,3 +55,8 @@ jobs:
         run: |
           for git_config_key in ${!GIT_CONFIG@}; do unset "$git_config_key"; done
           python -B -m unittest discover -s tests/v2 -p test_delivery_artifact.py -v
+      - name: C4 delivery ledger (Linux)
+        shell: bash
+        run: |
+          for git_config_key in ${!GIT_CONFIG@}; do unset "$git_config_key"; done
+          python -B -m unittest discover -s tests/v2 -p test_delivery_ledger.py -v
