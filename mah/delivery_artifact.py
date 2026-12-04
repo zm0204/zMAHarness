@@ -2,7 +2,7 @@
 
 ExecutionBinding hashes come from the controller, never from Worker JSON. The
 controller must observe a contained process tree; C5 owns that launcher/wiring.
-ADS enumeration and adversarial handle replacement remain deferred by spec §9.
+Adversarial handle replacement remains deferred by spec §9.
 """
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -438,7 +438,7 @@ def collect_candidate(run, snapshot, execution_evidence):
             or _modes(snapshot.control / "base", base["files"], receipt["modes"]) != receipt["modes"]):
         _fail("base bytes/modes changed")
     evidence, declared, capture = _execution(run, snapshot, execution_evidence, authorization)
-    candidate = dw.inventory(snapshot.workspace, snapshot_limits)
+    candidate = dw.inventory(snapshot.workspace, snapshot_limits, check_streams=True)
     candidate_modes = _modes(snapshot.workspace, candidate["files"], receipt["modes"])
     changes = {}
     for path in sorted(base["files"].keys() | candidate["files"].keys()):
@@ -467,7 +467,7 @@ def collect_candidate(run, snapshot, execution_evidence):
     atomic_write(pending / "operation.json", dw.canonical(operation))
     _copy(snapshot.control / "base", pending / "base", base, receipt["modes"], snapshot_limits)
     _copy(snapshot.workspace, pending / "candidate", candidate, candidate_modes, snapshot_limits)
-    if (dw.inventory(snapshot.workspace, snapshot_limits) != candidate
+    if (dw.inventory(snapshot.workspace, snapshot_limits, check_streams=True) != candidate
             or _modes(snapshot.workspace, candidate["files"], receipt["modes"]) != candidate_modes):
         _fail("Worker changed during collection")
     dw.check_source(snapshot)

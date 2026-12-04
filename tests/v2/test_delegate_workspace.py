@@ -50,6 +50,19 @@ class SnapshotTests(unittest.TestCase):
     def load(self, binding, name):
         return json.loads((binding.control / name).read_bytes())
 
+    @unittest.skipUnless(os.name == "nt", "Windows alternate data streams")
+    def test_snapshot_checks_streams_on_selected_source_files_only(self):
+        Path(str(self.repo / "other.txt") + ":metadata").write_bytes(b"unselected")
+        binding = self.prepare()
+        self.assertEqual((binding.workspace / "a.txt").read_bytes(), b"HEAD\n")
+        for scope in ({"reads": ("a.txt",)}, {"reads": (), "writes": [{"path": "a.txt", "action": "modify"}]}):
+            stream = Path(str(self.repo / "a.txt") + ":附加資料")
+            stream.write_bytes(b"")
+            with self.subTest(scope=scope), self.assertRaisesRegex(LedgerError, "ADS"):
+                self.prepare(**scope)
+            self.assertEqual(list(binding.worktree_root.iterdir()), [binding.workspace])
+            stream.unlink()
+
     def test_dirty_head_index_worktree_bytes_and_source_unchanged(self):
         self.put("a.txt", b"INDEX\n")
         self.git("add", "a.txt")

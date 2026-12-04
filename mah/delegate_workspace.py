@@ -1,7 +1,7 @@
 """Directory-v1 snapshots (phase 5b C1); no Adapter, ledger or CLI integration.
 
-Only selected source bytes and HEAD/index trees are bound. This is not an OS
-sandbox: ADS enumeration and adversarial handle replacement are deferred to 5c.
+Only selected source bytes and HEAD/index trees are bound. These checks do not
+provide OS sandboxing or protect against adversarial handle replacement.
 """
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -18,6 +18,7 @@ from .atomic_io import atomic_write
 from .context_bundle import PRIVATE_NAMES, PRIVATE_NAME, PRIVATE_SUFFIXES, SECRET_TEXT, WORKER_CONFIG_NAMES
 from .executable_path import which
 from .ledger import RUN_ID, LedgerError, valid_id
+from .windows_streams import has_named_data_stream
 
 TRUSTED_GIT = which("git")
 
@@ -142,7 +143,7 @@ def _identity(path):
     return [info.st_dev, info.st_ino]
 
 
-def _read(root, path, limit=1024 * 1024):
+def _read(root, path, limit=1024 * 1024, *, check_streams=False):
     _path(path)
     _directory(root)
     current = root
@@ -158,6 +159,13 @@ def _read(root, path, limit=1024 * 1024):
     if not os.path.lexists(target):
         return None
     info = _info(target)
+    if check_streams:
+        try:
+            named_stream = has_named_data_stream(target)
+        except OSError as exc:
+            raise LedgerError(30, "無法完整列舉檔案的 Windows 資料流") from exc
+        if named_stream:
+            _fail("檔案含有非預設的 Windows 資料流（ADS）")
     if info.st_size > limit:
         _fail("Snapshot file byte budget exceeded")
     with target.open("rb") as stream:
@@ -176,7 +184,7 @@ def _entry(raw):
             "lines": raw.count(b"\n") + int(bool(raw) and not raw.endswith(b"\n"))}
 
 
-def inventory(root, limits=None, *, allow_empty=False):
+def inventory(root, limits=None, *, allow_empty=False, check_streams=False):
     """Full filesystem manifest; never consult Git ignore rules or follow links."""
     limits = _limits(limits)
     root = _directory(root)
@@ -196,7 +204,7 @@ def inventory(root, limits=None, *, allow_empty=False):
                 directories.add(relative)
                 walk(target)
             else:
-                raw = _read(root, relative, limits.max_file_bytes)
+                raw = _read(root, relative, limits.max_file_bytes, check_streams=check_streams)
                 if raw is None:
                     _fail("Incomplete snapshot inventory")
                 files[relative] = _entry(raw)
@@ -317,7 +325,7 @@ def _source(repo, reads, writes, limits, excluded=()):
     for path in selected:
         if _denied(path) or path in ignored:
             _fail("Explicit scope includes an excluded path")
-        raw = _read(repo, path, limits.max_file_bytes)
+        raw = _read(repo, path, limits.max_file_bytes, check_streams=True)
         mode = (index.get(path) or heads.get(path) or {"mode": "100644"})["mode"]
         record = {"included": raw is not None, "reason": None if raw is not None else "absent", "worktree": None}
         for label, table in (("head", heads), ("index", index)):
