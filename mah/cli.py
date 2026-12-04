@@ -12,7 +12,8 @@ from uuid import uuid4
 from .adapters.registry import create_adapter, dispatchable_names, has_factory, policy_for
 from .config import DEFAULTS, _local_path, adapter_enabled, load_config
 from .context_bundle import bundle_manifest, check_bundle, prepare_bundle, prepare_worktree
-from .ledger import (BRAND_NAME, DISPATCH_SCOPE_FIELDS, READ_ONLY_TEMPLATES, SHA256, SNAPSHOT_HEAD_FIELD,
+from .delegate_card import delegate_card_text
+from .ledger import (BRAND_NAME, DELEGATE_TEMPLATE, DISPATCH_SCOPE_FIELDS, READ_ONLY_TEMPLATES, SHA256, SNAPSHOT_HEAD_FIELD,
                      SUGGESTION_CARD_TITLE,
                      GrantLedger, LedgerError, TEMPLATE_TIMEOUTS, TEMPLATES, valid_id)
 from .preflight import preflight, require_unsandboxed_dispatch
@@ -145,7 +146,7 @@ def read_card(path, config):
         card = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_object)
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError("派工卡必須是有效的 UTF-8 JSON") from exc
-    if type(card) is not dict or card.keys() - (CARD_KEYS | DISPATCH_SCOPE_FIELDS | {SNAPSHOT_HEAD_FIELD}):
+    if type(card) is not dict or card.keys() - (CARD_KEYS | DISPATCH_SCOPE_FIELDS | {SNAPSHOT_HEAD_FIELD, "delivery_scope"}):
         raise ValueError("派工卡必須是符合規格的 JSON 物件")
     card.setdefault("ttl_minutes", config.ledger_limits.ttl_minutes)
     if missing := CARD_KEYS - card.keys():
@@ -162,11 +163,21 @@ def read_card(path, config):
     repo = card["repo_root"]
     if type(repo) is not str or not repo.strip() or any(ord(char) < 32 for char in repo):
         raise ValueError("repo_root 必須是單行路徑")
+    if "delivery_scope" in card:
+        try:
+            delegate_card_text(card)
+        except (KeyError, TypeError, ValueError, AttributeError, IndexError) as exc:
+            raise LedgerError(2, "委派實作卡片的交付範圍欄位格式錯誤") from exc
     return card
 
 
 def show_card(card):
     content = json.loads(card["content_json"])
+    if DELEGATE_TEMPLATE in content["allowed_templates"] and "delivery_scope" in content:
+        if content["trigger_ids"] != ["T5"] or content["prepare_mode"] != "explicit":
+            raise LedgerError(2, "委派實作需要使用者明確要求的 T5 派工與綁定範圍")
+        print(delegate_card_text(content))
+        return
     targets = "；".join(f"{target['adapter']} / {target['model']} / {target['effort_max']}"
                        for target in content["allowed_targets"])
     print(f"{SUGGESTION_CARD_TITLE} {card['card_id']}　{card['status']}　觸發：{', '.join(content['trigger_ids'])}")
@@ -217,8 +228,10 @@ def approve(ledger, args, mode):
             raise LedgerError(10, "manual_cli 需要使用者直接操作互動終端")
         show_card(card)
         confirmation = f"APPROVE {card['card_id']} {secrets.token_hex(4).upper()}"
+        details = json.loads(card["content_json"])
+        prompt = "確認卡片與範圍" if "delivery_scope" in details else "確認卡片、範圍與完整雜湊"
         try:
-            answer = input(f"確認卡片、範圍與完整雜湊後，請親自輸入 {confirmation}：")
+            answer = input(f"{prompt}後，請親自輸入 {confirmation}：")
         except (EOFError, KeyboardInterrupt):
             raise LedgerError(10, "使用者未確認核准") from None
         if answer != confirmation:

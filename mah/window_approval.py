@@ -3,7 +3,8 @@ import json
 import sys
 from time import monotonic
 
-from .ledger import LedgerError
+from .delegate_card import delegate_card_text
+from .ledger import DELEGATE_TEMPLATE, LedgerError
 
 
 WINDOW_SECONDS = 300
@@ -30,6 +31,10 @@ def review_window(ledger, card_id, content_sha256):
 
 
 def _card_details(card, digest):
+    if DELEGATE_TEMPLATE in card["allowed_templates"] and "delivery_scope" in card:
+        if card["trigger_ids"] == ["T5"] and card["prepare_mode"] == "explicit":
+            return delegate_card_text(card)
+        raise LedgerError(2, "委派實作僅接受使用者明確要求的 T5 派工")
     targets = "\n".join(f"  {item['adapter']} / {item['model']} / effort 上限 {item['effort_max']}"
                         for item in card["allowed_targets"])
     return "\n".join((

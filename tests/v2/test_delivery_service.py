@@ -139,19 +139,19 @@ class DeliveryServiceTests(unittest.TestCase):
         path.write_bytes(dw.canonical(document))
         return path
 
-    def override(self, *, changes=None):
+    def override_document(self):
         view = self.service.show(self.run_id)
         history = self.service.history(self.run_id)
         finished = next(e['payload'] for e in reversed(history) if e['kind'] == 'check_finished')
         receipt = artifact.verify_delivery(self.service.journal._seal(view))
-        document = dict(operation_id=uuid4().hex, delivery_id=self.run_id, check_id=view['check_id'],
+        return dict(operation_id=uuid4().hex, delivery_id=self.run_id, check_id=view['check_id'],
             patch_sha256=receipt['patch_sha256'], input_digests=finished['input_digests'],
             report_sha256s={m['name']: m['report_sha256'] for m in finished['result']['modules'] if 'report_sha256' in m},
             policy_sha256=digest(self.policy), finding_ids=[f['id'] for f in view['findings']],
             reason='使用者明確同意全部風險', approved_via='codex_prompt', decision_ref='chat:override-reply',
             source_manifest_sha256=receipt['source_manifest_sha256'], base_tree=receipt['base_tree'])
-        document.update(changes or {})
-        return self.service.override(self.run_id, self.write('override.json', document))
+    def override(self, *, changes=None):
+        return self.service.override(self.run_id, self.write('override.json', self.override_document() | (changes or {})))
 
     def evidence(self, *, changed=False):
         view = self.service.show(self.run_id)
@@ -185,11 +185,14 @@ class DeliveryServiceTests(unittest.TestCase):
                 stdout_path=str(out), stderr_path=str(err))])
         return self.write('evidence.json', data), data
 
-    def decide(self, accepted=True, **changes):
+    def decision_document(self, accepted):
         verified = next((e['payload'] for e in reversed(self.service.history(self.run_id)) if e['kind'] == 'verified'), {})
-        document = dict(operation_id='decision', delivery_id=self.run_id, decision='accept' if accepted else 'reject',
+        return dict(operation_id='decision', delivery_id=self.run_id, decision='accept' if accepted else 'reject',
             verification_receipt_sha256=verified.get('verification_receipt_sha256') if accepted else None,
-            reason='使用者最終決定', approved_via='codex_prompt', decision_ref='chat:final-reply') | changes
+            reason='使用者最終決定', approved_via='codex_prompt', decision_ref='chat:final-reply')
+
+    def decide(self, accepted=True, **changes):
+        document = self.decision_document(accepted) | changes
         return self.service.decide(self.run_id, self.write('decision.json', document), accepted=accepted)
 
     def test_e1_core_export_verify_accept_idempotent_and_busy(self):
@@ -329,13 +332,33 @@ class DeliveryServiceTests(unittest.TestCase):
         self.assertIn('controller.txt', receipt['actual_manifest']['files'])
         self.assertEqual(self.decide()['acceptance_status'], 'ACCEPTED')
 
-    def test_verify_missing_wrong_hash_and_exact_test_identity(self):
+    def assert_malformed_documents_refused(self, document, call):
+        history = self.service.history(self.run_id)
+        run = dict(self.ledger.get_run(self.run_id))
+        for key, value in document.items():
+            wrong_type = [] if isinstance(value, bool) else False
+            for malformed in ({k: v for k, v in document.items() if k != key}, document | {key: wrong_type}):
+                with self.subTest(field=key, missing=key not in malformed), self.assertRaisesRegex(LedgerError, '[一-龥]'):
+                    call(self.write('malformed.json', malformed))
+        self.assertEqual(self.service.history(self.run_id), history)
+        self.assertEqual(dict(self.ledger.get_run(self.run_id)), run)
+
+    def test_override_rejects_each_missing_or_mistyped_field_without_writes(self):
+        self.set_mode('high')
+        self.dispatch(modules=True)
+        self.assert_malformed_documents_refused(self.override_document(),
+                                               lambda path: self.service.override(self.run_id, path))
+        self.assertEqual(self.service.show(self.run_id)['gate'], 'blocked')
+
+    def test_decide_rejects_each_missing_or_mistyped_field_without_writes(self):
         self.dispatch()
-        path, data = self.evidence()
-        for key in data.keys() - {'difference_reason'}:
-            missing = dict(data)
-            missing.pop(key)
-            self.assertEqual(self.service.verify(self.run_id, self.write('missing.json', missing))['state'], 'DELIVERED')
+        document = self.decision_document(False)
+        self.assert_malformed_documents_refused(document,
+                                               lambda path: self.service.decide(self.run_id, path, accepted=False))
+
+    def test_verify_rejects_wrong_hash_and_exact_test_identity(self):
+        self.dispatch()
+        _, data = self.evidence()
         for key in ('delivery_id', 'reviewed_patch_sha256', 'delivery_receipt_sha256', 'apply_base_source_sha256'):
             wrong = dict(data, **{key: 'wrong'})
             with self.subTest(key=key), self.assertRaises(LedgerError):
@@ -346,6 +369,32 @@ class DeliveryServiceTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(LedgerError):
                 self.service.verify(self.run_id, self.write('wrong-test.json', wrong))
         self.assertFalse((self.manager.root / self.run_id / 'verification').exists())
+
+    def test_verify_rejects_malformed_evidence_before_observing_stale_source(self):
+        self.dispatch()
+        _, data = self.evidence()
+        del data['difference_reason']
+        (self.repo / 'answer.txt').write_bytes(b'stale\n')
+        verify = lambda path: self.service.verify(self.run_id, path)
+        self.assert_malformed_documents_refused(data, verify)
+        self.assert_malformed_documents_refused(data['tests'][0],
+            lambda path: verify(self.write('nested.json', data | {'tests': [json.loads(path.read_bytes())]})))
+        for test in (None, [], {'test_id': []}):
+            with self.subTest(test=test), self.assertRaisesRegex(LedgerError, '測試證據'):
+                verify(self.write('test-entry.json', data | {'tests': [test]}))
+        self.assertFalse((self.manager.root / self.run_id / 'verification').exists())
+
+    def test_final_decisions_reject_card_and_grant_references(self):
+        self.dispatch()
+        path, _ = self.evidence()
+        self.service.verify(self.run_id, path)
+        history = self.service.history(self.run_id)
+        for accepted in (False, True):
+            for prefix in ('card:', 'grant:', 'CARD:', 'GRANT:'):
+                with self.subTest(accepted=accepted, prefix=prefix), self.assertRaisesRegex(LedgerError, '派工卡或授權'):
+                    self.decide(accepted, decision_ref=prefix + 'previous-consent')
+        self.assertEqual(self.service.history(self.run_id), history)
+        self.assertEqual(self.service.result(self.run_id)['acceptance_status'], 'PENDING')
 
     def test_verify_evidence_location_size_and_links_are_refused(self):
         self.dispatch()
@@ -358,7 +407,7 @@ class DeliveryServiceTests(unittest.TestCase):
             with self.assertRaises((LedgerError, validator.ProtocolError)):
                 self.service.verify(self.run_id, root / '..' / root.name / 'evidence.json')
             target.unlink()
-        with self.assertRaises(validator.ProtocolError):
+        with self.assertRaises(LedgerError):
             self.service.verify(self.run_id, self.write('large.json', {'pad': 'x' * 65536}))
         linked = self.root / 'linked.json'
         try:
@@ -449,8 +498,13 @@ class DeliveryServiceTests(unittest.TestCase):
 
     def test_reject_partial_without_delivery_is_explicit_and_idempotent(self):
         self.dispatch(edit_plan='partial')
-        decision = self.write('reject.json', dict(operation_id='reject-partial', delivery_id=None, decision='reject',
-            verification_receipt_sha256=None, reason='拒絕半成品', approved_via='codex_prompt', decision_ref='chat:user-reply'))
+        document = self.decision_document(False) | {'delivery_id': None}
+        decide = lambda path: self.service.decide(self.run_id, path, accepted=False)
+        self.assert_malformed_documents_refused(document, decide)
+        for prefix in ('card:', 'grant:'):
+            with self.subTest(prefix=prefix), self.assertRaisesRegex(LedgerError, '派工卡或授權'):
+                decide(self.write('prefixed.json', document | {'decision_ref': prefix + 'previous-consent'}))
+        decision = self.write('reject.json', document)
         self.assertEqual(self.service.decide(self.run_id, decision, accepted=False)['state'], 'FAILED')
         self.assertEqual(self.service.decide(self.run_id, decision, accepted=False)['acceptance_status'], 'REJECTED')
         self.assertEqual(self.ledger.get_grant(self.grant)['used_dispatches'], 1)
