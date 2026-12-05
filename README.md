@@ -23,7 +23,7 @@ zMAHarness 採用 **Single-Agent First** 工作流。主控 Agent（日常預設
 | --- | --- |
 | Gemini | **歷史驗收紀錄**：T5 觸發 作者的實際 Python 專案（表格比對工具）跨專案 Second Opinion，以 Context-Bundle 模式經 `agy-print` 請求 `gemini-3.8-flash-high · high`。主控獨立查核後採納建議，帳本記錄為 `SUCCEEDED`／`ACCEPTED`。**離線測試**：以 Flash Low Review 的去識別化真實收據驗證重收集與 Verifier。當時其他模型與思考程度、Research 模板的真實端到端流程尚未驗收；當時 Disposable Worktree 已由 Claude（`agy-print`）驗收，現已停用於該 Adapter。Flash 已從 agy 帳號下架，由 Hydrogen 接替。Hydrogen low 已真實派工驗收（2026-12-03，`agy` 1.5.16）。 |
 | Claude（`agy-print`） | **真實派工已驗收**：`claude-sonnet-5-5-medium`，Disposable Worktree，Review，`SUCCEEDED`／`ACCEPTED`（2026-11-18），審查對象是 zMAHarness 本身。**Disposable Worktree 已停用（2026-12-03 安全實測）**。agy 搭配 Claude 時會在 JSON 前面加上說明文字，自 `28d8a9a` 起允許這種輸出。 |
-| Claude（`claude-print`） | **真實派工已驗收**：作者的實際 Python 專案（表格比對工具），`sonnet · medium` 與 `opus · medium`。兩筆皆為 Context-Bundle Review，`SUCCEEDED`／`ACCEPTED`。Opus 於 2026-11-15 驗收，Worker 回報的模型為 `claude-opus-5-5`。 |
+| Claude（`claude-print`） | **真實派工已驗收**：作者的實際 Python 專案（表格比對工具），`sonnet · medium` 與 `opus · medium`。兩筆皆為 Context-Bundle Review，`SUCCEEDED`／`ACCEPTED`。Opus 於 2026-11-15 驗收，Worker 回報的模型為 `claude-opus-5-5`。委派實作已在 Windows 以 Claude Code CLI `2.1.336`（`sonnet`、effort `low`）完成實機驗收。負例涵蓋越界路徑、工作區外寫入、中斷、逾時、高風險 finding 被安全閘門擋下，以及主控拒絕交付。Linux 目前只有自動化測試覆蓋，尚未實機驗收。 |
 | GPT（`codex-exec`） | **真實派工已驗收**：作者的實際 Python 專案（表格比對工具），主控 Claude Code，`gpt-5.6-terra · medium`，Context-Bundle，`SUCCEEDED`／`ACCEPTED`；`gpt-6.2-sol · low` 與 `gpt-6.2-sol · medium`，Context-Bundle，`SUCCEEDED`／`ACCEPTED`（2026-11-19）。GPT 預設建議為 `gpt-6.2-sol`；`gpt-6.1-terra` 改為可指定，它唯一一次真實派工在 900 秒內沒有任何輸出而逾時。只支援 Context-Bundle。 |
 | Terra GUI | 曾以隔離環境實測 V1 檔案交接，V2 正式 GUI 派工尚未驗收。 |
 | API Worker（`openai-api`） | LM Studio 已真實驗收（2026-12-02）。雲端 provider 尚未支援。 [驗收紀錄](docs/v2/API_SMOKE_TEST.md) |
@@ -95,7 +95,12 @@ Skill 舊名為 `harness`。重跑安裝時，若 `.agents/skills` 或 `.claude/
 
 - **對話核准（`codex_prompt`，預設）**：你在主控對話中同意後，由主控執行 `mah grant approve --via codex_prompt` 寫入同意紀錄。這筆紀錄是主控寫入的，CLI 只能檢查卡片雜湊、範圍與次數，無法防止不遵守 Skill 的主控自行寫入。
 - **終端機核准（`manual_cli`）**：需要硬性保證時，在本機 TOML 設定 `approval.mode = "manual_cli"`。之後每張卡都必須由你在互動終端機執行 `mah grant approve <card_id> --sha <完整 SHA-256> --via manual_cli`，親手輸入畫面上的確認碼；`--via codex_prompt` 會以結束碼 10 拒絕。預設的 `codex_prompt` 模式兩種方式都接受。
-- `delegate-implement`（讓 Worker 修改程式）屬於延後階段的功能，目前所有 Worker 一律拒絕，只做唯讀分析，已列入路線圖。
+
+### 委派實作
+
+只有 `claude-print` 支援 `delegate-implement`。只有在使用者明確要求委派實作（T5）時，主控才會用 `mah delegate prepare` 出卡。每次派工都需要使用者同意。`mah route` 仍不會推薦委派實作。
+
+Worker 只有 `Read` 與 `Edit` 工具，不能執行指令，只能在可拋棄的工作區修改。交付須通過安全閘門與主控驗收，絕不自動合併。寫入派工允許同一 minor 版本（`2.1.x`）內的更新，minor 或 major 版本一旦變更即拒絕。
 
 ## 本機設定與故障排除
 
@@ -143,7 +148,7 @@ suggested_controller = "Codex Sol High"
 
 以下項目**規劃中，尚未實作**：
 
-- 委派實作（delegate-implement）：Worker 只在可拋棄的 worktree 內修改程式並產出 diff，由主控審查、自行套用並跑測試，絕不自動合併；每次派工仍需使用者同意。
+- T4（主控額度使用率偏高）留待下一階段啟用。
 
 ## 離線驗證
 

@@ -132,7 +132,7 @@ class CliVersionDriftUnitTests(unittest.TestCase):
         self.assertEqual(cli_versions["codex"], {
             "actual": "0.170.0", "tested": "0.169.0", "status": "drifted", "warning": expected_warning,
         })
-        self.assertEqual(cli_versions["claude"], {"actual": "unknown", "tested": "2.1.325", "status": "unknown"})
+        self.assertEqual(cli_versions["claude"], {"actual": "unknown", "tested": "2.1.336", "status": "unknown"})
         self.assertIn(expected_warning, report["warnings"])
         self.assertFalse(any("agy" in w for w in report["warnings"]))
         self.assertFalse(any("claude" in w for w in report["warnings"]))

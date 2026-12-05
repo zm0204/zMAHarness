@@ -37,7 +37,7 @@
 | `gui_submission` | GUI 型 Adapter：LAUNCHING 的 Run 可憑 `gui_not_submitted` 取消。 |
 | `template_verified` | 只能由模板 Verifier 判定成功；採納總數須與已驗證結果相符。 |
 | `run_id_prefix` | CLI 產生 Run ID 的前綴，格式為 `<prefix>-<uuid4 hex>`。 |
-| `allows_delegate_implement` | `delegate-implement` 是延後階段的功能。沒有這個旗標的 Adapter，卡片建立（結束碼 2）、核准與預留（結束碼 10）都會拒絕；目前只有內部測試替身 `fake` 設定它。 |
+| `allows_delegate_implement` | 正式 Worker 只有 `claude-print` 啟用此旗標。內部測試替身 `fake` 也啟用。沒有此旗標的 Adapter 會在 `delegate-implement` 卡片建立時以結束碼 2 拒絕，在核准或預留時以結束碼 10 拒絕。 |
 
 ## 3. 註冊
 
@@ -119,12 +119,20 @@ Worker 的輸出只留在 `<prefix>.stdout.pending`、`<prefix>.stderr.pending`�
 找不到任何送出證據時是 `SUBMISSION_UNKNOWN`（`submission_evidence_missing`），輸出不完整或不是成功 envelope 時是 `SUBMISSION_UNKNOWN`（`process_completion_unknown`）。整條路徑不會啟動任何程序。
 用 `mah resolve <run_id> --mark-failed` 處理這種 Run 時，若同一次呼叫的 `collect_saved` 剛救回可驗收的結果，結果優先：Run 停在 `COLLECTING` 並在輸出加上 `resolution_notice`，不會在同一次呼叫標記失敗；確定不要這份結果，再執行一次 `--mark-failed --reason`。
 
+### claude-print 委派實作
+
+只有使用者明確要求委派實作（T5）時，主控才會用 `mah delegate prepare` 出卡。每次派工都需要使用者同意。`mah route` 仍不會推薦委派實作，T4 留待下一階段啟用。
+
+Worker 只有 `Read` 與 `Edit` 工具，不能執行指令，只能在可拋棄的工作區修改。交付須通過安全閘門與主控驗收，絕不自動合併。
+
+實機驗收使用 Windows 上的 Claude Code CLI `2.1.336`（`sonnet`、effort `low`）。寫入派工允許同一 minor 版本（`2.1.x`）內的更新，minor 或 major 版本一旦變更即拒絕。已驗收的負例涵蓋越界路徑、工作區外寫入、中斷、逾時、高風險 finding 被安全閘門擋下，以及主控拒絕交付。Linux 目前只有自動化測試覆蓋，尚未實機驗收。
+
 ### codex-exec
 
 `codex-exec`（[`codex_exec.py`](../mah/adapters/codex_exec.py)）只啟動原生 `codex.exe`，**只支援 Context-Bundle**。`-s read-only` 無法把讀取範圍綁在 Disposable Worktree 內。
 
-- Disposable Worktree 與非唯讀模板一律在預留 Grant 之前以結束碼 17 拒絕。預設設定 `defaults.delegate_implement.adapter` 雖然仍是
-  `codex-exec`，delegate-implement 卡片在建立時就以結束碼 2 拒絕（延後階段的功能，所有 Worker 都一樣）。
+- Disposable Worktree 與非唯讀模板一律在預留 Grant 之前以結束碼 17 拒絕。`defaults.delegate_implement.adapter` 的設定預設值仍是
+  `codex-exec`。以 `codex-exec` 為目標的 `delegate-implement` 卡片在建立時會以結束碼 2 拒絕。
 - 執行期間 JSONL 只要出現 `agent_message`、`reasoning`、`error` 以外的 item（0.154.0 的工具類有 `command_execution`、`file_change`、
   `mcp_tool_call`、`collab_tool_call`、`web_search`、`todo_list`，也包括日後新增的類型），結果一律判為 `FAILED`，原因 `codex_tool_item_observed`，
   不寫出 `result.json` 與 `DONE`；收據的 `observation.tool_items` 記錄實際類型。`error` 是 CLI 的提示（smoke 中為 Code Mode 不可用），不算工具。

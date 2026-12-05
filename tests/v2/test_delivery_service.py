@@ -532,9 +532,9 @@ class DeliveryServiceTests(unittest.TestCase):
         with self.assertRaises(LedgerError):
             self.service.check(self.run_id)
 
-    def test_all_real_delegate_targets_refused_at_card_approval_reserve_launch(self):
+    def test_disabled_delegate_targets_refused_at_card_approval_reserve_launch(self):
         self.prepare()
-        targets = [('claude-print', 'claude-sonnet-4-6'), ('agy-print', 'gemini-4-neon-high'),
+        targets = [('agy-print', 'gemini-4-neon-high'),
                    ('codex-exec', 'gpt-6.2-sol'), ('openai-api', 'ollama:toy'),
                    ('gui-terra', 'gpt-6.1-terra'), ('agy-print', 'gemini-pro-orchestrator')]
         grant = self.ledger.get_grant(self.grant)
