@@ -446,6 +446,7 @@ class CliWorkerAdapter:
         with TemporaryDirectory(prefix="delegate-stream-") as temporary:
             _publish(prompt_path, prompt)
             launch_scope = manager.claim_launch(run_id, invocation=plan.metadata)
+            termination = None
             try:
                 require_bound_workspace(cwd, launch_scope)
                 owner, exit_code, termination = self._run_write(plan, audit, Path(temporary))
@@ -474,7 +475,10 @@ class CliWorkerAdapter:
                                 failure = "delivery_collection_failed"
                 raw = dw.canonical(result) if result is not None and failure is None else None
                 self._seal_write(plan, owner, exit_code, termination, failure, raw, audit)
-            except (OSError, ValueError, KeyboardInterrupt) as exc:
+            except (OSError, ValueError, subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+                if termination in {"interrupted", "timeout"}:
+                    manager.record_write_exit(run_id, exit_code, termination, None)
+                    raise LedgerError(20, "Claude 程序樹已清空，但無法封存執行證據") from exc
                 state = manager.ledger.get_run(run_id)["state"]
                 manager.ledger.transition(run_id, state, "SUBMISSION_UNKNOWN")
                 raise LedgerError(21, "無法封存 Claude 執行證據，請保留 Run 檢查") from exc
@@ -490,8 +494,11 @@ class CliWorkerAdapter:
             raise LedgerError(17, "Claude 寫入需要 Windows 或 Linux 的程序樹隔離")
         windows = os.name == "nt"
         windows_scope = contained_runner.process_scope.WindowsJob() if windows else nullcontext()
-        argv = [sys.executable, "-I", "-B", "-S", str(contained_runner.LAUNCHER),
-                "--prompt-file", str(plan.stdin_file), *plan.argv]
+        argv = [sys.executable, "-I", "-B", "-S", str(contained_runner.LAUNCHER)]
+        tree_empty = folder / "tree-empty"
+        if not windows:
+            argv += ["--tree-empty-file", str(tree_empty)]
+        argv += ["--prompt-file", str(plan.stdin_file), *plan.argv]
         out_path, err_path = folder / "stdout", folder / "stderr"
         deadline = self._clock() + plan.timeout_s
         termination = "exited"
@@ -522,9 +529,10 @@ class CliWorkerAdapter:
                 termination = "interrupted"
             finally:
                 contained_runner._stop(process, job if assigned else None)
-            if identity is None or (not windows and process.returncode < 0):
+            if identity is None or (not windows and not tree_empty.is_file()):
                 raise ProtocolError("Claude process-tree observation could not be confirmed")
-            self._audit_write_output(audit, reader, err_path, eof=True)
+            if termination == "exited":
+                self._audit_write_output(audit, reader, err_path, eof=True)
         return dict(pid=identity["pid"], creation_identity=identity["identity"]), process.returncode, termination
 
     @staticmethod

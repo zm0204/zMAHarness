@@ -139,7 +139,7 @@ def _linux_reap():
         time.sleep(0.01)
 
 
-def _linux_launch(argv, stdin=subprocess.DEVNULL):
+def _linux_launch(argv, stdin=subprocess.DEVNULL, tree_empty_file=None):
     import select
 
     # PR_SET_CHILD_SUBREAPER. Orphan descendants are adopted here instead of by init.
@@ -156,23 +156,29 @@ def _linux_launch(argv, stdin=subprocess.DEVNULL):
         return process.returncode
     finally:
         _linux_reap()
+        if tree_empty_file is not None:
+            tree_empty_file.touch(exist_ok=False)
 
 
 def _launcher(argv):
     if sys.stdin.buffer.read(1) != b"1":
         return 125
+    tree_empty_file = None
+    if sys.platform == "linux" and argv[0] == "--tree-empty-file":
+        tree_empty_file = Path(argv[1])
+        argv = argv[2:]
     if argv[0] == "--prompt-file":
         # Keep the control pipe separate from the Worker's stdin, also on Linux.
         with Path(argv[1]).open("rb") as prompt:
-            return _launch(argv[2:], prompt)
+            return _launch(argv[2:], prompt, tree_empty_file)
     return _launch(argv, subprocess.DEVNULL)
 
 
-def _launch(argv, stdin):
+def _launch(argv, stdin, tree_empty_file=None):
     if os.name == "nt":
         return subprocess.run(argv, stdin=stdin, shell=False, check=False).returncode
     if sys.platform == "linux":
-        return _linux_launch(argv, stdin)
+        return _linux_launch(argv, stdin, tree_empty_file)
     return 125
 
 

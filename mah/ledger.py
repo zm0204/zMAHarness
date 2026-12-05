@@ -50,7 +50,8 @@ IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 TARGET_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}")
 RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}-[0-9a-f]{32}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
-BUSY_QUERY = "SELECT 1 FROM runs WHERE state NOT IN (" + ",".join("?" for _ in EXECUTION_TERMINAL_STATES) + ")"
+BUSY_QUERY = ("SELECT 1 FROM runs WHERE state NOT IN (" + ",".join("?" for _ in EXECUTION_TERMINAL_STATES)
+              + ") AND NOT (template = 'delegate-implement' AND state = 'TIMED_OUT')")
 GRANTS_WITH_CARD_HASH = "SELECT grants.*, cards.content_sha256 FROM grants JOIN cards USING (card_id)"
 
 
@@ -513,7 +514,9 @@ class GrantLedger:
             and valid_id(SHA256, result_sha256)
             and valid_id(SHA256, (evidence or {}).get("agy_replay_sha256"))
         )
-        if state not in TRANSITIONS.get(expected, ()) and not replaying_output:
+        delegate_launch_failure = (run["template"] == DELEGATE_TEMPLATE and state == "FAILED"
+                                   and expected in {"LAUNCHING", "LAUNCHED", "RUNNING"})
+        if state not in TRANSITIONS.get(expected, ()) and not (replaying_output or delegate_launch_failure):
             raise LedgerError(20, "Invalid run transition")
         if state == "FAILED_PRE_SUBMIT" and reason not in PRE_SUBMIT_REASONS:
             raise LedgerError(20, "Known pre-submit evidence is required for a refund")
@@ -527,6 +530,7 @@ class GrantLedger:
                 and (not policy_for(run["adapter"]).gui_submission or reason != "gui_not_submitted")):
             raise LedgerError(20, "A GUI launch needs explicit not-submitted evidence")
         refund = state in REFUND_STATES
+        finished = state in EXECUTION_TERMINAL_STATES or (run["template"] == DELEGATE_TEMPLATE and state == "TIMED_OUT")
         if refund and not run["dispatch_consumed"]:
             raise LedgerError(20, "Run debit was already returned")
         now = timestamp(self.clock())
@@ -539,7 +543,7 @@ class GrantLedger:
                exit_code = COALESCE(?, exit_code), result_sha256 = COALESCE(?, result_sha256)
                WHERE run_id = ? AND state = ?""",
             (state, reason, now if state == "LAUNCHING" else None, replaying_output,
-             now if state in EXECUTION_TERMINAL_STATES else None, 0 if refund else run["dispatch_consumed"],
+             now if finished else None, 0 if refund else run["dispatch_consumed"],
              pid, conversation_id, exit_code, result_sha256, run_id, expected),
         ).rowcount
         if not changed:
@@ -568,7 +572,7 @@ class GrantLedger:
         if result_sha256 is not None:
             detail["result_sha256"] = result_sha256
         event(db, run_id, now, expected, state, detail)
-        if state in EXECUTION_TERMINAL_STATES and not refund:
+        if finished and not refund:
             db.execute(
                 """UPDATE grants SET status = 'EXHAUSTED'
                    WHERE grant_id = ? AND status = 'ACTIVE' AND used_dispatches = max_dispatches""",

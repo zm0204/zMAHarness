@@ -116,6 +116,66 @@ to worktree. Categories are `artifact_invalid`, `stale`, `core_failed`,
 configured module complete can be considered for an explicit user override by a
 separate caller. This package neither records overrides nor exports patches.
 
+## 委派實作出卡與交付驗收
+
+使用者明確要求委派實作後，主控可用 `mah delegate prepare` 核對 Claude CLI
+版本、建立 `directory-v1` 快照，並將 T5 卡片全文印到終端機。此步驟只以
+`--version` 呼叫 Claude CLI。卡片輸入檔另交給 `mah card create`；正式 Claude
+寫入權限仍由 Adapter registry 決定。
+
+```powershell
+mah delegate prepare --repo C:/work/toy --task-file C:/control/task.md --scope-file C:/control/scope.json --output C:/control/card.json --task-key sequence --model sonnet --effort low --timeout 180 --ttl-minutes 30
+mah card create --file C:/control/card.json
+$cardId = (Get-Content -Raw C:/control/card.json | ConvertFrom-Json).card_id
+mah card show $cardId --json
+```
+
+`scope.json` 範例。請將驗收的環境政策 SHA-256 換成主控實際採用的政策雜湊。
+
+```json
+{
+  "read_scope": ["test_sequence.py"],
+  "write_scope": [
+    {"path": "sequence.py", "action": "modify"},
+    {"path": "expected.txt", "action": "create"}
+  ],
+  "limits": {"max_changed_paths": 2, "max_changed_lines": 40},
+  "modules": [],
+  "module_roots": [],
+  "acceptance_plan": [
+    {
+      "test_id": "sequence",
+      "argv": ["C:/Python313/python.exe", "-B", "-m", "unittest", "test_sequence"],
+      "cwd_relative": ".",
+      "environment_policy_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+    }
+  ]
+}
+```
+
+寫入動作接受 `create`、`modify`、`delete`。未指定的交付上限使用預設值。
+可另用 `snapshot_limits` 調低快照的 `max_files`、`max_bytes`、
+`max_file_bytes`，檢查模組格式與部署根沿用上節。若任務文字需要預先填入 Run ID，
+用 `--run-id` 指定，否則讀取輸入檔的 `delivery_scope.snapshot.run_id`。
+取得使用者同意後，主控用 `card show --json` 的 `content_sha256` 走
+`mah grant approve`，再用卡片的 Run ID、工作目錄及原始任務檔執行 `mah dispatch`。
+
+審查並匯出已通過閘門的 patch 後，把封存的 `base` 逐位元組複製到一個全新的
+獨立驗收目錄。檢查與套用都指定 `-c core.autocrlf=false`，避免 Git 轉換換行。
+
+```powershell
+$sealedBase = 'C:\control\runs\<run-id>\delivery\<run-id>\base'
+$acceptance = 'C:\control\acceptance-new'
+$patch = 'C:\control\reviewed.patch'
+Copy-Item -LiteralPath $sealedBase -Destination $acceptance -Recurse
+git -C $acceptance -c core.autocrlf=false apply --check -- $patch
+git -C $acceptance -c core.autocrlf=false apply -- $patch
+```
+
+套用成功後，在驗收目錄依卡片列出的計畫執行測試，把測試日誌存到目錄外，再以
+`mah verify <run-id> --evidence-file <驗收證據>` 驗證。若收到換行轉換訊息，
+從封存的 `base` 重新建立驗收目錄、套用並產生新證據。
+
 ## Standalone use
 
 Copy the entire `mah/delivery_protocol/` directory anywhere. Keep its empty

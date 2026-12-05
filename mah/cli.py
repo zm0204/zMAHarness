@@ -9,15 +9,15 @@ import sqlite3
 import sys
 from uuid import uuid4
 
-from .adapters.registry import create_adapter, dispatchable_names, has_factory, policy_for
+from .adapters.registry import create_adapter, dispatchable_names, has_factory, policy_for, refused_model_reason
 from .config import DEFAULTS, _local_path, adapter_enabled, load_config
 from .context_bundle import bundle_manifest, check_bundle, prepare_bundle, prepare_worktree
 from .delegate_card import delegate_card_text
-from .ledger import (BRAND_NAME, DELEGATE_TEMPLATE, DISPATCH_SCOPE_FIELDS, READ_ONLY_TEMPLATES, SHA256, SNAPSHOT_HEAD_FIELD,
-                     SUGGESTION_CARD_TITLE,
+from .ledger import (BRAND_NAME, DELEGATE_TEMPLATE, DISPATCH_SCOPE_FIELDS, EFFORT_LEVELS, IDENTIFIER,
+                     READ_ONLY_TEMPLATES, RUN_ID, SHA256, SNAPSHOT_HEAD_FIELD, SUGGESTION_CARD_TITLE, TARGET_ID,
                      GrantLedger, LedgerError, TEMPLATE_TIMEOUTS, TEMPLATES, valid_id)
 from .preflight import preflight, require_unsandboxed_dispatch
-from .run_manager import RECOVERABLE_STATES, RunManager
+from .run_manager import RECOVERABLE_STATES, RunManager, check_write_task
 from .verifier import VerificationEvidence, Verifier
 
 CARD_KEYS = {
@@ -43,6 +43,18 @@ def parser():
     worktree_create = worktree.add_parser("create", help="建立包含目前未提交內容的分離審查快照")
     worktree_create.add_argument("--repo", type=Path, required=True)
     worktree_create.add_argument("--run-id", required=True)
+    delegate = groups.add_parser("delegate", help="準備明確要求的委派實作").add_subparsers(dest="action", required=True)
+    prepare = delegate.add_parser("prepare", help="建立純目錄快照及派工卡輸入檔")
+    prepare.add_argument("--repo", type=Path, required=True)
+    prepare.add_argument("--task-file", type=Path, required=True)
+    prepare.add_argument("--scope-file", type=Path, required=True, help="具名檔案、上限、模組及驗收計畫 JSON")
+    prepare.add_argument("--output", type=Path, required=True, help="新的派工卡輸入檔")
+    prepare.add_argument("--model", required=True)
+    prepare.add_argument("--effort", required=True)
+    prepare.add_argument("--task-key", required=True)
+    prepare.add_argument("--run-id")
+    prepare.add_argument("--timeout", type=int, default=TEMPLATE_TIMEOUTS[DELEGATE_TEMPLATE])
+    prepare.add_argument("--ttl-minutes", type=int)
     check = groups.add_parser("preflight", help="出卡前的唯讀可行性檢查")
     check.add_argument("--repo", type=Path, required=True)
     check.add_argument("--adapter", choices=dispatchable_names(), default=DEFAULTS["defaults"]["review"]["adapter"])
@@ -51,8 +63,10 @@ def parser():
     create = card.add_parser("create")
     create.add_argument("--file", required=True, type=Path)
     create.add_argument("--override-suggestion-limit", action="store_true")
-    for action in ("show", "reject"):
-        card.add_parser(action).add_argument("card_id")
+    show = card.add_parser("show")
+    show.add_argument("card_id")
+    show.add_argument("--json", action="store_true", help="供主控讀取帳本中的卡片與核准雜湊")
+    card.add_parser("reject").add_argument("card_id")
     grant = groups.add_parser("grant").add_subparsers(dest="action", required=True)
     approve = grant.add_parser("approve")
     approve.add_argument("card_id")
@@ -100,7 +114,7 @@ def parser():
     for action in ("mark_failed", "abandon", "attach", "redispatch"):
         actions.add_argument("--" + action.replace("_", "-"), dest="resolution",
                              action="store_const", const=action)
-    resolve.add_argument("--reason", help="--mark-failed 的原因；從 COLLECTING 標記失敗時必填")
+    resolve.add_argument("--reason", help="--mark-failed 的原因；標記實作交付或 COLLECTING Run 時必填")
     delivery = groups.add_parser('delivery', help='交付查詢、檢查、匯出與覆寫').add_subparsers(dest='action', required=True)
     for action in ('show', 'check', 'export', 'override'):
         command = delivery.add_parser(action)
@@ -169,6 +183,94 @@ def read_card(path, config):
         except (KeyError, TypeError, ValueError, AttributeError, IndexError) as exc:
             raise LedgerError(2, "委派實作卡片的交付範圍欄位格式錯誤") from exc
     return card
+
+
+def read_delegate_scope(path):
+    from .delivery_artifact import _limits
+    from .delivery_protocol.runner import parse_modules
+    from .delivery_protocol.validator import absolute_path, decode_json, read_file, repo_path
+
+    scope = decode_json(read_file(path, 65536, "委派範圍"))
+    required = {"read_scope", "write_scope", "acceptance_plan"}
+    optional = {"limits", "snapshot_limits", "modules", "module_roots"}
+    if (not isinstance(scope, dict) or not required <= scope.keys() <= required | optional
+            or any(type(scope[key]) is not list for key in required)
+            or not scope["write_scope"]
+            or any(not isinstance(name, str) for name in scope["read_scope"])
+            or any(not isinstance(entry, dict) for entry in scope["write_scope"])):
+        raise LedgerError(2, "委派範圍須包含唯讀檔案、具名寫入動作與驗收計畫")
+    limits = _limits(scope.get("limits"))
+    modules, roots = scope.get("modules", []), scope.get("module_roots", [])
+    parsed = parse_modules(modules)
+    if (not isinstance(roots, list) or not all(isinstance(root, str) and absolute_path(root) for root in roots)
+            or len({m.identity[0] for m in parsed}) != len(parsed)):
+        raise LedgerError(2, "檢查模組名稱必須唯一，部署根必須是本機絕對路徑")
+    for test in scope["acceptance_plan"]:
+        if (not isinstance(test, dict) or test.keys() != {"test_id", "argv", "cwd_relative", "environment_policy_sha256"}
+                or not isinstance(test["test_id"], str) or not test["test_id"].strip()
+                or not isinstance(test["argv"], list) or not test["argv"] or not test["argv"][0]
+                or any(not isinstance(arg, str) or "\0" in arg for arg in test["argv"])
+                or not isinstance(test["cwd_relative"], str)
+                or not valid_id(SHA256, test["environment_policy_sha256"])):
+            raise LedgerError(2, "驗收計畫須指定測試 ID、argv、相對工作目錄與環境政策 SHA-256")
+        if test["cwd_relative"] != ".":
+            repo_path(test["cwd_relative"])
+    if len({test["test_id"] for test in scope["acceptance_plan"]}) != len(scope["acceptance_plan"]):
+        raise LedgerError(2, "驗收計畫的測試 ID 必須唯一")
+    return scope, limits, modules, roots
+
+
+def prepare_delegate(args, config):
+    from dataclasses import asdict
+
+    from .delegate_workspace import canonical, prepare_snapshot
+    from .delivery_service import snapshot_scope
+    from .executable_path import refuse_inside_roots
+
+    adapter_id = "claude-print"
+    if not adapter_enabled(config, adapter_id):
+        raise LedgerError(14, "claude-print 尚未在本機設定啟用")
+    adapter = create_adapter(adapter_id, None, config)
+    limits = config.ledger_limits
+    run_id = args.run_id if args.run_id is not None else f"{adapter.prefix}-{uuid4().hex}"
+    ttl = args.ttl_minutes if args.ttl_minutes is not None else limits.ttl_minutes
+    if not valid_id(IDENTIFIER, args.task_key) or not valid_id(RUN_ID, run_id):
+        raise LedgerError(2, "任務識別碼或 Run ID 格式錯誤")
+    if (not valid_id(TARGET_ID, args.model) or args.effort not in adapter.efforts
+            or EFFORT_LEVELS.index(args.effort) > EFFORT_LEVELS.index(limits.max_effort)):
+        raise LedgerError(2, "Claude 模型或思考程度不符設定")
+    if refused := refused_model_reason(adapter_id, args.model):
+        raise LedgerError(2, refused)
+    if not 1 <= ttl <= limits.ttl_minutes or not 1 <= args.timeout <= TEMPLATE_TIMEOUTS[DELEGATE_TEMPLATE]:
+        raise LedgerError(2, "有效期間或派工逾時超出上限")
+    task = args.task_file.read_bytes()
+    check_write_task(task, adapter.max_task_bytes)
+    scope, delivery_limits, modules, roots = read_delegate_scope(args.scope_file)
+    worktrees, runs = config.values["paths"]["worktree_root"], config.database.parent / "runs"
+    executable = adapter.resolve_executable()
+    refuse_inside_roots(executable, (args.repo, worktrees, runs))
+    version = adapter.check_write_version(executable)
+    with args.output.open("xb") as destination:
+        try:
+            snapshot = prepare_snapshot(args.repo, run_id, scope["read_scope"], scope["write_scope"],
+                                        scope.get("snapshot_limits"), worktree_root=worktrees, runs_root=runs)
+            policy = dict(kind="diff", core_version="directory-v1", limits=asdict(delivery_limits),
+                          modules=modules, module_roots=roots)
+            binding = snapshot_scope(snapshot, policy, scope["acceptance_plan"], profile="claude-write-v1",
+                                     cli_version=version, limits=delivery_limits)
+            card = dict(card_id=f"card-{uuid4().hex}", repo_root=str(snapshot.repo), task_key=args.task_key,
+                        trigger_ids=["T5"], prepare_mode="explicit", allowed_templates=[DELEGATE_TEMPLATE],
+                        allowed_targets=[dict(adapter=adapter_id, model=args.model, effort_max=args.effort)],
+                        max_dispatches=1, ttl_minutes=ttl, timeout_seconds=args.timeout,
+                        workspace_path=str(snapshot.workspace), task_sha256=sha256(task).hexdigest(), delivery_scope=binding)
+            card_text = delegate_card_text(card)
+            destination.write(canonical(card))
+            destination.flush()
+        except BaseException:
+            destination.close()
+            args.output.unlink()
+            raise
+    print(card_text)
 
 
 def show_card(card):
@@ -349,6 +451,9 @@ def main(argv=None):
         config = load_config(args.config)
         for warning in config.warnings:
             print(f"警告：{warning}", file=sys.stderr)
+        if args.group == "delegate":
+            prepare_delegate(args, config)
+            return 0
         if args.group == "worktree":
             output(prepare_worktree(args.repo, config.values["paths"]["worktree_root"], args.run_id))
             return 0
@@ -394,12 +499,13 @@ def main(argv=None):
         manager.scan()
         if args.group == "dispatch":
             run = dispatch_run(manager, config, args)
-            try:
-                from .quota import refresh_routing_cache_best_effort
+            if args.template != DELEGATE_TEMPLATE:
+                try:
+                    from .quota import refresh_routing_cache_best_effort
 
-                refresh_routing_cache_best_effort(config)
-            except Exception:
-                pass
+                    refresh_routing_cache_best_effort(config)
+                except Exception:
+                    pass
             output(run)
             return run_exit_code(run)
         if args.group == "status":
@@ -465,7 +571,10 @@ def main(argv=None):
             card = ledger.get_card(args.card_id)
             if card is None:
                 raise LedgerError(2, "找不到派工卡")
-            show_card(card)
+            if args.action == "show" and args.json:
+                output(dict(card))
+            else:
+                show_card(card)
         elif args.action == "approve":
             approve(ledger, args, config.values["approval"]["mode"])
         elif args.action == "approve-window":
