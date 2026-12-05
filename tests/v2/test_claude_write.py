@@ -1,24 +1,28 @@
 """Claude write launch with a Python-only claude.exe stand-in and real snapshot edits."""
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from hashlib import sha256
+from io import StringIO
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from mah import delegate_workspace as dw
+from mah import cli, delegate_workspace as dw
 from mah.adapters import registry
 from mah.adapters.claude_print import ClaudePrintAdapter
 from mah.adapters.cli_common import InvocationPlan, _response_schema
 from mah.catalog import load_repo_catalog
-from mah.delivery_artifact import DeliveryLimits, EVIDENCE_FILES
-from mah.delivery_protocol.runner import LAUNCHER
-from mah.delivery_service import snapshot_scope
+from mah.delivery_artifact import DeliveryLimits, EVIDENCE_FILES, verify_delivery
+from mah.delivery_protocol import runner
+from mah.delivery_service import DeliveryService, digest, snapshot_scope
 from mah.ledger import GrantLedger, LedgerError
 from mah.process_identity import probe_process
 from mah.run_manager import RunManager
@@ -72,6 +76,9 @@ if scenario != "missing-init":
     tool("Edit", "edit", file_path="unused/../answer.txt")
     tool_result("edit", "success")
     Path("answer.txt").write_bytes(b"42\n")
+    if scenario == "interrupted":
+        time.sleep(20)
+        Path("continued.txt").write_text("unexpected execution")
     if config["create"]:
         tool("Edit", "create", file_path="created.txt")
         Path("created.txt").write_bytes(b"new\n")
@@ -125,9 +132,14 @@ class ClaudeWriteTests(unittest.TestCase):
             self.assertEqual(args[1:], ["--version"])
             offset = 0
         else:
-            self.assertEqual(args[:7], [sys.executable, "-I", "-B", "-S", str(LAUNCHER), "--prompt-file",
-                                        str(self.directory / "claude.prompt.txt")])
-            offset = 7
+            self.assertEqual(args[:5], [sys.executable, "-I", "-B", "-S", str(runner.LAUNCHER)])
+            offset = 5
+            if sys.platform == "linux":
+                self.assertEqual(args[offset], "--tree-empty-file")
+                self.assertEqual(Path(args[offset + 1]).name, "tree-empty")
+                offset += 2
+            self.assertEqual(args[offset:offset + 2], ["--prompt-file", str(self.directory / "claude.prompt.txt")])
+            offset += 2
             self.assertEqual(tuple(args[offset:-1]), (str(self.exe), *WRITE_FLAGS))
             self.assertEqual(json.loads(args[-1]), _response_schema(self.run_id, "delegate-implement", 2000))
             self.launches.append(args[offset:])
@@ -175,6 +187,26 @@ class ClaudeWriteTests(unittest.TestCase):
 
     def evidence(self, name):
         return json.loads((self.directory / name).read_bytes())
+
+    def cli(self, *args):
+        config = self.root / "harness.local.toml"
+        config.write_text(f'[paths]\nstate_dir = {json.dumps(self.ledger.database.parent.as_posix())}\n'
+                          f'worktree_root = {json.dumps(self.worktrees.as_posix())}\n'
+                          f'[adapters]\nenabled = ["claude-print"]\n'
+                          f'claude_command = {json.dumps(self.exe.as_posix())}\n', encoding="utf-8")
+        with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
+            code = cli.main(["--config", str(config), *map(str, args)])
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def interrupt_after_edit(self, *args, **kwargs):
+        if kwargs.get("eof"):
+            return
+        deadline = monotonic() + 5
+        while (self.snapshot.workspace / "answer.txt").read_bytes() != b"42\n":
+            if monotonic() >= deadline:
+                self.fail("Fake Claude did not make its first edit")
+            sleep(0.01)
+        raise KeyboardInterrupt
 
     def assert_stopped(self):
         process = self.evidence("process.receipt.json")
@@ -271,6 +303,192 @@ class ClaudeWriteTests(unittest.TestCase):
         self.assertTrue(self.evidence("capture.json")["timed_out"])
         self.assertFalse((self.directory / "DONE").exists())
         self.assert_stopped()
+        self.assertEqual(self.manager.status(), [])
+        self.assertIsNotNone(report["finished_at"])
+        self.assertEqual(self.ledger.get_grant(self.grant)["status"], "EXHAUSTED")
+
+    def test_confirmed_interrupt_fails_without_refund_or_delivery(self):
+        self.prepare(scenario="interrupted")
+        with patch.object(self.adapter, "_audit_write_output", side_effect=self.interrupt_after_edit):
+            report = self.dispatch()
+        self.assertEqual((report["state"], report["state_reason"], report["delivery"]), ("FAILED", "interrupted", None))
+        self.assertTrue(self.evidence("capture.json")["partial"])
+        self.assert_stopped()
+        self.assertFalse((self.directory / "DONE").exists())
+        self.assertEqual((self.repo / "answer.txt").read_bytes(), b"41\n")
+        self.assertEqual(json.loads(self.cli("status", "--active")[1]), [])
+        grant = self.ledger.get_grant(self.grant)
+        self.assertEqual((grant["status"], grant["used_dispatches"]), ("EXHAUSTED", 1))
+
+    def test_unconfirmed_interrupt_stays_active_until_launch_process_is_gone(self):
+        self.prepare(scenario="interrupted")
+        stop = runner._stop
+
+        def stop_without_confirmation(process, job):
+            stop(process, job)
+            raise runner.ProtocolError("missing cleanup confirmation")
+
+        with (patch.object(self.adapter, "_audit_write_output", side_effect=self.interrupt_after_edit),
+              patch.object(runner, "_stop", side_effect=stop_without_confirmation),
+              self.assertRaisesRegex(LedgerError, "無法封存")):
+            self.dispatch()
+        self.assertEqual(self.manager.status()[0]["state"], "SUBMISSION_UNKNOWN")
+        self.assertNotEqual(self.cli("collect", self.run_id)[0], 0)
+        cli_args = ("resolve", self.run_id, "--mark-failed", "--reason", "操作者中斷")
+        sealed = self.directory / ".pending" / ("delivery-" + self.run_id) / "SEALED"
+        sealed.parent.mkdir(parents=True)
+        sealed.touch()
+        self.assertIn("已有封存交付", self.cli(*cli_args)[2])
+        sealed.unlink()
+        code, stdout, stderr = self.cli(*cli_args)
+        self.assertEqual(code, 0, stderr)
+        report = json.loads(stdout)
+        self.assertEqual((report["state"], report["state_reason"], report["delivery"]), ("FAILED", "操作者中斷", None))
+        self.assertEqual(self.manager.status(), [])
+        self.assertEqual(self.ledger.get_grant(self.grant)["used_dispatches"], 1)
+        self.assertFalse((self.directory / "DONE").exists())
+        self.assertEqual((self.repo / "answer.txt").read_bytes(), b"41\n")
+
+    def test_mark_failed_refuses_live_unknown_and_reused_launch_identity(self):
+        self.prepare(scenario="interrupted")
+
+        def resolve_while_running(*args, **kwargs):
+            if kwargs.get("eof"):
+                return
+            pid = self.ledger.get_run(self.run_id)["pid"]
+            self.assertEqual(probe_process(pid)[0], "alive")
+            command = ("resolve", self.run_id, "--mark-failed", "--reason", "操作中斷")
+            code, _, stderr = self.cli(*command)
+            self.assertEqual(code, 20)
+            self.assertIn("啟動程序仍存在", stderr)
+            for status in (("unknown", None), ("alive", "other-creation-identity")):
+                with patch.object(cli, "RunManager", side_effect=lambda ledger, **options: RunManager(
+                        ledger, process_probe=lambda pid: status, **options)):
+                    code, _, stderr = self.cli(*command)
+                    self.assertEqual(code, 20)
+                    self.assertIn("無法確認已結束", stderr)
+            self.assertEqual(self.ledger.get_run(self.run_id)["state"], "RUNNING")
+            raise KeyboardInterrupt
+
+        with patch.object(self.adapter, "_audit_write_output", side_effect=resolve_while_running):
+            self.assertEqual(self.dispatch()["state"], "FAILED")
+
+    def test_delegate_prepare_binds_snapshot_and_creates_no_grant_or_model(self):
+        version = ".".join(self.tested[:2] + [str(int(self.tested[2]) + 1)])
+        self.exe.with_suffix(".json").write_bytes(dw.canonical({"version": version}))
+        task_file = self.root / "task.md"
+        task_file.write_bytes(b"Update answer.txt")
+        (self.repo / "notes.txt").write_bytes(b"read-only\n")
+        self.git("add", "notes.txt")
+        self.git("commit", "-qm", "read-only input")
+        scope_file, card_file = self.root / "scope.json", self.root / "card.json"
+        plan = [dict(test_id="answer", argv=[sys.executable, "-V"], cwd_relative=".",
+                     environment_policy_sha256=digest({}))]
+        module = dict(argv=[sys.executable], name="fixture", version="1", ruleset_sha256="a" * 64)
+        scope_file.write_bytes(dw.canonical(dict(read_scope=["notes.txt"], write_scope=[
+            dict(path="answer.txt", action="modify"), dict(path="new.txt", action="create")],
+            limits={"max_changed_lines": 12}, module_roots=[str(self.root)], modules=[module], acceptance_plan=plan)))
+        command = ("delegate", "prepare", "--repo", self.repo, "--task-file", task_file, "--scope-file", scope_file,
+                   "--output", card_file, "--model", "sonnet", "--effort", "low", "--task-key", "answer",
+                   "--ttl-minutes", 30, "--timeout", 180)
+        disabled = replace(registry.policy_for("claude-print"), allows_delegate_implement=False)
+        with (patch.dict(registry.ADAPTER_POLICIES, {"claude-print": disabled}),
+              patch.object(ClaudePrintAdapter, "_spawn", side_effect=self.spawn) as spawn):
+            code, rendered, stderr = self.cli(*command)
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(spawn.call_count, 1)
+            self.assertEqual(list(map(str, spawn.call_args.args[0])), [str(self.exe), "--version"])
+            self.assertEqual(self.cli("card", "create", "--file", card_file)[0], 2)
+        self.assertIn("【唯讀檔案】notes.txt", rendered)
+        self.assertIn("【Claude CLI 版本】" + version, rendered)
+        self.assertIn("【檢查政策】核心檢查。外掛程式分析（fixture）", rendered)
+        card = json.loads(card_file.read_bytes())
+        binding = card["delivery_scope"]
+        self.assertEqual((card["trigger_ids"], card["prepare_mode"], card["max_dispatches"]), (["T5"], "explicit", 1))
+        self.assertEqual((card["ttl_minutes"], card["timeout_seconds"]), (30, 180))
+        self.assertEqual(card["task_sha256"], sha256(task_file.read_bytes()).hexdigest())
+        self.assertEqual(binding["profile"], "claude-write-v1")
+        self.assertEqual(binding["acceptance_plan"], plan)
+        self.assertEqual(binding["limits"]["max_changed_lines"], 12)
+        self.assertEqual(binding["policy"]["limits"], binding["limits"])
+        self.assertEqual(binding["policy"]["modules"], [module])
+        self.assertEqual(binding["write_scope"], {"answer.txt": "modify", "new.txt": "create"})
+        self.assertEqual((Path(card["workspace_path"]) / "notes.txt").read_bytes(), b"read-only\n")
+        self.assertEqual(self.cli("card", "create", "--file", card_file), (0, rendered, ""))
+        stored = json.loads(self.cli("card", "show", card["card_id"], "--json")[1])
+        self.assertEqual(stored["content_sha256"], self.ledger.get_card(card["card_id"])["content_sha256"])
+        self.assertEqual(self.ledger.list_grants(), [])
+        self.assertFalse(self.exe.with_suffix(".pid").exists())
+
+    def test_delegate_prepare_refuses_untested_version_before_publishing(self):
+        self.exe.with_suffix(".json").write_bytes(dw.canonical({"version": f"{int(self.tested[0]) + 1}.0.0"}))
+        task_file, scope_file, card_file = (self.root / name for name in ("task.md", "scope.json", "card.json"))
+        task_file.write_bytes(b"Update answer.txt")
+        scope_file.write_bytes(dw.canonical(dict(read_scope=[],
+            write_scope=[dict(path="answer.txt", action="modify")], acceptance_plan=[])))
+        with patch.object(ClaudePrintAdapter, "_spawn", side_effect=self.spawn) as spawn:
+            code, _, stderr = self.cli("delegate", "prepare", "--repo", self.repo, "--task-file", task_file,
+                                      "--scope-file", scope_file, "--output", card_file, "--model", "sonnet",
+                                      "--effort", "low", "--task-key", "answer")
+        self.assertEqual(code, 14, stderr)
+        self.assertEqual(spawn.call_count, 1)
+        self.assertFalse(card_file.exists())
+        self.assertFalse(self.worktrees.exists())
+        self.assertEqual(self.ledger.list_grants(), [])
+
+    def test_cli_delegate_dispatch_runs_only_version_check_and_approved_launch(self):
+        self.prepare()
+        command = ("dispatch", "--grant", self.grant, "--run-id", self.run_id, "--template", "delegate-implement",
+                   "--adapter", "claude-print", "--model", "sonnet", "--effort", "low",
+                   "--task-file", self.directory / "task.md", "--workspace", self.snapshot.workspace)
+        with (patch.object(ClaudePrintAdapter, "_spawn", side_effect=self.spawn) as spawn,
+              patch("mah.quota.refresh_routing_cache_best_effort") as refresh):
+            code, stdout, stderr = self.cli(*command)
+            self.assertEqual((code, json.loads(stdout)["state"]), (30, "DELIVERED"), stderr)
+            self.assertEqual(spawn.call_count, 2)
+            self.assertEqual(len(self.launches), 1)
+            self.assertNotEqual(self.cli(*command)[0], 0)
+            self.assertEqual(len(self.launches), 1)
+            refresh.assert_not_called()
+
+    def test_verify_diagnoses_only_line_ending_conversion_and_requires_exact_bytes(self):
+        self.prepare(create=True)
+        report = self.dispatch()
+        service = DeliveryService(self.manager)
+        sealed = service.journal._seal(report["delivery"])
+        receipt = verify_delivery(sealed)
+        acceptance = self.root / "acceptance"
+        shutil.copytree(sealed.path / "candidate", acceptance)
+        changed, created = acceptance / "answer.txt", acceptance / "created.txt"
+        path = self.root / "verify.json"
+        data = dict(run_id=self.run_id, delivery_id=self.run_id, check_id=report["delivery"]["check_id"],
+                    task_sha256=receipt["task_sha256"], result_sha256=receipt["result_sha256"],
+                    delivery_receipt_sha256=sealed.receipt_sha256, reviewed_patch_sha256=receipt["patch_sha256"],
+                    apply_base_source_sha256=receipt["source_manifest_sha256"],
+                    applied_modes_sha256=digest(receipt["candidate_modes"]), tests=[], confirmed=True,
+                    acceptance_root=str(acceptance))
+
+        def verify(*, reason=""):
+            path.write_bytes(dw.canonical(data | dict(difference_reason=reason,
+                applied_manifest_sha256=digest(dw.inventory(acceptance)))))
+            return self.cli("verify", self.run_id, "--evidence-file", path)
+
+        changed.write_bytes(b"42\r\n")
+        created.write_bytes(b"new\r\n")
+        code, _, stderr = verify(reason="主控確認")
+        self.assertEqual(code, 20)
+        self.assertIn("驗收目錄的換行被 Git 轉換（core.autocrlf），請以 core.autocrlf=false 重新建立驗收目錄", stderr)
+        self.assertEqual(self.ledger.get_run(self.run_id)["state"], "DELIVERED")
+        self.assertFalse((self.directory / "verification").exists())
+        created.write_bytes(b"different\n")
+        code, _, stderr = verify()
+        self.assertEqual(code, 20)
+        self.assertIn("請說明主控修改", stderr)
+        self.assertNotIn("core.autocrlf", stderr)
+        changed.write_bytes(b"42\n")
+        created.write_bytes(b"new\n")
+        code, stdout, stderr = verify()
+        self.assertEqual((code, json.loads(stdout)["state"]), (0, "SUCCEEDED"), stderr)
 
     def test_complete_evidence_collects_with_denials_and_patch_version_change(self):
         self.prepare(scenario="denied")

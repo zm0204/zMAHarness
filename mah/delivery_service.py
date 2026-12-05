@@ -2,6 +2,7 @@
 from contextlib import closing
 from dataclasses import asdict
 from hashlib import sha256
+from os.path import lexists
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -19,15 +20,30 @@ def digest(value):
     return sha256(dw.canonical(value)).hexdigest()
 
 
-def snapshot_scope(snapshot, policy, acceptance_plan, *, profile='offline-fake-v1', cli_version=None):
+def snapshot_scope(snapshot, policy, acceptance_plan, *, profile='offline-fake-v1', cli_version=None,
+                   limits=None):
     receipt = dw.check_snapshot(snapshot)
     scope = dict(snapshot={k: str(v) if isinstance(v, Path) else v for k, v in asdict(snapshot).items()},
                  workspace_format='directory-v1', read_scope=receipt['read_scope'], write_scope=receipt['write_scope'],
-                 profile=profile, policy=policy, limits=asdict(artifact.DeliveryLimits()),
+                 profile=profile, policy=policy, limits=asdict(artifact._limits(limits)),
                  acceptance_plan=acceptance_plan)
     if cli_version is not None:
         scope['cli_version'] = cli_version
     return scope
+
+
+def _only_line_endings_differ(root, candidate, actual_files, sealed_files):
+    if actual_files.keys() != sealed_files.keys() or actual_files == sealed_files:
+        return False
+    for path, entry in actual_files.items():
+        if entry == sealed_files[path]:
+            continue
+        actual, expected = dw._read(root, path), dw._read(candidate, path)
+        if (actual is None or expected is None or dw._entry(actual) != entry
+                or dw._entry(expected) != sealed_files[path]
+                or actual.replace(b'\r\n', b'\n') != expected.replace(b'\r\n', b'\n')):
+            return False
+    return True
 
 
 def _verify_document(data):
@@ -306,10 +322,13 @@ class DeliveryService:
                          for t in tests for s in ('stdout', 'stderr')), '測試 log 必須位於驗收目錄以外')
         manifest = dw.inventory(root, allow_empty=True)
         modes = artifact._modes(root, manifest['files'], receipt['candidate_modes'])
+        candidate = validator.decode_json(dw._read(sealed.path, 'candidate.manifest.json'))
+        if modes == receipt['candidate_modes'] and _only_line_endings_differ(
+                root, sealed.path / 'candidate', manifest['files'], candidate['files']):
+            raise LedgerError(20, '驗收目錄的換行被 Git 轉換（core.autocrlf），請以 core.autocrlf=false 重新建立驗收目錄')
         _require(digest(manifest) == data['applied_manifest_sha256'] and digest(modes) == data['applied_modes_sha256'],
                  '主控實際驗收目錄與證據不符')
-        _require((manifest == validator.decode_json(dw._read(sealed.path, 'candidate.manifest.json'))
-                  and modes == receipt['candidate_modes']) or
+        _require((manifest == candidate and modes == receipt['candidate_modes']) or
                  (isinstance(data.get('difference_reason'), str) and bool(data['difference_reason'].strip())), '請說明主控修改')
         with TemporaryDirectory() as temporary:
             store = artifact._Git(Path(temporary) / 'actual')
@@ -381,23 +400,42 @@ class DeliveryService:
         return self.result(run_id)
 
     def resolve(self, run_id, *, action=None, reason=None):
-        run = self.ledger.get_run(run_id)
         _require(action in {None, 'mark_failed'}, '實作交付不可重新 attach 或派工')
-        delivery_id = self._find(run_id)
         if action == 'mark_failed':
-            _require(isinstance(reason, str) and bool(reason.strip()) and run['state'] in {'COLLECTING', 'DELIVERED', 'FAILED'},
-                     '只有未驗收交付可附原因標為失敗')
-            if delivery_id:
-                self._append(delivery_id, 'discarded', dict(reason=reason, observation_sha256=digest(reason)))
-            elif run['state'] != 'FAILED':
-                with transaction(self.manager.database) as db:
-                    self.manager._change(db, self.manager._run(db, run_id), 'FAILED', reason=reason)
-            return self.result(run_id)
+            return self._mark_failed(run_id, reason)
+        run = self.ledger.get_run(run_id)
+        delivery_id = self._find(run_id)
         if delivery_id:
             if self.journal.show(delivery_id)['gate'] == 'pending':
                 self.check(delivery_id, resume=True)
             return self.result(run_id)
         return self.collect(run_id) if run['state'] == 'COLLECTING' else self.result(run_id)
+
+    def _mark_failed(self, run_id, reason):
+        _require(isinstance(reason, str) and bool(reason.strip()), '標記失敗必須附原因')
+        with transaction(self.manager.database) as db:
+            run = self.manager._run(db, run_id)
+            _require(run['template'] == 'delegate-implement', '需要實作交付 Run')
+            delivery = db.execute('SELECT delivery_id FROM deliveries WHERE run_id=?', (run_id,)).fetchone()
+            state = run['state']
+            if state in {'SUBMISSION_UNKNOWN', 'LAUNCHING', 'LAUNCHED', 'RUNNING'}:
+                folder = self.manager.root / run_id
+                _require(delivery is None and not lexists(folder / 'delivery' / run_id)
+                         and not lexists(folder / '.pending' / ('delivery-' + run_id) / 'SEALED'),
+                         '已有封存交付，不能以程序消失標記失敗')
+                for recorded_state in ('RUNNING', 'LAUNCHED', 'LAUNCHING'):
+                    status, process = self.manager._last_process(db, run, recorded_state)
+                    if status != 'missing':
+                        break
+                _require(status == 'gone', '啟動程序仍存在或無法確認已結束，不能標記失敗')
+                self.manager._change(db, run, 'FAILED', reason=reason, evidence={'process': process})
+            else:
+                _require(state in {'COLLECTING', 'DELIVERED', 'FAILED'}, '只有未驗收交付可附原因標為失敗')
+                if delivery is None and state != 'FAILED':
+                    self.manager._change(db, run, 'FAILED', reason=reason)
+        if delivery:
+            self._append(delivery[0], 'discarded', dict(reason=reason, observation_sha256=digest(reason)))
+        return self.result(run_id)
 
     def command(self, args):
         """CLI routing only; no real Adapter factory is involved."""

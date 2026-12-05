@@ -49,6 +49,14 @@ def _bytes(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False).encode("utf-8")
 
 
+def check_write_task(task, max_bytes):
+    if not isinstance(task, bytes) or not 0 < len(task) <= max_bytes:
+        raise LedgerError(16, "實作任務是空檔案或超過設定大小")
+    task_text = task.decode("utf-8-sig")
+    if "\0" in task_text or not task_text.strip() or bundle_manifest(task) is not None:
+        raise LedgerError(2, "實作任務需要非空白的 UTF-8 提示文字")
+
+
 LEDGER_TEXT_CHARS = 200
 
 
@@ -291,11 +299,7 @@ class RunManager:
             raise LedgerError(2, "Worker timeout exceeds template limits")
         if not valid_id(TARGET_ID, model) or effort not in adapter.efforts:
             raise LedgerError(2, "Invalid Claude model or effort")
-        if not isinstance(task, bytes) or not 0 < len(task) <= adapter.max_task_bytes:
-            raise LedgerError(16, "Task exceeds the configured limit or is empty")
-        task_text = task.decode("utf-8-sig")
-        if "\0" in task_text or not task_text.strip() or bundle_manifest(task) is not None:
-            raise LedgerError(2, "實作任務需要非空白的 UTF-8 提示文字")
+        check_write_task(task, adapter.max_task_bytes)
         executable = adapter.resolve_executable()
         refuse_inside_roots(executable, (repo_root, workspace, worktree_root, self.root))
         version = adapter.check_write_version(executable)
@@ -317,8 +321,8 @@ class RunManager:
             run = self._run(db, run_id)
             if run["template"] != "delegate-implement" or run["state"] != "RUNNING":
                 raise LedgerError(20, "Recording a Claude exit requires a running delegate")
-            if termination != "exited" and failure is None:
-                state = "TIMED_OUT" if termination == "timeout" else "SUBMISSION_UNKNOWN"
+            if termination != "exited":
+                state = {"timeout": "TIMED_OUT", "interrupted": "FAILED"}.get(termination, "SUBMISSION_UNKNOWN")
                 self._change(db, run, state, reason=termination, exit_code=exit_code)
             else:
                 run = self._change(db, run, "COLLECTING", reason="process_exited", exit_code=exit_code)
