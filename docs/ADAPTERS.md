@@ -125,7 +125,7 @@ Worker 的輸出只留在 `<prefix>.stdout.pending`、`<prefix>.stderr.pending`�
 
 Worker 只有 `Read` 與 `Edit` 工具，不能執行指令，只能在可拋棄的工作區修改。交付須通過安全閘門與主控驗收，絕不自動合併。
 
-實機驗收使用 Windows 上的 Claude Code CLI `2.1.336`（`sonnet`、effort `low`）。寫入派工允許同一 minor 版本（`2.1.x`）內的更新，minor 或 major 版本一旦變更即拒絕。已驗收的負例涵蓋越界路徑、工作區外寫入、中斷、逾時、高風險 finding 被安全閘門擋下，以及主控拒絕交付。Linux 目前只有自動化測試覆蓋，尚未實機驗收。
+實機驗收使用 Windows 上的 Claude Code CLI `2.1.336`（`sonnet`、effort `low`）。寫入派工允許同一 minor 版本（`2.1.x`）內的更新，minor 或 major 版本一旦變更即拒絕。實機驗收過的負例涵蓋工作區外路徑（含 UNC、裝置路徑、8.3 短名、junction／symlink）的讀寫、存取來源 repo 的 `.git`、替代資料流（ADS）、提示注入、父程序 API 金鑰不外流、中斷、高風險 finding 被安全閘門擋下，以及主控拒絕交付。逾時只有自動化測試覆蓋。Linux 目前只有自動化測試覆蓋，尚未實機驗收。
 
 ### codex-exec
 
