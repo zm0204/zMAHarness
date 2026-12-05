@@ -153,8 +153,8 @@ class DelegateDeferredTests(Scratch):
             allowed_targets=[{"adapter": adapter, "model": "m", "effort_max": "low"}], max_dispatches=1,
             ttl_minutes=10, timeout_seconds=600, workspace_path=self.workspace, task_sha256=sha256(b"t").hexdigest())
 
-    def test_delegate_implement_is_deferred_for_every_worker_adapter(self):
-        for adapter in ("agy-print", "claude-print", "codex-exec", "gui-terra"):
+    def test_delegate_implement_is_refused_for_disabled_worker_adapters(self):
+        for adapter in ("agy-print", "codex-exec", "gui-terra"):
             with self.subTest(adapter=adapter), self.assertRaises(LedgerError) as error:
                 self.card(adapter)
             self.assertEqual((error.exception.code, str(error.exception)), (2, DELEGATE_DEFERRED))

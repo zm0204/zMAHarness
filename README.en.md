@@ -23,7 +23,7 @@ In a regular PowerShell terminal, run `winget install -e --id Python.Python.3.13
 | --- | --- |
 | Gemini | **Historical acceptance**. T5 triggered a cross-project Second Opinion on the author's real Python project (a table-comparison tool), requesting `gemini-3.8-flash-high · high` via `agy-print` in Context-Bundle mode. The controller adopted the suggestions after independent checking, and the ledger recorded `SUCCEEDED`/`ACCEPTED`. **Offline tests** validate re-collection and the Verifier against a de-identified real receipt from a Flash Low Review. At the time, acceptance was still pending for other models, effort levels, and the Research template. Claude (`agy-print`) had passed Disposable Worktree acceptance before the mode was disabled for that adapter. Flash has been removed from the agy account and Hydrogen takes its place. Hydrogen low passed a live dispatch acceptance test on 2026-12-03 with `agy` 1.5.16. |
 | Claude (`agy-print`) | **Real dispatch accepted**: `claude-sonnet-5-5-medium`, Disposable Worktree, Review, `SUCCEEDED`/`ACCEPTED` (2026-11-18); the review target was zMAHarness itself. **Disposable Worktree was disabled after security testing on 2026-12-03.** With Claude, agy puts explanatory text before the JSON; this output is allowed since `28d8a9a`. |
-| Claude (`claude-print`) | **Real dispatch accepted** for the author's real Python project (a table-comparison tool) with `sonnet · medium` and `opus · medium`. Both were Context-Bundle Reviews and ended in `SUCCEEDED`/`ACCEPTED`. The Opus run was accepted on 2026-11-15, and the Worker reported `claude-opus-5-5`. |
+| Claude (`claude-print`) | **Real dispatch accepted** for the author's real Python project (a table-comparison tool) with `sonnet · medium` and `opus · medium`. Both were Context-Bundle Reviews and ended in `SUCCEEDED`/`ACCEPTED`. The Opus run was accepted on 2026-11-15, and the Worker reported `claude-opus-5-5`. Delegated implementation passed live acceptance on Windows with Claude Code CLI `2.1.336` (`sonnet`, effort `low`). Negative cases covered out-of-scope paths, writes outside the workspace, interruption, timeout, a high-risk finding blocked by the safety gate, and delivery rejected by the controller. Linux currently has automated test coverage only, with live acceptance still pending. |
 | GPT (`codex-exec`) | **Real dispatch accepted**: the author's real Python project (a table-comparison tool), Claude Code as the controller, `gpt-5.6-terra · medium`, Context-Bundle, `SUCCEEDED`/`ACCEPTED`; `gpt-6.2-sol · low` and `gpt-6.2-sol · medium`, Context-Bundle, `SUCCEEDED`/`ACCEPTED` (2026-11-19). The default GPT recommendation is `gpt-6.2-sol`; `gpt-6.1-terra` is now selectable only, because its one real dispatch produced no output and timed out after 900 seconds. Context-Bundle only. |
 | Terra GUI | V1 file handoff was once tested in an isolated environment. Formal V2 GUI dispatch has not been accepted yet. |
 | API Worker (`openai-api`) | LM Studio passed real dispatch acceptance on 2026-12-02. Cloud providers are not yet supported. [Acceptance record](docs/v2/API_SMOKE_TEST.md) |
@@ -95,7 +95,12 @@ Both modes bind the approved scope and keep receipts. Even after verification su
 
 - **In-conversation approval (`codex_prompt`, default)**: after you agree in the controller conversation, the controller runs `mah grant approve --via codex_prompt` to record your consent. That record is written by the controller; the CLI can check the card hash, scope, and count, but it cannot stop a controller that does not follow the Skill from writing it.
 - **Terminal approval (`manual_cli`)**: if you need a hard guarantee, set `approval.mode = "manual_cli"` in the local TOML. Every card must then be approved by you in an interactive terminal with `mah grant approve <card_id> --sha <full SHA-256> --via manual_cli`, typing the confirmation code shown on screen; `--via codex_prompt` is refused with exit code 10. The default `codex_prompt` mode accepts both.
-- `delegate-implement` (letting a Worker change code) is a deferred feature; every Worker currently refuses it and only performs read-only analysis. It is listed in the roadmap.
+
+### Delegated implementation
+
+Only `claude-print` supports `delegate-implement`. The controller creates a card with `mah delegate prepare` only when the user explicitly requests delegated implementation (T5). Each dispatch requires the user's consent. `mah route` still does not recommend delegated implementation.
+
+The Worker has only the `Read` and `Edit` tools, cannot run commands, and can make changes only in a disposable workspace. Delivery must pass the safety gate and the controller's acceptance checks. Changes are never merged automatically. Write dispatches allow updates within the same minor release series (`2.1.x`) and are refused if the minor or major version changes.
 
 ## Local configuration and troubleshooting
 
@@ -143,7 +148,7 @@ suggested_controller = "Codex Sol High"
 
 The following items are **planned and not yet implemented**:
 
-- Delegated implementation (delegate-implement): the Worker changes code and produces a diff only within a disposable worktree. The controller reviews the diff, applies it itself, and runs tests. Changes are never merged automatically, and every dispatch still requires user consent.
+- T4 (high controller quota usage) remains disabled until the next phase.
 
 ## Offline verification
 

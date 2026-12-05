@@ -30,8 +30,7 @@ OLD_NAME_CHECKS = {
     "refunds_unstarted_process": {"agy-print"},
     "gui_submission": {"gui-terra"},
     "template_verified": {"fake", "agy-print"},
-    # New in the hardening phase: delegate-implement is deferred for every Worker Adapter.
-    "allows_delegate_implement": {"fake"},
+    "allows_delegate_implement": {"claude-print", "fake"},
     "closes_grant_on_refund": set(),
 }
 
@@ -113,6 +112,10 @@ class RegistryTableTests(unittest.TestCase):
                         or (name == "openai-api" and flag in {"refunds_unstarted_process", "closes_grant_on_refund"})
                     )
                     self.assertIs(getattr(registry.policy_for(name), flag), expected)
+
+    def test_only_claude_print_and_fake_allow_delegate_implement(self):
+        enabled = {name for name, policy in registry.ADAPTER_POLICIES.items() if policy.allows_delegate_implement}
+        self.assertEqual(enabled, {"claude-print", "fake"})
 
     def test_unregistered_names_fall_back_to_the_default_policy(self):
         self.assertFalse(registry.is_registered("unknown-x"))

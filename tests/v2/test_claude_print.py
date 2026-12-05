@@ -32,7 +32,7 @@ class ClaudePolicyTests(unittest.TestCase):
         self.assertIsInstance(ClaudePrintAdapter(None), Adapter)
         policy = registry.policy_for("claude-print")
         expected = {"user_configurable": True, "requires_dispatch_scope": True, "attended_approval_only": True,
-                    "template_verified": True, "run_id_prefix": "claude"}
+                    "template_verified": True, "run_id_prefix": "claude", "allows_delegate_implement": True}
         for field in fields(AdapterPolicy):
             with self.subTest(flag=field.name):
                 self.assertEqual(getattr(policy, field.name), expected.get(field.name, False if field.name !=

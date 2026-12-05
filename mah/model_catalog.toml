@@ -3,7 +3,7 @@
 # 目錄只影響推薦，不影響授權：card create／dispatch 不讀這個檔；Orchestrator 由 registry 硬性拒絕。
 schema_version = 1
 updated = "2026-12-03"
-tested_cli = { agy = "1.5.16", codex = "0.169.0", claude = "2.1.325" }
+tested_cli = { agy = "1.5.16", codex = "0.169.0", claude = "2.1.336" }
 
 [routing]
 tight_percent = 90

@@ -32,7 +32,7 @@ ADAPTER_POLICIES = {
     ),
     "claude-print": AdapterPolicy(
         user_configurable=True, requires_dispatch_scope=True, attended_approval_only=True,
-        template_verified=True, run_id_prefix="claude",
+        template_verified=True, run_id_prefix="claude", allows_delegate_implement=True,
     ),
     "openai-api": AdapterPolicy(
         user_configurable=True, requires_dispatch_scope=True, attended_approval_only=True,
