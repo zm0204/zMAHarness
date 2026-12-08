@@ -251,3 +251,5 @@
 !/mah/windows_streams.py
 !/mah/delegate_card.py
 !/tests/v2/test_delegate_card.py
+!/mah/audit.py
+!/tests/v2/test_audit.py

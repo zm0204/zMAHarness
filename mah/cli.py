@@ -126,6 +126,9 @@ def parser():
     cleanup = groups.add_parser("cleanup", help="列出（預設）或刪除過期的 Run 目錄與 Disposable Worktree")
     cleanup.add_argument("--older-than-days", type=int, help="預設為 privacy.retain_run_dirs_days")
     cleanup.add_argument("--apply", action="store_true", help="實際刪除；未指定時只列出，不寫入任何東西")
+    audit = groups.add_parser("audit", help="唯讀查詢派工時間軸與證據完整性")
+    audit.add_argument("run_id")
+    audit.add_argument("--json", action="store_true", help="輸出結構化稽核資料")
     models = groups.add_parser("models", help="列出模型目錄與帳號偵測結果（唯讀）")
     models.add_argument("--refresh", action="store_true", help="略過偵測快取重新查詢")
     models.add_argument("--all", dest="include_all", action="store_true", help="列出所有未分級模型 ID")
@@ -482,6 +485,15 @@ def main(argv=None):
             from .model_detect import models_report
 
             output(models_report(config, refresh=args.refresh, include_all=args.include_all))
+            return 0
+        if args.group == "audit":
+            from .audit import audit_run, format_audit
+
+            report = audit_run(config.database, args.run_id)
+            if args.json:
+                output(report)
+            else:
+                print(format_audit(report))
             return 0
         config.database.parent.mkdir(parents=True, exist_ok=True)
         ledger = GrantLedger(config.database, limits=config.ledger_limits)
