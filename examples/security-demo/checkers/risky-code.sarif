@@ -1,0 +1,46 @@
+{
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "demo-replay",
+          "version": "1.0",
+          "rules": [{ "id": "demo.unsafe-input" }]
+        }
+      },
+      "properties": {
+        "scan_id": "demo-placeholder",
+        "input_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+        "status": "complete",
+        "coverage": "diff",
+        "ruleset_sha256": "cc6fcf17c1310765f5c0ca7246bbe2662d6b7c0418e5bad397eec18ee6014509",
+        "errors": []
+      },
+      "results": [
+        {
+          "ruleId": "demo.unsafe-input",
+          "level": "error",
+          "message": { "text": "候選程式將輸入拼接進 shell 指令和檔案路徑。" },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": { "uri": "candidate.py" },
+                "region": { "startLine": 6 }
+              }
+            },
+            {
+              "physicalLocation": {
+                "artifactLocation": { "uri": "candidate.py" },
+                "region": { "startLine": 10 }
+              }
+            }
+          ],
+          "properties": {
+            "remediation": "使用固定的執行檔與參數陣列，並確認解析後的路徑位於允許的根目錄。"
+          }
+        }
+      ]
+    }
+  ]
+}

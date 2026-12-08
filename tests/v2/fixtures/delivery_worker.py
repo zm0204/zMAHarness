@@ -7,6 +7,20 @@ PLANS = {
     'toy-update': {'answer.txt': '42\n', 'created.txt': '新增\n', 'obsolete.txt': None},
     'partial': {'answer.txt': 'incomplete\n'},
     'no-change': {},
+    # Candidate text for the delivery gate. The Worker never imports or executes it.
+    'risky-code': {'candidate.py': '''import subprocess
+from pathlib import Path
+
+
+def read_with_shell(name):
+    return subprocess.run("echo " + name, shell=True)
+
+
+def choose_path(base, name):
+    return Path(base) / name
+'''},
+    # The prefix and suffix form an entirely synthetic credential in the candidate.
+    'leaked-secret': {'settings.txt': 'demo_key=sk-demo-' + '0' * 24 + '\n'},
 }
 
 
