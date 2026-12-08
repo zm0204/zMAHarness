@@ -76,7 +76,7 @@ class FakeAdapter:
         from . import delivery_artifact as artifact, delegate_workspace as dw
         from .process_identity import probe_process
         fixture = Path(__file__).resolve().parents[1] / 'tests/v2/fixtures/delivery_worker.py'
-        if edit_plan not in {'toy-update', 'partial', 'no-change'}:
+        if edit_plan not in {'toy-update', 'partial', 'no-change', 'risky-code', 'leaked-secret'}:
             raise LedgerError(2, '未知的具名編輯 fixture')
         grant = manager.ledger.get_grant(grant_id)
         scope = json.loads(grant['dispatch_scope_json'])
