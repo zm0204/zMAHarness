@@ -1,0 +1,185 @@
+"""Read-only Run history and live evidence checks."""
+from collections import Counter, defaultdict
+from contextlib import closing
+from hashlib import sha256
+import json
+
+from .db import connect_read_only
+from .delivery_artifact import SealedDelivery, verify_delivery
+from .delivery_ledger import DeliveryLedger, _events, project
+from .ledger import READ_ONLY_TEMPLATES, RUN_ID, LedgerError, valid_id
+from .run_manager import _read
+
+
+CAPTURE_LABELS = dict(boundary_attempts="越界嘗試", permission_denials="權限拒絕", tool_errors="工具錯誤")
+INTEGRITY_LABELS = dict(archive="封存", source="來源", result="唯讀結果")
+INTEGRITY_STATUS = dict(consistent="一致", corrupt="損毀", unchanged="未變", changed="已變動",
+                        skipped="因封存損毀略過", mismatch="不一致", missing="證據缺失",
+                        pending="尚無結果證據", unrecorded="結果雜湊尚未入帳", unreadable="無法讀取")
+
+
+def _delivery_description(kind, payload):
+    if kind == "check_finished":
+        result = payload["result"]
+        findings = Counter(f["severity"] for m in result["modules"] for f in m.get("findings", []))
+        summary = "、".join(f"{label} {findings[level]}" for level, label in
+                          zip(("critical", "high", "medium", "low", "info"), ("嚴重", "高", "中", "低", "資訊"))
+                          if findings[level])
+        category = f"（{result['category']}）" if result.get("category") else ""
+        return f"交付檢查完成，閘門 {result['verdict']}{category}，發現 {sum(findings.values())} 項" + (
+            f"（{summary}）" if summary else "")
+    if kind == "decision":
+        decision = "接受" if payload["decision"] == "accept" else "拒絕"
+        return f"{decision}交付（{payload['reason']}）"
+    if kind == "override":
+        return f"覆寫交付閘門，核准 {len(payload['finding_ids'])} 項發現（{payload['reason']}）"
+    if kind in {"invalidated", "discarded"}:
+        action = "標記交付失效" if kind == "invalidated" else "捨棄交付"
+        return f"{action}（{payload['reason']}）"
+    return {"sealed": "已封存交付", "check_started": "開始檢查交付", "verified": "主控已驗證交付"}[kind]
+
+
+def _timeline(card, grant, run_events, delivery_events):
+    rows = []
+
+    def entry(ts, actor, kind, message, *, from_state=None, to_state=None):
+        return dict(ts=ts, actor=actor, kind=kind, message=" ".join(message.splitlines()),
+                    from_state=from_state, to_state=to_state)
+
+    if card:
+        rows.append(entry(card["created_at"], "controller", "card_created",
+                          f"建立卡片 {card['card_id']}，目前狀態 {card['status']}"))
+    if grant:
+        rows.append(entry(grant["approved_at"], "user", "grant_approved",
+                          f"核准 Grant {grant['grant_id']}（{grant['approved_via']}），"
+                          f"目前已使用 {grant['used_dispatches']}/{grant['max_dispatches']} 次，狀態 {grant['status']}"))
+        rows.append(entry(grant["expires_at"], "mah", "grant_deadline", "Grant 的授權期限"))
+    linked = defaultdict(list)
+    for event in run_events:
+        detail = json.loads(event["detail_json"]) if event["detail_json"] else {}
+        previous, target = event["from_state"], event["to_state"]
+        message = f"派工狀態 {previous} → {target}" if previous else f"建立派工，狀態 {target}"
+        reason = detail.get("reason")
+        if detail.get("acceptance_to"):
+            message = f"更新驗收狀態為 {detail['acceptance_to']}"
+        if reason:
+            message += f"（{reason}）"
+        row = entry(event["ts"], event["actor"], "run_state", message, from_state=previous, to_state=target)
+        if "delivery_seq" in detail:
+            linked[detail["delivery_seq"]].append(row)
+        else:
+            rows.append(row)
+    # Delivery-triggered Run events can share the exact timestamp of their cause.
+    for event in delivery_events:
+        rows.append(entry(event["ts"], event["actor"], event["kind"],
+                          _delivery_description(event["kind"], event["payload"])))
+        rows.extend(linked.pop(event["seq"], ()))
+    for remaining in linked.values():
+        rows.extend(remaining)
+    return sorted(rows, key=lambda row: row["ts"])
+
+
+def _delivery_integrity(sealed):
+    try:
+        verify_delivery(sealed)
+    except (LedgerError, OSError, ValueError):
+        return "corrupt", "skipped"
+    try:
+        DeliveryLedger._source_binding(sealed)
+    except (LedgerError, OSError, ValueError):
+        return "consistent", "changed"
+    return "consistent", "unchanged"
+
+
+def _result_integrity(directory, run):
+    expected = run["result_sha256"]
+    done, result = directory / "DONE", directory / "result.json"
+    if not done.exists() and not result.exists() and expected is None:
+        return "pending"
+    try:
+        if not directory.is_dir() or not done.exists() or not result.exists():
+            return "missing"
+        if directory.resolve() != directory or not done.is_file() or not result.is_file():
+            return "unreadable"
+        marker = json.loads(_read(done))
+        actual = sha256(_read(result)).hexdigest()
+    except (OSError, ValueError):
+        return "unreadable"
+    if (not isinstance(marker, dict) or marker.get("run_id") != run["run_id"]
+            or marker.get("result_sha256") != actual or expected not in (None, actual)):
+        return "mismatch"
+    return "consistent" if expected else "unrecorded"
+
+
+def _capture_counts(directory):
+    path = directory / "capture.json"
+    try:
+        if directory.resolve() != directory or not path.is_file():
+            return None
+        capture = json.loads(_read(path))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(capture, dict):
+        return None
+    counts = {key: capture.get(key) if type(capture.get(key)) is int and capture[key] >= 0 else None
+              for key in CAPTURE_LABELS}
+    return counts if any(value is not None for value in counts.values()) else None
+
+
+def audit_run(database, run_id):
+    if not database.is_file():
+        raise LedgerError(2, "找不到帳本")
+    with closing(connect_read_only(database)) as db:
+        db.execute("BEGIN")
+        schema = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta'").fetchone()
+        version = schema and db.execute("SELECT value FROM schema_meta WHERE key='ledger_schema_version'").fetchone()
+        if not version or version[0] != "4":
+            raise LedgerError(2, "帳本需要升級，請先用一般指令升級")
+        run = db.execute("SELECT run_id, parent_run_id, template, adapter, state, state_reason, acceptance_status, "
+                         "result_sha256, grant_id FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        if run is None or not valid_id(RUN_ID, run_id):
+            raise LedgerError(2, f"找不到 Run {run_id}")
+        run = dict(run)
+        grant = db.execute("SELECT grant_id, card_id, status, approved_at, approved_via, used_dispatches, "
+                           "max_dispatches, expires_at FROM grants WHERE grant_id=?", (run["grant_id"],)).fetchone()
+        card = grant and db.execute("SELECT card_id, created_at, status FROM cards WHERE card_id=?",
+                                    (grant["card_id"],)).fetchone()
+        run_events = list(db.execute("SELECT ts, actor, from_state, to_state, detail_json FROM run_events "
+                                     "WHERE run_id=? ORDER BY id", (run_id,)))
+        delivery = db.execute("SELECT delivery_id, receipt_sha256 FROM deliveries WHERE run_id=?", (run_id,)).fetchone()
+        events = _events(db, delivery["delivery_id"]) if delivery else []
+
+    directory = database.parent.resolve() / "runs" / run_id
+    integrity = dict(archive=None, source=None, result=None)
+    if delivery:
+        projection = project(events)
+        delivery = dict(delivery) | {key: projection[key] for key in ("validity", "gate", "accepted")}
+        sealed = SealedDelivery(run_id, directory / "delivery" / run_id, delivery["receipt_sha256"])
+        integrity["archive"], integrity["source"] = _delivery_integrity(sealed)
+    elif run["template"] in READ_ONLY_TEMPLATES:
+        integrity["result"] = _result_integrity(directory, run)
+    return dict(run=run, card=dict(card) if card else None, grant=dict(grant) if grant else None, delivery=delivery,
+                timeline=_timeline(card, grant, run_events, events), integrity=integrity,
+                capture_counts=_capture_counts(directory))
+
+
+def format_audit(report):
+    run, delivery = report["run"], report["delivery"]
+    worker = "合成 Worker" if run["adapter"] == "fake" else run["adapter"]
+    lines = [f"派工 {run['run_id']}（{worker}／{run['template']}）",
+             f"帳本紀錄的狀態：派工 {run['state']}，驗收 {run['acceptance_status']}"]
+    if run["state_reason"]:
+        lines[-1] += f"（派工原因 {run['state_reason']}）"
+    if run["parent_run_id"]:
+        lines.append(f"上游派工：{run['parent_run_id']}")
+    if delivery:
+        lines.append(f"  交付有效性 {delivery['validity']}，閘門 {delivery['gate'].upper()}，決定 {delivery['accepted']}")
+    checks = [f"{INTEGRITY_LABELS[key]}{INTEGRITY_STATUS[value]}" for key, value in report["integrity"].items()
+              if value is not None]
+    lines.append("本次即時檢查：" + ("，".join(checks) if checks else "尚無可檢查的封存或唯讀結果"))
+    if report["capture_counts"]:
+        lines.append("Worker 擷取紀錄：" + "，".join(f"{CAPTURE_LABELS[key]} {value} 次"
+                     for key, value in report["capture_counts"].items() if value is not None))
+    lines.append("時間軸")
+    lines.extend(f"{row['ts']}  {row['actor']}  {row['message']}" for row in report["timeline"])
+    return "\n".join(lines)

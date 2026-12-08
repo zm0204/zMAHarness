@@ -127,6 +127,12 @@ Worker 只有 `Read` 與 `Edit` 工具，不能執行指令，只能在可拋棄
 
 實機驗收使用 Windows 上的 Claude Code CLI `2.1.336`（`sonnet`、effort `low`）。寫入派工允許同一 minor 版本（`2.1.x`）內的更新，minor 或 major 版本一旦變更即拒絕。實機驗收過的負例涵蓋工作區外路徑（含 UNC、裝置路徑、8.3 短名、junction／symlink）的讀寫、存取來源 repo 的 `.git`、替代資料流（ADS）、提示注入、父程序 API 金鑰不外流、中斷、高風險 finding 被安全閘門擋下，以及主控拒絕交付。逾時只有自動化測試覆蓋。Linux 目前只有自動化測試覆蓋，尚未實機驗收。
 
+### 派工稽核
+
+`mah audit <run_id>` 依時間列出卡片、Grant、Run 狀態與交付事件，每列顯示時間與執行者。加入 `--json` 可取得結構化資料。若擷取紀錄含有越界、拒絕或工具錯誤計數，輸出也會顯示。
+
+稽核以唯讀方式開啟帳本。帳本紀錄的交付有效性、閘門與決定會和本次即時檢查分開顯示。即時檢查比對交付封存與來源，或核對唯讀派工的 `result.json`、`DONE` 與帳本中的結果雜湊。完整性異常只會顯示在輸出中，結束碼仍為 `0`，也不會新增事件或改變狀態。帳本不存在、需要升級，或找不到指定 Run 時，結束碼為 `2`。
+
 ### codex-exec
 
 `codex-exec`（[`codex_exec.py`](../mah/adapters/codex_exec.py)）只啟動原生 `codex.exe`，**只支援 Context-Bundle**。`-s read-only` 無法把讀取範圍綁在 Disposable Worktree 內。
