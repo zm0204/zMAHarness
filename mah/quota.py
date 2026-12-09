@@ -26,11 +26,10 @@ from .model_detect import (
     update_routing_cache,
     write_routing_cache,
 )
+from .worker_failure import AGY_MAX_COOLDOWN, AGY_STDERR_MAX_BYTES, _agy_429
 
 QUOTA_TIMEOUT_SECONDS = 10
 STALE_SNAPSHOT_MAX_AGE = timedelta(hours=24)
-AGY_MAX_COOLDOWN = timedelta(days=8)
-AGY_STDERR_MAX_BYTES = 65536
 FUTURE_SKEW_TOLERANCE = timedelta(minutes=5)
 
 # Verified in PowerShell (D12): --no-session-persistence keeps local_command="usage", num_turns=0, total_cost_usd=0.
@@ -44,11 +43,6 @@ MONTHS = {
     "Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
     "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12,
 }
-
-AGY_ERROR_LINE_RE = re.compile(r"^AGY_ERROR:\s*(\{.*\})\s*$")
-AGY_429_FALLBACK_RE = re.compile(r"RESOURCE_EXHAUSTED\s*\(code 429\)")
-AGY_RESETS_IN_RE = re.compile(r"Resets in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?")
-
 
 @dataclass(frozen=True)
 class QuotaWindow:
@@ -420,44 +414,8 @@ def query_claude_quota(executable, *, cwd=None, timeout=QUOTA_TIMEOUT_SECONDS, n
 
 def _parse_agy_429_cooldown(stderr_text, finished_at, *, unknown_minutes):
     """Return cooldown_until datetime if stderr indicates agy 429 / RESOURCE_EXHAUSTED, else None."""
-    is_429 = False
-    search_targets = []
-    for line in stderr_text.splitlines():
-        match = AGY_ERROR_LINE_RE.match(line.strip())
-        if match:
-            try:
-                payload = json.loads(match.group(1))
-            except ValueError:
-                payload = None
-            if isinstance(payload, dict) and (
-                payload.get("error_code") == 429 or payload.get("status") == "RESOURCE_EXHAUSTED"
-            ):
-                is_429 = True
-                short = payload.get("short_error")
-                if isinstance(short, str) and short:
-                    search_targets.append(short)
-                break
-    if not is_429:
-        if AGY_429_FALLBACK_RE.search(stderr_text):
-            is_429 = True
-        else:
-            return None
-
-    search_targets.append(stderr_text)
-    delta = None
-    for target in search_targets:
-        match = AGY_RESETS_IN_RE.search(target)
-        if match and any(group is not None for group in match.groups()):
-            hours = int(match.group(1) or 0)
-            minutes = int(match.group(2) or 0)
-            seconds = int(match.group(3) or 0)
-            delta = timedelta(hours=hours, minutes=minutes, seconds=seconds)
-            if delta > AGY_MAX_COOLDOWN:
-                delta = AGY_MAX_COOLDOWN
-            break
-    if delta is None:
-        delta = timedelta(minutes=unknown_minutes)
-    return finished_at + delta
+    match = _agy_429(stderr_text, finished_at, unknown_minutes=unknown_minutes, legacy=True)
+    return match[2] if match is not None else None
 
 
 def derive_agy_cooldowns(config, catalog, *, now=None):
