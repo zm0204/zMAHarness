@@ -20,7 +20,7 @@ from mah.route import route
 
 class DelegateRouteTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory(prefix="mah-delegate-route-")))
+        self.root = Path(self.enterContext(TemporaryDirectory(prefix="mah-delegate-route-"))).resolve()
         self.repo = self.root / "source"
         self.repo.mkdir()
         self.claude = self.root / "claude.exe"
