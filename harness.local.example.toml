@@ -36,7 +36,7 @@ max_result_summary_chars = 2000
 review = { adapter = "agy-print", model = "gemini-4-hydrogen-low", effort = "low" }
 second_opinion = { adapter = "agy-print", model = "gemini-4-hydrogen-low", effort = "low" }
 research = { adapter = "agy-print", model = "gemini-4-hydrogen-low", effort = "low" }
-delegate_implement = { adapter = "codex-exec", effort = "medium" }
+delegate_implement = { adapter = "claude-print", model = "sonnet", effort = "low" }
 
 [triggers]
 t1_failed_fix_rounds = 2

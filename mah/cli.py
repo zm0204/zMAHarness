@@ -135,7 +135,8 @@ def parser():
     models.add_argument("--config", type=Path, default=argparse.SUPPRESS, help="本機 TOML 設定檔")
     route_cmd = groups.add_parser("route", help="出卡前可行性檢查、偵測、額度查詢與選模（唯讀）")
     route_cmd.add_argument("--repo", type=Path, required=True)
-    route_cmd.add_argument("--task", choices=("review", "second_opinion", "research"), required=True)
+    route_cmd.add_argument("--task", choices=("review", "second_opinion", "research", "delegate_implement"),
+                           required=True)
     route_cmd.add_argument("--level", choices=("light", "standard", "deep"), required=True)
     route_cmd.add_argument("--mode", choices=("bundle", "worktree"), required=True)
     route_cmd.add_argument("--controller", choices=("gpt", "codex", "claude", "gemini", "other"), required=True)

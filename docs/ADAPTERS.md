@@ -121,7 +121,8 @@ Worker 的輸出只留在 `<prefix>.stdout.pending`、`<prefix>.stderr.pending`�
 
 ### claude-print 委派實作
 
-只有使用者明確要求委派實作（T5）時，主控才會用 `mah delegate prepare` 出卡。每次派工都需要使用者同意。`mah route` 仍不會推薦委派實作，T4 留待下一階段啟用。
+只有使用者明確要求委派實作（T5）時，主控才會用 `mah delegate prepare` 出卡。每次派工都需要使用者同意。
+`mah route --task delegate_implement --mode worktree` 以唯讀方式檢查 `directory-v1` 路線。目錄候選、手打與預設回退都須通過 registry 寫入能力、啟用狀態、原生 CLI 與 `tested_cli` 的 major.minor 檢查及訂閱登入檢查，測試用的 `fake` 一律排除。
 
 Worker 只有 `Read` 與 `Edit` 工具，不能執行指令，只能在可拋棄的工作區修改。交付須通過安全閘門與主控驗收，絕不自動合併。
 
