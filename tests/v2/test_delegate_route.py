@@ -1,0 +1,226 @@
+from contextlib import redirect_stdout
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from io import StringIO
+import json
+from pathlib import Path
+from subprocess import CompletedProcess
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from mah import cli
+from mah.catalog import PickSpec, load_repo_catalog
+from mah.config import load_config
+from mah.ledger import GrantLedger
+from mah.model_detect import cache_path, write_routing_cache
+from mah.route import route
+
+
+class DelegateRouteTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory(prefix="mah-delegate-route-")))
+        self.repo = self.root / "source"
+        self.repo.mkdir()
+        self.claude = self.root / "claude.exe"
+        self.claude.write_bytes(b"test only")
+        self.config = self.root / "harness.local.toml"
+        self.configure()
+        self.catalog = load_repo_catalog()
+        major, minor, build = self.catalog.tested_cli["claude"].split(".")
+        self.version = f"{major}.{minor}.{int(build) + 1}"
+        self.wrong_minor = f"{major}.{int(minor) + 1}.{build}"
+        self.now = datetime(2026, 12, 9, 1, tzinfo=UTC)
+        self.logged_in = True
+        self.probes = []
+        self.traps = dict(network=0, real_cli=0)
+        self.addCleanup(self.assertEqual, self.traps, dict(network=0, real_cli=0))
+
+        def network(*args, **kwargs):
+            self.traps["network"] += 1
+            raise AssertionError("unexpected network")
+
+        def real_cli(*args, **kwargs):
+            self.traps["real_cli"] += 1
+            raise AssertionError("unexpected real CLI")
+
+        for name in ("socket.socket.connect", "socket.socket.connect_ex", "socket.create_connection",
+                     "mah.route.get_quota_states"):
+            self.enterContext(patch(name, side_effect=network))
+        self.enterContext(patch("subprocess.Popen", side_effect=real_cli))
+        self.enterContext(patch("mah.preflight.git_toplevel", return_value=(str(self.repo), None)))
+        self.enterContext(patch("mah.adapters.claude_print.claude_environment", return_value={}))
+        self.enterContext(patch("mah.adapters.claude_print.run_contained", side_effect=self.version_status))
+        self.enterContext(patch("mah.login_status._status", side_effect=self.auth_status))
+
+    def configure(self, enabled=("claude-print", "agy-print", "codex-exec", "gui-terra"), defaults=""):
+        self.config.write_text(
+            '[paths]\nstate_dir = "state"\n[adapters]\n'
+            f'enabled = {json.dumps(list(enabled))}\nclaude_command = {json.dumps(self.claude.as_posix())}\n'
+            + defaults, encoding="utf-8",
+        )
+
+    def version_status(self, argv, **kwargs):
+        self.assertEqual(argv, [self.claude, "--version"])
+        self.probes.append("version")
+        return CompletedProcess(argv, 0, stdout=f"{self.version} (Claude Code)\n".encode())
+
+    def auth_status(self, argv, environment):
+        self.assertEqual(argv, [self.claude, "auth", "status", "--json"])
+        self.probes.append("auth")
+        receipt = dict(loggedIn=self.logged_in, authMethod="claude.ai", apiProvider="firstParty")
+        return CompletedProcess(argv, 0, stdout=json.dumps(receipt).encode())
+
+    def run_route(self, **kwargs):
+        options = dict(task="delegate_implement", level="standard", mode="worktree",
+                       controller="codex", config_path=self.config, now=self.now)
+        return route(self.repo, **(options | kwargs))
+
+    def run_cli(self, controller):
+        out = StringIO()
+        with redirect_stdout(out):
+            code = cli.main([
+                "route", "--repo", str(self.repo), "--config", str(self.config), "--task", "delegate_implement",
+                "--level", "standard", "--mode", "worktree", "--controller", controller,
+            ])
+        return code, json.loads(out.getvalue())
+
+    def recommended(self, result):
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["card"])
+        target = result["recommended"]
+        self.assertEqual((target["adapter"], target["model"], target["effort"]), ("claude-print", "sonnet", "low"))
+        self.assertEqual(result["template"], "delegate-implement")
+        self.assertEqual(result["workspace_format"], "directory-v1")
+        self.assertIsNone(result["alternate"])
+
+    def refused(self, result, reason):
+        self.assertFalse(result["ok"], result)
+        self.assertFalse(result["card"])
+        self.assertIsNone(result["recommended"])
+        self.assertIsNone(result["alternate"])
+        self.assertIn(reason, "\n".join(result["reasons"]))
+
+    def exhausted_snapshot(self):
+        cached = cache_path(load_config(self.config))
+        self.assertTrue(write_routing_cache(cached, {"quota": {"claude": {
+            "fetched_at": self.now.isoformat(), "state": "ok", "windows": [{
+                "name": "session", "used_percent": 100,
+                "resets_at": (self.now + timedelta(hours=1)).isoformat(),
+            }],
+        }}}))
+
+    def test_native_version_and_login_for_every_level(self):
+        for level in ("light", "standard", "deep"):
+            with self.subTest(level=level):
+                cell = self.catalog.find_cell("delegate_implement", level)
+                self.assertEqual(cell.picks, (PickSpec("claude-sonnet", "low"),))
+                result = self.run_route(level=level, verbose=True)
+                self.recommended(result)
+                self.assertIsNone(result["fallback"])
+                self.assertTrue(any(row["adapter"] == "agy-print" and "此 Worker 無法寫入" in row["reason"]
+                                    for row in result["skipped"]))
+        self.assertEqual(self.probes, ["version", "auth"] * 3)
+
+    def test_claude_controller_is_refused_even_if_pool_is_exhausted(self):
+        for exhausted in (False, True):
+            with self.subTest(exhausted=exhausted):
+                if exhausted:
+                    self.exhausted_snapshot()
+                result = self.run_route(controller="claude")
+                self.refused(result, "同家族、同額度池，不省主控額度，也沒有異質視角")
+                self.refused(result, "使用者明確要求交給 Claude 實作時，主控可以改用 mah delegate prepare")
+        self.refused(self.run_route(refresh=True), "額度已用完")
+
+    def test_disabled_missing_executable_and_minor_mismatch(self):
+        self.configure(enabled=("agy-print", "codex-exec"))
+        self.refused(self.run_route(), "claude-print 未在本機設定啟用")
+        self.configure()
+        self.claude.unlink()
+        self.refused(self.run_route(), "找不到 claude 的原生執行檔")
+        self.assertEqual(self.probes, [])
+        self.claude.write_bytes(b"test only")
+        self.version = self.wrong_minor
+        self.refused(self.run_route(), "需重新驗證寫入設定")
+        self.refused(self.run_route(override="sonnet"), "需重新驗證寫入設定")
+        self.assertEqual(self.probes, ["version", "version"])
+
+    def test_subscription_required_and_bundle_refused_without_probes(self):
+        self.refused(self.run_route(mode="bundle", override="sonnet"), "不支援 bundle")
+        self.assertEqual(self.probes, [])
+        self.logged_in = False
+        self.refused(self.run_route(), "尚未登入")
+
+    def test_missing_exact_cell_and_only_fake(self):
+        cells = tuple(c for c in self.catalog.cells if (c.task, c.level) != ("delegate_implement", "standard"))
+        with patch("mah.route.load_catalog", return_value=(replace(self.catalog, cells=cells), [])):
+            self.refused(self.run_route(), "目錄缺少 delegate_implement.standard")
+        sonnet = self.catalog.model_by_key("claude-sonnet")
+        fake = replace(sonnet, routes=(replace(sonnet.routes[0], adapter="fake"),))
+        catalog = replace(self.catalog, models=(fake,))
+        with patch("mah.route.load_catalog", return_value=(catalog, [])):
+            self.refused(self.run_route(), "fake 沒有正式寫入路線")
+        self.assertEqual(self.probes, [])
+
+    def test_missing_or_damaged_catalog_checks_legacy_default(self):
+        missing = self.root / "missing.toml"
+        broken = self.root / "broken.toml"
+        broken.write_text("[broken", encoding="utf-8")
+        for path in (missing, broken):
+            with self.subTest(path=path.name):
+                result = self.run_route(repo_catalog_path=path)
+                self.recommended(result)
+                self.assertEqual(result["fallback"], "defaults")
+                self.assertTrue(result["warnings"])
+                self.refused(self.run_route(repo_catalog_path=path, override="sonnet"), "無法確認手打模型")
+                with patch("mah.catalog.REPO_CATALOG_PATH", path):
+                    result = self.run_route()
+                    self.refused(result, "無法讀取 tested_cli")
+                    self.assertEqual(result["fallback"], "defaults")
+        self.configure(defaults='[defaults]\ndelegate_implement = { adapter = "codex-exec", effort = "medium" }\n')
+        self.assertEqual(load_config(self.config).values["defaults"]["delegate_implement"]["model"], "")
+        old_config = self.config.read_bytes()
+        result = self.run_route(repo_catalog_path=broken)
+        self.refused(result, "此 Worker 無法寫入：codex-exec")
+        self.assertEqual(result["fallback"], "defaults")
+        self.assertEqual(self.config.read_bytes(), old_config)
+
+    def test_override_rejects_non_writable_routes_and_unknown_models(self):
+        for model, adapter in (
+            ("claude-sonnet-5-5-low", None), ("sonnet", "agy-print"), ("gpt-6.2-sol", None),
+            ("gemini-pro-orchestrator", None), ("unclassified", "claude-print"),
+            ("sonnet", "openai-api"), ("sonnet", "gui-terra"),
+        ):
+            with self.subTest(model=model, adapter=adapter):
+                self.refused(self.run_route(override=model, adapter=adapter), "此 Worker 無法寫入")
+        self.assertEqual(self.probes, [])
+        self.recommended(self.run_route(override="sonnet", effort="low"))
+        self.refused(self.run_route(override="sonnet", controller="claude"), "同家族、同額度池")
+
+    def test_alternate_omitted_even_with_custom_picks(self):
+        picks = (PickSpec("claude-sonnet", "low", option3=(PickSpec("claude-opus", "low"),)),)
+        cells = tuple(replace(c, picks=picks) if c.task == "delegate_implement" else c for c in self.catalog.cells)
+        with patch("mah.route.load_catalog", return_value=(replace(self.catalog, cells=cells), [])):
+            self.recommended(self.run_route())
+
+    def test_cli_read_only_with_and_without_existing_state(self):
+        config = load_config(self.config)
+        state = config.database.parent
+        self.assertFalse(state.exists())
+        code, result = self.run_cli("codex")
+        self.assertEqual(code, 0)
+        self.recommended(result)
+        self.assertFalse(state.exists())
+
+        state.mkdir()
+        GrantLedger(config.database)
+        before = {p.relative_to(state): sha256(p.read_bytes()).hexdigest() for p in state.rglob("*") if p.is_file()}
+        self.assertIn(Path("ledger.sqlite3"), before)
+        code, result = self.run_cli("claude")
+        self.assertEqual(code, 30)
+        self.refused(result, "同家族、同額度池")
+        self.recommended(self.run_route(refresh=True))
+        self.assertEqual(before, {p.relative_to(state): sha256(p.read_bytes()).hexdigest()
+                                  for p in state.rglob("*") if p.is_file()})
+        self.assertFalse(config.values["paths"]["worktree_root"].exists())
