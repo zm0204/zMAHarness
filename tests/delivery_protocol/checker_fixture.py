@@ -68,7 +68,10 @@ def main():
     if args.mode == "link":
         if os.name == "nt":
             import _winapi
-            _winapi.CreateJunction(str(args.report.parent), str(args.output))
+            # CreateJunction creates a plain directory before setting its reparse point.
+            staging = args.output.with_suffix(".junction")
+            _winapi.CreateJunction(str(args.report.parent), str(staging))
+            os.rename(staging, args.output)
         else:
             args.output.symlink_to(args.report)
         return 0
