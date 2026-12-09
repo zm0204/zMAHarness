@@ -407,7 +407,8 @@ class CliTests(unittest.TestCase):
         for template in ("review", "second_opinion", "research"):
             self.assertEqual(values["defaults"][template],
                              {"adapter": "agy-print", "model": "gemini-4-hydrogen-low", "effort": "low"})
-        self.assertEqual(values["defaults"]["delegate_implement"]["adapter"], "codex-exec")
+        self.assertEqual(values["defaults"]["delegate_implement"],
+                         {"adapter": "claude-print", "model": "sonnet", "effort": "low"})
         self.assertFalse(missing_config.exists())
 
     def test_switching_default_adapter_does_not_inherit_a_gemini_model(self):
