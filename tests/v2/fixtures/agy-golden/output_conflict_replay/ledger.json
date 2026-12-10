@@ -80,7 +80,7 @@
   },
   {
    "actor": "mah",
-   "detail_json": "{\"agy_capture_sha256\":\"f478caa9dee33f17218a872c6589ca9f95f3cb3fbff66024129975427c4bf95f\",\"reason\":\"structured_output_conflict\",\"refund\":false}",
+   "detail_json": "{\"agy_capture_sha256\":\"f478caa9dee33f17218a872c6589ca9f95f3cb3fbff66024129975427c4bf95f\",\"reason\":\"structured_output_conflict\",\"refund\":false,\"worker_failure_checked\":true}",
    "from_state": "COLLECTING",
    "id": 6,
    "run_id": "smoke-00000000000000000000000000000000",
