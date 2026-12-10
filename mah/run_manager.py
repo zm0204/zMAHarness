@@ -2,10 +2,13 @@
 from contextlib import closing
 from dataclasses import asdict
 from datetime import datetime
+from errno import EACCES, ENOENT, ENOEXEC
 from hashlib import sha256
 import json
 from os import getpid
+from os.path import lexists
 from pathlib import Path
+from stat import S_ISREG
 from subprocess import TimeoutExpired
 
 from .adapters.registry import policy_for
@@ -49,6 +52,19 @@ def _publish(path, content):
 
 def _bytes(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False).encode("utf-8")
+
+
+def _definite_spawn_error(errno, winerror):
+    return ((type(errno) is int and errno in (ENOENT, EACCES, ENOEXEC))
+            or (type(winerror) is int and winerror in (2, 3, 5, 193)))
+
+
+def _write_tree_is_empty(marker):
+    try:
+        info = marker.lstat()
+    except OSError:
+        return False
+    return S_ISREG(info.st_mode) and info.st_size == 0
 
 
 def check_write_task(task, max_bytes):
@@ -360,12 +376,37 @@ class RunManager:
             if termination != "exited":
                 state = {"timeout": "TIMED_OUT", "interrupted": "FAILED"}.get(termination, "SUBMISSION_UNKNOWN")
                 self._change(db, run, state, reason=termination, exit_code=exit_code)
+            elif failure is not None:
+                self._change(db, run, "FAILED", reason=failure, exit_code=exit_code)
             else:
-                run = self._change(db, run, "COLLECTING", reason="process_exited", exit_code=exit_code)
-                if failure is not None:
-                    self._change(db, run, "FAILED", reason=failure)
+                self._change(db, run, "COLLECTING", reason="process_exited", exit_code=exit_code)
 
-    def mark_running(self, run_id, *, pid=None, conversation_id=None):
+    def record_write_not_started(self, run_id, invocation, error):
+        with transaction(self.database) as db:
+            run = self._run(db, run_id)
+            if (run["template"] != "delegate-implement" or run["state"] != "LAUNCHING"
+                    or run["pid"] is not None or not _definite_spawn_error(**error)):
+                raise LedgerError(20, "A claimed launch with a definite spawn error is required")
+            directory = self._directory(run_id)
+            if (db.execute("SELECT 1 FROM deliveries WHERE run_id=?", (run_id,)).fetchone()
+                    or lexists(directory / "delivery" / run_id)
+                    or lexists(directory / ".pending" / ("delivery-" + run_id) / "SEALED")
+                    or _read(directory / "invocation.json") != invocation):
+                raise LedgerError(20, "Spawn failure conflicts with the Run evidence")
+            receipt = _bytes(dict(run_id=run_id, invocation_sha256=sha256(invocation).hexdigest(),
+                                  termination="not_started", **error))
+            _publish(directory / "termination.receipt.json", receipt)
+            self._change(db, run, "FAILED", reason="process_not_started",
+                         evidence={"termination_receipt_sha256": sha256(receipt).hexdigest()})
+
+    def mark_write_submission_unknown(self, run_id):
+        with transaction(self.database) as db:
+            run = self._run(db, run_id)
+            if run["state"] in {"LAUNCHING", "RUNNING"}:
+                run = self._change(db, run, "SUBMISSION_UNKNOWN", reason="process_observation_unsealed")
+            return run["state"]
+
+    def mark_running(self, run_id, *, pid=None, conversation_id=None, write_containment=None):
         if conversation_id is not None and not valid_id(TARGET_ID, conversation_id):
             raise LedgerError(2, "Invalid conversation ID")
         if pid is None and conversation_id is None:
@@ -375,9 +416,26 @@ class RunManager:
             if run["state"] != "LAUNCHING":
                 raise LedgerError(20, "Launch receipt requires LAUNCHING")
             process = self._process(pid) if pid is not None else None
+            evidence = {"process": process, "conversation_id": conversation_id}
+            if write_containment is not None:
+                if (run["template"] != "delegate-implement" or process is None
+                        or write_containment not in {"windows-job", "linux-subreaper"}):
+                    raise LedgerError(20, "Invalid write launcher containment")
+                evidence["write_launch"] = dict(containment=write_containment, stage="waiting")
             self._change(db, run, "RUNNING", pid=pid, conversation_id=conversation_id,
-                         evidence={"process": process, "conversation_id": conversation_id})
+                         evidence=evidence)
             return process
+
+    def mark_write_releasing(self, run_id, process):
+        with transaction(self.database) as db:
+            run = self._run(db, run_id)
+            detail = self._last_event_detail(db, run, "RUNNING")
+            launch = detail.get("write_launch", {})
+            if (run["state"] != "RUNNING" or launch.get("stage") != "waiting"
+                    or detail.get("process") != process):
+                raise LedgerError(20, "Release requires the recorded waiting launcher")
+            event(db, run_id, timestamp(self.ledger.clock()), "RUNNING", "RUNNING",
+                  dict(process=process, write_launch=launch | {"stage": "release_pending"}), actor="adapter")
 
     def _process(self, pid):
         if type(pid) is not int or not 0 < pid <= 0xFFFFFFFF:
@@ -479,18 +537,64 @@ class RunManager:
         except (ValueError, OSError):
             return "unreadable", None, None
 
-    def _last_process(self, db, run, state):
+    @staticmethod
+    def _last_event_detail(db, run, state):
         event = db.execute(
             "SELECT detail_json FROM run_events WHERE run_id = ? AND to_state = ? ORDER BY id DESC LIMIT 1",
             (run["run_id"], state),
         ).fetchone()
-        evidence = json.loads(event["detail_json"] or "{}").get("process") if event else None
+        return json.loads(event["detail_json"] or "{}") if event else {}
+
+    def _last_process(self, db, run, state):
+        evidence = self._last_event_detail(db, run, state).get("process")
         if evidence is None:
             return "missing", None
-        status, identity = self.process_probe(evidence["pid"])
-        if status == "alive" and identity != evidence["identity"]:
-            status = "reused" if identity else "unknown"
+        if (not isinstance(evidence, dict) or type(evidence.get("pid")) is not int
+                or not 0 < evidence["pid"] <= 0xFFFFFFFF or not isinstance(evidence.get("identity"), str)
+                or not evidence["identity"].strip()):
+            return "unknown", evidence
+        try:
+            status, identity = self.process_probe(evidence["pid"])
+        except OSError:
+            return "unknown", evidence
+        if identity and identity != evidence["identity"]:
+            status = "reused"
+        elif status == "alive" and not identity:
+            status = "unknown"
         return status, evidence
+
+    def write_launch_end_evidence(self, db, run):
+        """Evaluate a delegate's launch evidence while the caller holds the writer transaction."""
+        run_id = run["run_id"]
+        status, process = self._last_process(db, run, "RUNNING")
+        if status == "missing" and run["pid"] is None:
+            directory = self._directory(run_id)
+            try:
+                raw = _read(directory / "termination.receipt.json")
+                receipt = json.loads(raw)
+                invocation = _read(directory / "invocation.json")
+                error = {key: receipt[key] for key in ("errno", "winerror")}
+                if (_definite_spawn_error(**error) and raw == _bytes(dict(run_id=run_id,
+                        invocation_sha256=sha256(invocation).hexdigest(), termination="not_started", **error))):
+                    return {"termination_receipt_sha256": sha256(raw).hexdigest()}
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        if status == "missing":
+            raise LedgerError(20, "缺少 launcher 建立身分，主控程序消失無法證明 launcher 已結束")
+        if status != "gone":
+            raise LedgerError(20, "啟動程序仍存在或無法確認已結束，不能標記失敗")
+        launch = self._last_event_detail(db, run, "RUNNING").get("write_launch", {})
+        stage, containment = launch.get("stage"), launch.get("containment")
+        if stage == "waiting" and containment in {"windows-job", "linux-subreaper"}:
+            return {"process": process, "write_launch": launch}
+        if stage == "release_pending":
+            if containment == "windows-job":
+                owner_status, owner = self._last_process(db, run, "LAUNCHING")
+                if owner_status == "gone":
+                    return {"process": process, "write_launch": launch, "job_owner": owner}
+            if containment == "linux-subreaper" and _write_tree_is_empty(self._directory(run_id) / "tree-empty"):
+                return {"process": process, "write_launch": launch, "tree_empty": True}
+        raise LedgerError(20, "無法確認放行狀態或整棵程序樹已結束，請保留 Run 待處置")
 
     def recoverable_process(self, run_id):
         """Read-only check for the .pending recovery (spec 2b): (run, recorded Worker) when the Run is RUNNING
