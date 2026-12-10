@@ -11,6 +11,7 @@ from .adapters.api_providers import (
 from .catalog import (
     EFFORT_RANK,
     Catalog,
+    CatalogError,
     PickSpec,
     adapter_efforts,
     effective_efforts,
@@ -18,19 +19,27 @@ from .catalog import (
     load_catalog,
     local_catalog_path,
 )
-from .config import adapter_enabled
-from .ledger import EFFORT_LEVELS, TARGET_ID, LedgerError, valid_id
+from .config import DEFAULTS, adapter_enabled
+from .executable_path import refuse_inside_roots
+from .ledger import DELEGATE_TEMPLATE, EFFORT_LEVELS, TARGET_ID, LedgerError, valid_id
+from .login_status import login_reasons
 from .model_detect import (
     OVERALL_TIMEOUT_SECONDS,
     PARTIAL_TIMEOUT_WARNING,
     DetectionRecord,
     cached_cli_version_warnings,
     detect_adapters,
+    query_cwd,
 )
 from .preflight import INVALID_MODEL_ID, AdapterCheckReport, adapter_checks, common_checks
 from .quota import QuotaState, cached_quota_fallback, get_quota_states
 
 CONTROLLER_FAMILIES = {"gpt": "gpt", "codex": "gpt", "claude": "claude", "gemini": "gemini", "other": None}
+DELEGATE_TASK = "delegate_implement"
+DELEGATE_SAME_FAMILY = (
+    "主控與 Worker 同家族、同額度池，不省主控額度，也沒有異質視角。"
+    "使用者明確要求交給 Claude 實作時，主控可以改用 mah delegate prepare。"
+)
 POOL_LABELS = {
     "agy:gemini": "Gemini",
     "agy:claude": "agy Claude",
@@ -302,6 +311,51 @@ def _passes_static(candidate, *, config, mode, excluded_family, max_effort, skip
     return True
 
 
+def _delegate_capability(common, adapter):
+    """Check the existing write profile and native CLI without creating a snapshot or Run."""
+    config = common.config
+    if not registry.policy_for(adapter).allows_delegate_implement or adapter == "fake":
+        return (f"此 Worker 無法寫入：{adapter} 沒有正式寫入路線",)
+    if not adapter_enabled(config, adapter):
+        return (f"{adapter} 未在本機設定啟用（adapters.enabled）",)
+    worker = registry.create_adapter(adapter, None, config)
+    try:
+        executable = worker.resolve_executable()
+        refuse_inside_roots(executable, (common.repo_root, config.values["paths"]["worktree_root"],
+                                         config.database.parent / "runs"))
+        worker.check_write_version(executable)
+    except LedgerError as exc:
+        return (str(exc),)
+    except CatalogError:
+        return ("無法讀取 tested_cli，未能確認 Claude CLI 寫入版本",)
+    return tuple(login_reasons(adapter, executable, cwd=query_cwd(config)))
+
+
+def _delegate_candidates(common, candidates, *, excluded_family, max_effort, skipped):
+    checks = {}
+    for candidate in candidates:
+        adapter = candidate.route.adapter
+        if adapter not in checks:
+            checks[adapter] = _delegate_capability(common, adapter)
+        reasons = checks[adapter]
+        if adapter == "claude-print" and excluded_family == "claude":
+            reasons = (*reasons, DELEGATE_SAME_FAMILY)
+        if reasons:
+            skipped.extend({"model": candidate.model.key, "adapter": adapter,
+                            "effort": candidate.effort, "reason": reason} for reason in reasons)
+        elif _passes_static(candidate, config=common.config, mode="worktree", excluded_family=excluded_family,
+                            max_effort=max_effort, skipped=skipped):
+            yield candidate
+
+
+def _delegate_result(base_meta, warnings, reasons, *, recommended=None, note=None, note_data=None):
+    return {
+        **base_meta, "ok": recommended is not None, "card": recommended is not None,
+        "reasons": list(dict.fromkeys(reasons)), "recommended": recommended, "alternate": None,
+        "note": note, "note_data": note_data, "warnings": list(warnings),
+    }
+
+
 def _parallel_probe(config, catalog, adapters, pools, *, repo_root, refresh, now,
                     overall_timeout=OVERALL_TIMEOUT_SECONDS, api_models=()):
     """Run only needed adapter checks, model detections, and quota queries in parallel within `overall_timeout`."""
@@ -426,17 +480,24 @@ def _legacy_defaults(common, task, mode, *, excluded_family, catalog=None, warni
     family = _default_family(catalog, adapter, model_id)
     warnings = list(warnings)
     reasons = []
-    if excluded_family is not None:
+    if task == DELEGATE_TASK:
+        reasons.extend(_delegate_capability(common, adapter))
+        if not reasons:
+            if default != DEFAULTS["defaults"][DELEGATE_TASK]:
+                reasons.append("此 Worker 無法寫入：無法從目錄確認本機預設模型與思考程度")
+        if adapter == "claude-print" and excluded_family == "claude":
+            reasons.append(DELEGATE_SAME_FAMILY)
+    elif excluded_family is not None:
         if family == excluded_family:
             reasons.append(f"本機預設 {model_id} 與主控同家族，不推薦")
         elif family is None:
             warnings.append("無法確認本機預設模型的家族，未套用同家族排除")
-    if mode not in registry.workspace_support(adapter):
-        reasons.append(f"{adapter} 不支援 {mode} 模式")
-    if model_id and (refused := registry.refused_model_reason(adapter, model_id)) is not None:
-        reasons.append(refused)
-    checked = adapter_checks(config, adapter, common.repo_root)
-    reasons.extend(checked.reasons)
+    if task != DELEGATE_TASK:
+        if mode not in registry.workspace_support(adapter):
+            reasons.append(f"{adapter} 不支援 {mode} 模式")
+        if model_id and (refused := registry.refused_model_reason(adapter, model_id)) is not None:
+            reasons.append(refused)
+        reasons.extend(adapter_checks(config, adapter, common.repo_root).reasons)
     if reasons or not model_id:
         if not model_id and not reasons:
             reasons.append(f"本機預設設定 defaults.{task}.model 為空")
@@ -636,6 +697,10 @@ def _route_override(common, catalog, *, task, level, mode, controller, override,
         "fallback": None,
         "catalog": {"updated": catalog.updated, "local_overrides": catalog.local_overrides},
     }
+    delegate = task == DELEGATE_TASK
+
+    def reject_write(reasons, *, resolved=False):
+        return _delegate_result({**base_meta, "resolved": resolved}, warnings, reasons)
 
     if not text:
         return {
@@ -665,6 +730,8 @@ def _route_override(common, catalog, *, task, level, mode, controller, override,
     # Step 1: check registry / catalog refusal first.
     refused = _refused_override_reason(catalog, text, adapter_hint=adapter_hint, config=config)
     if refused is not None:
+        if delegate:
+            return reject_write([f"此 Worker 無法寫入：{refused}"], resolved=True)
         return {
             **base_meta, "ok": False, "card": False, "resolved": True,
             "reasons": [refused], "recommended": None, "alternate": None,
@@ -678,6 +745,8 @@ def _route_override(common, catalog, *, task, level, mode, controller, override,
                                       api_provider=api_provider, api_target=api_target)
     distinct_models = list({m.key: (m, imp, rt) for m, imp, rt in matches}.values())
     if len(distinct_models) > 1:
+        if delegate:
+            return reject_write(["此 Worker 無法寫入：模型名稱不明確，請指定完整模型 ID"])
         choices = [{"key": m.key, "display": m.display, "aliases": list(m.aliases)} for m, _, _ in distinct_models]
         return {
             **base_meta, "ok": True, "card": False, "resolved": False, "choices": choices,
@@ -718,6 +787,9 @@ def _route_override(common, catalog, *, task, level, mode, controller, override,
             r for r in model.routes if not adapter_hint or r.adapter == adapter_hint
         ]
         if not routes:
+            if delegate:
+                return reject_write([f"此 Worker 無法寫入：{model.key} 沒有 {adapter_hint} 寫入路線"],
+                                    resolved=True)
             return {
                 **base_meta, "ok": False, "card": False, "resolved": True,
                 "reasons": [f"模型 {model.key} 沒有支援 Adapter {adapter_hint} 的路線"],
@@ -730,6 +802,25 @@ def _route_override(common, catalog, *, task, level, mode, controller, override,
         explicit_provider = api_provider.name if matched_route and matched_route.adapter == "openai-api" else None
         candidates = [_candidate(config, 0, PickSpec(model.key, chosen_effort), model, r, chosen_effort,
                                  provider_name=explicit_provider) for r in routes]
+        if delegate:
+            skipped = []
+            selected = next(_delegate_candidates(
+                common, candidates, excluded_family=CONTROLLER_FAMILIES[controller],
+                max_effort=max_effort, skipped=skipped,
+            ), None)
+            if selected is None:
+                return reject_write(["此 Worker 無法寫入", *(row["reason"] for row in skipped)], resolved=True)
+            pool = selected.route.quota
+            quota = {pool: cached_quota_fallback(config, catalog, pool, now=now)}
+            note, note_data = _override_quota_note(
+                selected.model_id, pool, model.key, quota, tight_percent=tight_percent, now=now,
+            )
+            out = _delegate_result({**base_meta, "resolved": True}, warnings, [],
+                                   recommended=_recommended_dict(selected), note=note, note_data=note_data)
+            if verbose:
+                out.update(_verbose_payload({}, quota, skipped, config))
+            return out
+
         adapter_reports, detected, quota_states, quota_warnings = _parallel_probe(
             config, catalog, probe_adapters, probe_pools,
             repo_root=common.repo_root, refresh=refresh, now=now, overall_timeout=overall_timeout,
@@ -813,6 +904,9 @@ def _route_override(common, catalog, *, task, level, mode, controller, override,
         if verbose:
             out.update(_verbose_payload(detected, quota_states, skipped, config))
         return out
+
+    if delegate:
+        return reject_write([f"此 Worker 無法寫入：目錄沒有分級模型 {text}"])
 
     # Step 3: Not in catalog -> must at least match TARGET_ID.
     if not valid_id(TARGET_ID, text):
@@ -960,6 +1054,7 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
     max_effort = config.values["limits"]["max_effort"]
     tight_percent = catalog.routing.tight_percent
     excluded_family = CONTROLLER_FAMILIES[controller]
+    delegate = task == DELEGATE_TASK
     base_meta = {
         "needs_unsandboxed_dispatch": common.needs_unsandboxed_dispatch,
         "fallback": None,
@@ -968,6 +1063,8 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
 
     cell = catalog.find_cell(task, level)
     if cell is None:
+        if delegate:
+            return _delegate_result(base_meta, warnings, [f"目錄缺少 {task}.{level} 規則"])
         return _legacy_defaults(
             common, task, mode, excluded_family=excluded_family, catalog=catalog,
             warnings=[*warnings, f"目錄缺少 {task}.{level} 規則，已退回預設"],
@@ -978,7 +1075,7 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
         cell_picks = tuple(PickSpec(model=p.model, effort=force_effort, option3=p.option3) for p in cell.picks)
 
     def with_mode_hint(result):
-        if suggest_mode:
+        if suggest_mode and not delegate:
             other_mode = "bundle" if mode == "worktree" else "worktree"
             try:
                 alternative = _route_normal(
@@ -998,18 +1095,24 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
 
     skipped = []
     cell_candidates = _expand_picks(catalog, cell_picks, config)
-    static_cell = [
-        c for c in cell_candidates
-        if _passes_static(c, config=config, mode=mode, excluded_family=excluded_family,
-                          max_effort=max_effort, skipped=skipped)
-    ]
+    if delegate:
+        static_cell = list(_delegate_candidates(
+            common, cell_candidates, excluded_family=excluded_family, max_effort=max_effort, skipped=skipped,
+        ))
+    else:
+        static_cell = [
+            c for c in cell_candidates
+            if _passes_static(c, config=config, mode=mode, excluded_family=excluded_family,
+                              max_effort=max_effort, skipped=skipped)
+        ]
 
     # Gather all option3 picks that could be considered so queries happen in one minimal parallel batch.
     possible_opt3_picks = []
-    for pick in cell_picks:
-        possible_opt3_picks.extend(pick.option3)
-    possible_opt3_picks.extend(catalog.option3.get("save", ()))
-    possible_opt3_picks.extend(catalog.option3.get("upgrade", ()))
+    if not delegate:
+        for pick in cell_picks:
+            possible_opt3_picks.extend(pick.option3)
+        possible_opt3_picks.extend(catalog.option3.get("save", ()))
+        possible_opt3_picks.extend(catalog.option3.get("upgrade", ()))
     static_opt3 = [
         c for c in _expand_picks(catalog, possible_opt3_picks, config)
         if _passes_static(c, config=config, mode=mode, excluded_family=excluded_family, max_effort=max_effort)
@@ -1027,6 +1130,9 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
             "recommended": None, "alternate": None, "note": None, "note_data": None,
             "warnings": list(warnings),
         }
+        if delegate and skipped:
+            reasons = list(dict.fromkeys(row["reason"] for row in skipped))
+            out["reasons"] = [DELEGATE_SAME_FAMILY] if DELEGATE_SAME_FAMILY in reasons else reasons
         if verbose:
             out.update(_verbose_payload({}, {}, skipped, config))
         return with_mode_hint(out)
@@ -1034,11 +1140,16 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
     # Only query adapters and quota pools actually needed after static filtering (spec §5.2 & §9.1).
     needed_adapters = [c.route.adapter for c in (*static_cell, *static_opt3)]
     needed_pools = [c.route.quota for c in (*static_cell, *static_opt3)]
-    adapter_reports, detected, quota_states, quota_warnings = _parallel_probe(
-        config, catalog, needed_adapters, needed_pools,
-        repo_root=common.repo_root, refresh=refresh, now=now, overall_timeout=overall_timeout,
-        api_models=tuple(c.model_id for c in (*static_cell, *static_opt3) if c.provider is not None),
-    )
+    if delegate:
+        # Live quota probes may update the cache; write-task routing only reads existing snapshots.
+        adapter_reports, detected, quota_warnings = {}, {}, []
+        quota_states = {p: cached_quota_fallback(config, catalog, p, now=now) for p in dict.fromkeys(needed_pools)}
+    else:
+        adapter_reports, detected, quota_states, quota_warnings = _parallel_probe(
+            config, catalog, needed_adapters, needed_pools,
+            repo_root=common.repo_root, refresh=refresh, now=now, overall_timeout=overall_timeout,
+            api_models=tuple(c.model_id for c in (*static_cell, *static_opt3) if c.provider is not None),
+        )
     all_warnings = list(dict.fromkeys([*warnings, *quota_warnings, *_billing_warnings((*static_cell, *static_opt3))]))
 
     def route_ready(candidate):
@@ -1087,7 +1198,7 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
             return False
         return q_state_of(candidate) not in ("exhausted", "cooling")
 
-    ready_cell = [c for c in static_cell if route_ready(c)]
+    ready_cell = static_cell if delegate else [c for c in static_cell if route_ready(c)]
     top_unconstrained = ready_cell[0] if ready_cell else None
 
     # First usable route per pick (e.g. Claude: claude-print before agy-print).
@@ -1118,7 +1229,7 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
             summary = _quota_summary_text([c.route.quota for c in ready_cell], quota_states,
                                           tight_percent=tight_percent, now=now)
             out = {
-                **base_meta, "ok": True, "card": False,
+                **base_meta, "ok": not delegate, "card": False,
                 "reasons": [f"目前可用的 Worker 都在冷卻或額度已用完：{summary}"],
                 "recommended": None, "alternate": None, "note": None, "note_data": None,
                 "warnings": all_warnings,
@@ -1142,10 +1253,11 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
     option3 = None
     option3_purpose = None
     lists = []
-    if option2.pick.option3:
-        lists.append(("other_family", option2.pick.option3))
-    purpose = "save" if option2.model.cost == "premium" else "upgrade"
-    lists.append((purpose, catalog.option3.get(purpose, ())))
+    if not delegate:
+        if option2.pick.option3:
+            lists.append(("other_family", option2.pick.option3))
+        purpose = "save" if option2.model.cost == "premium" else "upgrade"
+        lists.append((purpose, catalog.option3.get(purpose, ())))
 
     for cand_purpose, picks in lists:
         pool_candidates = [
@@ -1189,6 +1301,12 @@ def route(repo, *, task, level, mode, controller, config_path=None, override=Non
     excluded_family = CONTROLLER_FAMILIES[controller]
     moment = now or datetime.now(UTC)
     common = common_checks(repo, config_path)
+    delegate = task == DELEGATE_TASK
+    if delegate and mode != "worktree":
+        return _delegate_result({
+            "template": DELEGATE_TEMPLATE, "needs_unsandboxed_dispatch": common.needs_unsandboxed_dispatch,
+            "fallback": None, "catalog": {"updated": None, "local_overrides": False},
+        }, [], ["委派實作只支援 --mode worktree（無 Git 的 directory-v1 快照），不支援 bundle"])
     if not common.ok:
         return {
             "ok": False, "card": False, "reasons": list(common.reasons),
@@ -1199,6 +1317,8 @@ def route(repo, *, task, level, mode, controller, config_path=None, override=Non
         }
 
     def finish(result):
+        if delegate:
+            result.update(template=DELEGATE_TEMPLATE, workspace_format="directory-v1")
         # API-disabled JSON must retain its exact pre-4a-2 shape.
         if adapter_enabled(common.config, "openai-api"):
             for key in ("recommended", "alternate"):
@@ -1208,14 +1328,23 @@ def route(repo, *, task, level, mode, controller, config_path=None, override=Non
                     candidate.setdefault("billing_notice", None)
         return result
 
+    def reject_without_catalog(warnings, reason):
+        return finish(_delegate_result({
+            "needs_unsandboxed_dispatch": common.needs_unsandboxed_dispatch,
+            "fallback": None, "catalog": {"updated": None, "local_overrides": False},
+        }, warnings, [reason]))
+
     catalog = None
     try:
         catalog, warnings = load_catalog(local_path=local_catalog_path(common.config), repo_path=repo_catalog_path)
         if catalog is None:
+            if delegate and override is not None:
+                return reject_without_catalog(warnings, "此 Worker 無法寫入：目錄無法載入，無法確認手打模型")
             return finish(_legacy_defaults(common, task, mode, excluded_family=excluded_family, warnings=warnings))
-        exclude_roots = (common.repo_root,) if common.repo_root else ()
-        drift_warnings = cached_cli_version_warnings(common.config, catalog, exclude_roots=exclude_roots)
-        warnings = list(dict.fromkeys([*warnings, *drift_warnings]))
+        if not delegate:
+            exclude_roots = (common.repo_root,) if common.repo_root else ()
+            drift_warnings = cached_cli_version_warnings(common.config, catalog, exclude_roots=exclude_roots)
+            warnings = list(dict.fromkeys([*warnings, *drift_warnings]))
         if override is not None:
             return finish(_route_override(
                 common, catalog, task=task, level=level, mode=mode, controller=controller,
@@ -1229,6 +1358,8 @@ def route(repo, *, task, level, mode, controller, config_path=None, override=Non
             overall_timeout=overall_timeout,
         ))
     except Exception as exc:
+        if delegate:
+            return reject_without_catalog([], f"無法確認委派實作路線：{type(exc).__name__}: {exc}")
         return finish(_legacy_defaults(
             common, task, mode, excluded_family=excluded_family, catalog=catalog,
             warnings=[f"路由發生非預期錯誤，已退回本機預設設定：{type(exc).__name__}: {exc}"],
