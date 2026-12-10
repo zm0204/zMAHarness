@@ -1,6 +1,6 @@
 ---
 name: zmaharness
-description: 當任務符合 T1～T5 且協作有明確收益時，用 zMAHarness 提議唯讀分析，依使用者的對話決定派工、獨立驗收並繼續原任務。
+description: 當任務符合 T1～T5 且協作有明確收益時，用 zMAHarness 提議唯讀分析或符合條件的委派實作，依使用者的對話決定派工、獨立驗收並繼續原任務。
 ---
 
 # zMAHarness 協作
@@ -13,7 +13,7 @@ Codex、Claude Code 與 Antigravity 都可擔任主控 Agent。主控 Agent（�
 | T1 | 同一錯誤經不同修正達 `t1_failed_fix_rounds` 輪仍失敗 |
 | T2 | 變更觸及 `t2_risky_paths` 且差異行數達 `t2_risky_diff_lines` |
 | T3 | 預計讀取達 `t3_read_files` 或 `t3_read_kb`，預期產出很小 |
-| T4 | 既有 Codex 額度快照達 `t4_codex_used_percent`，且有低成本驗收方法。缺快照時不用 T4 |
+| T4 | 既有 Codex 額度快照達 `t4_codex_used_percent`，且有低成本驗收方法。委派實作只在 `mah route --task delegate_implement` 回傳 `t4.eligible: true` 時提議 |
 | T5 | 使用者主動要求協作（含 Antigravity），或呼叫 `$zmaharness`（Codex）/`/zmaharness`（Claude Code） |
 
 ## 出卡前檢查與選模
@@ -116,6 +116,20 @@ Codex、Claude Code 與 Antigravity 都可擔任主控 Agent。主控 Agent（�
   `resolved` 為 `false` 時依 `choices` 用單頁卡片澄清；`ok` 為 `false` 時轉告 `reasons`（例如 Orchestrator 或模式不支援）並改提一般可用模型；
   `note` 有額度提醒時照實告訴使用者。手打不受異質與額度排除限制，其餘欄位沿用卡片。
   若原模式無法維持縮小後的範圍或所選模型不支援該模式，先提出符合新範圍與模式的卡片並等待核准。
+
+## 委派實作
+
+T4 與 T5 可用 `mah route --task delegate_implement --mode worktree` 檢查具名實作的 Worker。T4 取得合格路線後，用 `mah delegate prepare --trigger T4 --controller <gpt|codex>` 準備卡片。T5 走 `mah delegate prepare`。Claude 主控明確委派 Claude 時加 `--controller claude`。在卡片列出具名修改、可寫檔案與驗收方法。
+
+> T4：已有可靠快照顯示主控額度吃緊。這項修改範圍明確，另一個額度池的 Worker 能做，主控可用［驗收方法］快速確認。現在只提議一次委派。
+>
+> T5：你明確要求把［具名修改］交給 Worker。我會列出可寫檔案與驗收方法，等你在這張卡選擇。單說「找人看看」只提議對應的唯讀任務。
+>
+> 僅 1 次。Worker 只在快照編輯，不能執行指令或用工具連網。主控在獨立驗收目錄跑測試，由你決定採納。僅做核心檢查時顯示「未做外掛程式分析」。
+>
+> 你可以選「不同意，由主控繼續」或選擇具名委派方案。有合格備選才顯示。不同意就由主控繼續同一項工作；更換範圍或模型要重新看卡。
+
+每張實作卡都須取得該卡的使用者同意才可發出單一 Grant。T5 指定模型、呼叫 Skill、沉默或上次同意，都不算這次的核准。使用者不同意時，零 Grant、零啟動，由主控繼續同一項工作，不再詢問。
 
 ## 輕量主控
 

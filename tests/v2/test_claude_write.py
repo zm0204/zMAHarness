@@ -1,6 +1,7 @@
 """Claude write launch with a Python-only claude.exe stand-in and real snapshot edits."""
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from io import StringIO
 import json
@@ -20,10 +21,13 @@ from mah.adapters import registry
 from mah.adapters.claude_print import ClaudePrintAdapter
 from mah.adapters.cli_common import InvocationPlan, _response_schema
 from mah.catalog import load_repo_catalog
+from mah.config import load_config
+from mah.db import transaction
 from mah.delivery_artifact import DeliveryLimits, EVIDENCE_FILES, verify_delivery
 from mah.delivery_protocol import runner
 from mah.delivery_service import DeliveryService, digest, snapshot_scope
-from mah.ledger import GrantLedger, LedgerError
+from mah.ledger import GrantLedger, LedgerError, dump
+from mah.model_detect import cache_path, write_routing_cache
 from mah.process_identity import probe_process
 from mah.run_manager import RunManager
 
@@ -188,12 +192,13 @@ class ClaudeWriteTests(unittest.TestCase):
     def evidence(self, name):
         return json.loads((self.directory / name).read_bytes())
 
-    def cli(self, *args):
+    def cli(self, *args, t4_enabled=False):
         config = self.root / "harness.local.toml"
         config.write_text(f'[paths]\nstate_dir = {json.dumps(self.ledger.database.parent.as_posix())}\n'
                           f'worktree_root = {json.dumps(self.worktrees.as_posix())}\n'
                           f'[adapters]\nenabled = ["claude-print"]\n'
-                          f'claude_command = {json.dumps(self.exe.as_posix())}\n', encoding="utf-8")
+                          f'claude_command = {json.dumps(self.exe.as_posix())}\n'
+                          + ('[triggers]\nt4_delegate_enabled = true\n' if t4_enabled else ''), encoding="utf-8")
         with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
             code = cli.main(["--config", str(config), *map(str, args)])
         return code, stdout.getvalue(), stderr.getvalue()
@@ -399,12 +404,21 @@ class ClaudeWriteTests(unittest.TestCase):
             self.assertEqual(spawn.call_count, 1)
             self.assertEqual(list(map(str, spawn.call_args.args[0])), [str(self.exe), "--version"])
             self.assertEqual(self.cli("card", "create", "--file", card_file)[0], 2)
-        self.assertIn("【唯讀檔案】notes.txt", rendered)
-        self.assertIn("【Claude CLI 版本】" + version, rendered)
-        self.assertIn("【檢查政策】核心檢查。外掛程式分析（fixture）", rendered)
+        self.assertEqual(rendered, f"""【zMAHarness 委派實作】
+【觸發原因】T5 · 使用者明確要求
+【寫入檔案】修改 answer.txt、新增 new.txt
+【唯讀檔案】notes.txt
+【規模上限】20 個變更檔案、12 行新增與刪除合計、1,048,576 位元組每檔、5,242,880 位元組變更檔案合計、1,048,576 位元組修補檔
+【檢查政策】核心檢查。外掛程式分析（fixture）
+【模型】sonnet
+【Claude CLI 版本】{version}
+【授權限制】僅派工 1 次
+Worker 只能讀寫這些檔案，不能執行指令或連網；測試由主控跑
+""")
         card = json.loads(card_file.read_bytes())
         binding = card["delivery_scope"]
         self.assertEqual((card["trigger_ids"], card["prepare_mode"], card["max_dispatches"]), (["T5"], "explicit", 1))
+        self.assertFalse({"trigger_evidence", "controller"} & card.keys())
         self.assertEqual((card["ttl_minutes"], card["timeout_seconds"]), (30, 180))
         self.assertEqual(card["task_sha256"], sha256(task_file.read_bytes()).hexdigest())
         self.assertEqual(binding["profile"], "claude-write-v1")
@@ -418,6 +432,91 @@ class ClaudeWriteTests(unittest.TestCase):
         stored = json.loads(self.cli("card", "show", card["card_id"], "--json")[1])
         self.assertEqual(stored["content_sha256"], self.ledger.get_card(card["card_id"])["content_sha256"])
         self.assertEqual(self.ledger.list_grants(), [])
+        self.assertFalse(self.exe.with_suffix(".pid").exists())
+
+    def test_t4_prepare_and_card_create_recheck_cache_without_grant_or_launch(self):
+        now = datetime(2026, 12, 10, 1, tzinfo=UTC)
+        version = ".".join(self.tested)
+        self.exe.with_suffix(".json").write_bytes(dw.canonical({"version": version}))
+        task_file, scope_file, card_file = (self.root / name for name in ("task.md", "scope.json", "card.json"))
+        task_file.write_bytes(b"Update answer.txt")
+        scope_file.write_bytes(dw.canonical(dict(read_scope=[],
+            write_scope=[dict(path="answer.txt", action="modify")], acceptance_plan=[])))
+        t5 = ("delegate", "prepare", "--repo", self.repo, "--task-file", task_file, "--scope-file", scope_file,
+              "--output", card_file, "--model", "sonnet", "--effort", "low", "--task-key", "answer")
+        prepare = (*t5, "--trigger", "T4")
+        create = ("card", "create", "--file", card_file)
+
+        def cache(percent, *, fetched=now, reset=now + timedelta(hours=1)):
+            config = load_config(self.root / "harness.local.toml")
+            self.assertTrue(write_routing_cache(cache_path(config), {"quota": {"chatgpt": dict(
+                state="ok", source="app_server", fetched_at=fetched.isoformat(), windows=[
+                    dict(name="five_hour", used_percent=percent, resets_at=reset.isoformat())])}}))
+
+        with (patch("mah.cli.utc_now", return_value=now), patch("mah.route.login_reasons", return_value=[]),
+              patch.object(ClaudePrintAdapter, "check_write_version", return_value=version)):
+            for controller in ((), ("--controller", "claude"), ("--controller", "gemini"), ("--controller", "other")):
+                with self.subTest(controller=controller):
+                    code, _, error = self.cli(*prepare, *controller, t4_enabled=True)
+                    self.assertEqual(code, 2)
+                    self.assertIn("--controller gpt 或 codex", error)
+            cache(69)
+            prepare = (*prepare, "--controller", "codex")
+            code, _, error = self.cli(*prepare, t4_enabled=True)
+            self.assertEqual(code, 2)
+            self.assertIn("低於 T4 門檻", error)
+            self.assertFalse(card_file.exists())
+            self.assertFalse(self.worktrees.exists())
+
+            cache(70)
+            code, rendered, error = self.cli(*prepare, t4_enabled=True)
+            self.assertEqual(code, 0, error)
+            self.assertIn(f"【觸發原因】T4 · 主控額度吃緊（Codex 已用 70%，視窗 five_hour，快照時間 {now.isoformat()}）",
+                          rendered)
+            card = json.loads(card_file.read_bytes())
+            self.assertEqual((card["trigger_ids"], card["prepare_mode"]), (["T4"], "card"))
+            self.assertEqual(card["trigger_evidence"], dict(controller_pool="chatgpt", worker_pool="claude", threshold=70,
+                evaluated_at=now.isoformat(timespec="microseconds"), snapshot=dict(source="app_server", stale=False,
+                    window="five_hour", used_percent=70, fetched_at=now.isoformat(),
+                    resets_at=(now + timedelta(hours=1)).isoformat())))
+            for percent, changes in ((69, {}), (100, {"reset": now}),
+                                     (100, {"fetched": now - timedelta(hours=25)})):
+                with self.subTest(percent=percent, changes=changes):
+                    cache(percent, **changes)
+                    code, _, error = self.cli(*create, t4_enabled=True)
+                    self.assertEqual(code, 2)
+                    self.assertIn("重新執行 mah delegate prepare", error)
+                    self.assertIsNone(self.ledger.get_card(card["card_id"]))
+            later = now + timedelta(hours=2)
+            cache(100, fetched=later, reset=later + timedelta(hours=1))
+            with patch("mah.cli.utc_now", return_value=later):
+                code, _, error = self.cli(*create, t4_enabled=True)
+            self.assertEqual(code, 2)
+            self.assertIn("卡片綁定的額度視窗已重設", error)
+            cache(70)
+            self.assertEqual(self.cli(*create, t4_enabled=True), (0, rendered, ""))
+            stored = self.ledger.get_card(card["card_id"])
+            self.assertEqual(self.cli("card", "show", card["card_id"]), (0, rendered, ""))
+            tampered = json.loads(stored["content_json"])
+            tampered["trigger_evidence"]["snapshot"]["used_percent"] = 71
+            with transaction(self.ledger.database) as db:
+                db.execute("UPDATE cards SET content_json = ? WHERE card_id = ?",
+                           (dump(tampered), card["card_id"]))
+            code, _, error = self.cli("grant", "approve", card["card_id"], "--sha", stored["content_sha256"],
+                                      "--via", "codex_prompt")
+            self.assertEqual(code, 10)
+            self.assertIn("Card hash does not match", error)
+            self.assertEqual(self.cli("card", "reject", card["card_id"])[0], 0)
+            self.assertEqual(self.ledger.get_card(card["card_id"])["status"], "REJECTED")
+            card_file.unlink()
+            code, same_family, error = self.cli(*t5, "--controller", "claude")
+            self.assertEqual(code, 0, error)
+            self.assertIn("【額度與視角】同家族、同額度池，不省主控額度、沒有異質視角\n", same_family)
+            self.assertEqual(self.cli(*create), (0, same_family, ""))
+        self.assertEqual(self.ledger.list_grants(), [])
+        with transaction(self.ledger.database) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM runs").fetchone()[0], 0)
+        self.assertEqual(self.launches, [])
         self.assertFalse(self.exe.with_suffix(".pid").exists())
 
     def test_delegate_prepare_refuses_untested_version_before_publishing(self):

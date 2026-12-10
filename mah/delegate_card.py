@@ -1,4 +1,4 @@
-"""Traditional Chinese consent text for explicit implementation requests."""
+"""Traditional Chinese consent text for delegated implementation."""
 
 ACTIONS = {"create": "新增", "modify": "修改", "delete": "刪除"}
 LIMITS = {
@@ -18,9 +18,16 @@ def delegate_card_text(card):
     limits = "、".join(f"{scope['limits'][key]:,} {label}" for key, label in LIMITS.items())
     modules = "、".join(module["name"] for module in scope["policy"]["modules"])
     analysis = f"外掛程式分析（{modules}）" if modules else "未做外掛程式分析"
+    trigger = "T5 · 使用者明確要求"
+    if card["trigger_ids"] == ["T4"]:
+        snapshot = card["trigger_evidence"]["snapshot"]
+        trigger = (f"T4 · 主控額度吃緊（Codex 已用 {snapshot['used_percent']}%，"
+                   f"視窗 {snapshot['window']}，快照時間 {snapshot['fetched_at']}）")
+    elif card.get("controller") == "claude":
+        trigger += "\n【額度與視角】同家族、同額度池，不省主控額度、沒有異質視角"
     return "\n".join([
         "【zMAHarness 委派實作】",
-        "【觸發原因】T5 · 使用者明確要求",
+        f"【觸發原因】{trigger}",
         f"【寫入檔案】{files}",
         f"【唯讀檔案】{context or '無'}",
         f"【規模上限】{limits}",

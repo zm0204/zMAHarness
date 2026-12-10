@@ -111,6 +111,84 @@ class DelegateRouteTests(unittest.TestCase):
             }],
         }}}))
 
+    def t4_cache(self, percent, *, age=timedelta(), reset=timedelta(hours=1),
+                 source="app_server", pool="chatgpt", other_windows=()):
+        state = cache_path(load_config(self.config))
+        snapshot = dict(source=source, state="ok", fetched_at=(self.now - age).isoformat(), windows=[
+            dict(name="five_hour", used_percent=percent, resets_at=(self.now + reset).isoformat()),
+            *other_windows,
+        ])
+        self.assertTrue(write_routing_cache(state, {"quota": {pool: snapshot}}))
+        return state
+
+    def test_t4_boundary_and_highest_unreset_window(self):
+        self.configure(defaults="[triggers]\nt4_delegate_enabled = true\n")
+        reset_window = dict(name="weekly", used_percent=100, resets_at=self.now.isoformat())
+        for used, eligible in ((69, False), (70, True)):
+            with self.subTest(used=used):
+                state = self.t4_cache(used, other_windows=(reset_window,))
+                before = state.read_bytes()
+                result = self.run_route(refresh=True)
+                self.recommended(result)
+                signal = result["t4"]
+                self.assertEqual(signal, dict(eligible=eligible,
+                    reasons=[] if eligible else ["Codex 已用 69%，低於 T4 門檻 70%"], threshold=70,
+                    controller_pool="chatgpt", worker_pool="claude", snapshot=dict(source="app_server",
+                        fetched_at=self.now.isoformat(), stale=False, window="five_hour", used_percent=used,
+                        resets_at=(self.now + timedelta(hours=1)).isoformat())))
+                self.assertEqual(state.read_bytes(), before)
+        self.assertTrue(self.run_route(controller="gpt", override="sonnet", effort="low")["t4"]["eligible"])
+        self.configure(defaults="[triggers]\nt4_delegate_enabled = true\nt4_codex_used_percent = 71\n")
+        signal = self.run_route(controller="gpt", override="sonnet", effort="low")["t4"]
+        self.assertEqual(signal["threshold"], 71)
+        self.assertFalse(signal["eligible"])
+
+    def test_t4_requires_trusted_unreset_cache_and_applies_existing_stale_exception(self):
+        self.configure(defaults="[triggers]\nt4_delegate_enabled = true\n")
+        for changes in (dict(source="claude_usage"), dict(pool="claude"),
+                        dict(reset=timedelta()), dict(age=timedelta(hours=1), reset=-timedelta(seconds=1)),
+                        dict(age=timedelta(hours=24, seconds=1))):
+            with self.subTest(changes=changes):
+                self.t4_cache(100, **changes)
+                signal = self.run_route()["t4"]
+                self.assertFalse(signal["eligible"])
+                self.assertIsNone(signal["snapshot"])
+                self.assertTrue(signal["reasons"])
+        self.t4_cache(89, age=timedelta(hours=1))
+        self.assertFalse(self.run_route()["t4"]["eligible"])
+        self.t4_cache(90, age=timedelta(hours=24))
+        signal = self.run_route()["t4"]
+        self.assertTrue(signal["eligible"], signal)
+        self.assertTrue(signal["snapshot"]["stale"])
+
+    def test_t4_requires_enabled_setting_and_heterogeneous_worker_pool(self):
+        self.t4_cache(100)
+        signal = self.run_route()["t4"]
+        self.assertFalse(signal["eligible"])
+        self.assertIn("t4_delegate_enabled", " ".join(signal["reasons"]))
+        self.configure(defaults="[triggers]\nt4_delegate_enabled = true\n")
+        self.t4_cache(70)
+        sonnet = self.catalog.model_by_key("claude-sonnet")
+        same_pool = replace(sonnet, routes=(replace(sonnet.routes[0], quota="chatgpt"),))
+        with patch("mah.route.load_catalog", return_value=(replace(self.catalog, models=(same_pool,)), [])):
+            result = self.run_route()
+        self.recommended(result)
+        signal = result["t4"]
+        self.assertEqual(signal["worker_pool"], "chatgpt")
+        self.assertFalse(signal["eligible"])
+        self.assertIn("共用 ChatGPT 額度池", " ".join(signal["reasons"]))
+
+    def test_t4_excludes_non_chatgpt_controllers_even_at_100_percent(self):
+        self.configure(defaults="[triggers]\nt4_delegate_enabled = true\n")
+        self.t4_cache(100)
+        for controller in ("claude", "gemini", "other"):
+            with self.subTest(controller=controller):
+                result = self.run_route(controller=controller)
+                self.assertFalse(result["t4"]["eligible"])
+                self.assertIn(controller, " ".join(result["t4"]["reasons"]))
+                if controller == "claude":
+                    self.refused(result, "同家族、同額度池")
+
     def test_native_version_and_login_for_every_level(self):
         for level in ("light", "standard", "deep"):
             with self.subTest(level=level):
@@ -124,11 +202,13 @@ class DelegateRouteTests(unittest.TestCase):
         self.assertEqual(self.probes, ["version", "auth"] * 3)
 
     def test_claude_controller_is_refused_even_if_pool_is_exhausted(self):
+        self.configure(defaults="[triggers]\nt4_delegate_enabled = true\n")
         for exhausted in (False, True):
             with self.subTest(exhausted=exhausted):
                 if exhausted:
                     self.exhausted_snapshot()
                 result = self.run_route(controller="claude")
+                self.assertFalse(result["t4"]["eligible"])
                 self.refused(result, "同家族、同額度池，不省主控額度，也沒有異質視角")
                 self.refused(result, "使用者明確要求交給 Claude 實作時，主控可以改用 mah delegate prepare")
         self.refused(self.run_route(refresh=True), "額度已用完")

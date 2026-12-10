@@ -1,5 +1,6 @@
 """zMAHarness command line."""
 import argparse
+from datetime import datetime
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -15,7 +16,8 @@ from .context_bundle import bundle_manifest, check_bundle, prepare_bundle, prepa
 from .delegate_card import delegate_card_text
 from .ledger import (BRAND_NAME, DELEGATE_TEMPLATE, DISPATCH_SCOPE_FIELDS, EFFORT_LEVELS, IDENTIFIER,
                      READ_ONLY_TEMPLATES, RUN_ID, SHA256, SNAPSHOT_HEAD_FIELD, SUGGESTION_CARD_TITLE, TARGET_ID,
-                     GrantLedger, LedgerError, TEMPLATE_TIMEOUTS, TEMPLATES, valid_id)
+                     GrantLedger, LedgerError, TEMPLATE_TIMEOUTS, TEMPLATES, timestamp, utc_now, valid_id,
+                     validate_trigger_evidence)
 from .preflight import preflight, require_unsandboxed_dispatch
 from .run_manager import RECOVERABLE_STATES, RunManager, check_write_task
 from .verifier import VerificationEvidence, Verifier
@@ -43,7 +45,7 @@ def parser():
     worktree_create = worktree.add_parser("create", help="建立包含目前未提交內容的分離審查快照")
     worktree_create.add_argument("--repo", type=Path, required=True)
     worktree_create.add_argument("--run-id", required=True)
-    delegate = groups.add_parser("delegate", help="準備明確要求的委派實作").add_subparsers(dest="action", required=True)
+    delegate = groups.add_parser("delegate", help="準備委派實作").add_subparsers(dest="action", required=True)
     prepare = delegate.add_parser("prepare", help="建立純目錄快照及派工卡輸入檔")
     prepare.add_argument("--repo", type=Path, required=True)
     prepare.add_argument("--task-file", type=Path, required=True)
@@ -52,6 +54,8 @@ def parser():
     prepare.add_argument("--model", required=True)
     prepare.add_argument("--effort", required=True)
     prepare.add_argument("--task-key", required=True)
+    prepare.add_argument("--trigger", choices=("T4", "T5"), default="T5")
+    prepare.add_argument("--controller", choices=("gpt", "codex", "claude", "gemini", "other"))
     prepare.add_argument("--run-id")
     prepare.add_argument("--timeout", type=int, default=TEMPLATE_TIMEOUTS[DELEGATE_TEMPLATE])
     prepare.add_argument("--ttl-minutes", type=int)
@@ -164,7 +168,8 @@ def read_card(path, config):
         card = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_object)
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError("派工卡必須是有效的 UTF-8 JSON") from exc
-    if type(card) is not dict or card.keys() - (CARD_KEYS | DISPATCH_SCOPE_FIELDS | {SNAPSHOT_HEAD_FIELD, "delivery_scope"}):
+    optional = DISPATCH_SCOPE_FIELDS | {SNAPSHOT_HEAD_FIELD, "delivery_scope", "trigger_evidence", "controller"}
+    if type(card) is not dict or card.keys() - (CARD_KEYS | optional):
         raise ValueError("派工卡必須是符合規格的 JSON 物件")
     card.setdefault("ttl_minutes", config.ledger_limits.ttl_minutes)
     if missing := CARD_KEYS - card.keys():
@@ -181,6 +186,8 @@ def read_card(path, config):
     repo = card["repo_root"]
     if type(repo) is not str or not repo.strip() or any(ord(char) < 32 for char in repo):
         raise ValueError("repo_root 必須是單行路徑")
+    if card["trigger_ids"] == ["T4"] and DELEGATE_TEMPLATE in card["allowed_templates"]:
+        validate_trigger_evidence(card.get("trigger_evidence"))
     if "delivery_scope" in card:
         try:
             delegate_card_text(card)
@@ -224,6 +231,47 @@ def read_delegate_scope(path):
     return scope, limits, modules, roots
 
 
+def delegate_trigger_fields(args, config):
+    if args.trigger == "T5":
+        fields = dict(trigger_ids=["T5"], prepare_mode="explicit")
+        if args.controller == "claude":
+            fields["controller"] = args.controller
+        return fields
+
+    from .route import route
+
+    if args.controller not in ("gpt", "codex"):
+        raise LedgerError(2, "T4 委派實作須指定 --controller gpt 或 codex")
+    now = utc_now()
+    result = route(args.repo, task="delegate_implement", level="standard", mode="worktree",
+                   controller=args.controller, config_path=config.path, override=args.model, effort=args.effort,
+                   adapter="claude-print", now=now)
+    eligibility = result["t4"]
+    if not eligibility["eligible"]:
+        raise LedgerError(2, "T4 委派實作未達條件：" + "；".join(eligibility["reasons"] + result["reasons"]))
+    worker = result["recommended"]
+    if (worker["adapter"], worker["model"], worker["effort"]) != ("claude-print", args.model, args.effort):
+        raise LedgerError(2, f"T4 委派實作須使用路由推薦的模型與思考程度：{worker['display']}")
+    evidence = {key: eligibility[key] for key in ("controller_pool", "worker_pool", "threshold", "snapshot")}
+    evidence["evaluated_at"] = timestamp(now)
+    validate_trigger_evidence(evidence)
+    return dict(trigger_ids=["T4"], prepare_mode="card", trigger_evidence=evidence)
+
+
+def recheck_t4_card(card, config):
+    from .catalog import load_catalog, local_catalog_path
+    from .route import evaluate_t4
+
+    evidence = card["trigger_evidence"]
+    now = utc_now()
+    catalog, _ = load_catalog(local_path=local_catalog_path(config))
+    result = evaluate_t4(config, catalog, "codex", evidence["worker_pool"], now=now)
+    if datetime.fromisoformat(evidence["snapshot"]["resets_at"]) <= now:
+        result["reasons"].append("卡片綁定的額度視窗已重設")
+    if result["reasons"]:
+        raise LedgerError(2, "請重新執行 mah delegate prepare：" + "；".join(result["reasons"]))
+
+
 def prepare_delegate(args, config):
     from dataclasses import asdict
 
@@ -231,6 +279,7 @@ def prepare_delegate(args, config):
     from .delivery_service import snapshot_scope
     from .executable_path import refuse_inside_roots
 
+    trigger_fields = delegate_trigger_fields(args, config)
     adapter_id = "claude-print"
     if not adapter_enabled(config, adapter_id):
         raise LedgerError(14, "claude-print 尚未在本機設定啟用")
@@ -263,7 +312,7 @@ def prepare_delegate(args, config):
             binding = snapshot_scope(snapshot, policy, scope["acceptance_plan"], profile="claude-write-v1",
                                      cli_version=version, limits=delivery_limits)
             card = dict(card_id=f"card-{uuid4().hex}", repo_root=str(snapshot.repo), task_key=args.task_key,
-                        trigger_ids=["T5"], prepare_mode="explicit", allowed_templates=[DELEGATE_TEMPLATE],
+                        **trigger_fields, allowed_templates=[DELEGATE_TEMPLATE],
                         allowed_targets=[dict(adapter=adapter_id, model=args.model, effort_max=args.effort)],
                         max_dispatches=1, ttl_minutes=ttl, timeout_seconds=args.timeout,
                         workspace_path=str(snapshot.workspace), task_sha256=sha256(task).hexdigest(), delivery_scope=binding)
@@ -280,8 +329,8 @@ def prepare_delegate(args, config):
 def show_card(card):
     content = json.loads(card["content_json"])
     if DELEGATE_TEMPLATE in content["allowed_templates"] and "delivery_scope" in content:
-        if content["trigger_ids"] != ["T5"] or content["prepare_mode"] != "explicit":
-            raise LedgerError(2, "委派實作需要使用者明確要求的 T5 派工與綁定範圍")
+        if (content["trigger_ids"], content["prepare_mode"]) not in ((["T4"], "card"), (["T5"], "explicit")):
+            raise LedgerError(2, "委派實作需要 T4 或 T5 派工與綁定範圍")
         print(delegate_card_text(content))
         return
     targets = "；".join(f"{target['adapter']} / {target['model']} / {target['effort_max']}"
@@ -472,6 +521,9 @@ def main(argv=None):
                                   max_bytes=max_bytes))
             return 0
         card_content = read_card(args.file, config) if args.group == "card" and args.action == "create" else None
+        if (card_content and card_content["trigger_ids"] == ["T4"]
+                and DELEGATE_TEMPLATE in card_content["allowed_templates"]):
+            recheck_t4_card(card_content, config)
         if args.group == "dispatch":
             # Before the ledger is opened, so no Run is created and no Grant is consumed.
             require_unsandboxed_dispatch(config.database.parent)
