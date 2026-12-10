@@ -290,6 +290,7 @@ class DeliveryService:
                        input_digests=inputs, policy_sha256=policy_hash)
         if view['gate'] == 'pending' and view['check_id'] is not None and not resume:
             raise LedgerError(30, '檢查仍待完成，請使用 resolve')
+        restart = {}
         if last['kind'] == 'check_started':
             old_id = last['payload']['check_id']
             staging = parent / (old_id + '.pending')
@@ -297,17 +298,14 @@ class DeliveryService:
             # The receipt is published atomically before the directory rename.
             if (lexists(launch) and not lexists(staging / 'check.receipt.json')
                     and not lexists(parent / old_id)):
-                launch_hash = _interrupted_launch(staging, binding | dict(check_id=old_id))
-                last = self._append(delivery_id, 'check_interrupted',
-                    dict(check_id=old_id, launch_sha256=launch_hash), operation_id='interrupt:' + old_id)
-        if last['kind'] == 'check_started':
+                restart = dict(previous_check_id=old_id,
+                    interrupted_launch_sha256=_interrupted_launch(staging, binding | dict(check_id=old_id)))
+        if last['kind'] == 'check_started' and not restart:
             started = last
         else:
             payload = dict(check_id=uuid4().hex, predecessor_seq=last['seq'], input_digests=inputs,
                 policy_sha256=policy_hash, source_manifest_sha256=receipt['source_manifest_sha256'], base_tree=receipt['base_tree'])
-            if last['kind'] == 'check_interrupted':
-                payload['previous_check_id'] = last['payload']['check_id']
-            started = self._append(delivery_id, 'check_started', payload)
+            started = self._append(delivery_id, 'check_started', payload | restart)
         check_id = started['payload']['check_id']
         folder, staging = parent / check_id, parent / (check_id + '.pending')
         if not lexists(folder) and not lexists(staging / 'check.receipt.json'):

@@ -36,8 +36,9 @@ def _delivery_description(kind, payload):
     if kind in {"invalidated", "discarded"}:
         action = "標記交付失效" if kind == "invalidated" else "捨棄交付"
         return f"{action}（{payload['reason']}）"
-    return {"sealed": "已封存交付", "check_started": "開始檢查交付", "verified": "主控已驗證交付",
-            "check_interrupted": "已確認中斷檢查的程序樹清空"}[kind]
+    if kind == "check_started" and "previous_check_id" in payload:
+        return "確認前次檢查程序樹已清空，重新檢查"
+    return {"sealed": "已封存交付", "check_started": "開始檢查交付", "verified": "主控已驗證交付"}[kind]
 
 
 def _timeline(card, grant, run_events, delivery_events):
