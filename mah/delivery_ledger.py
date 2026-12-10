@@ -35,6 +35,7 @@ FIELDS = {
                       'source_manifest_sha256', 'base_tree'},
     'check_finished': {'check_id', 'predecessor_seq', 'input_digests', 'policy_sha256',
                        'core_receipt_sha256', 'check_receipt_sha256', 'core_checks', 'checker_exited', 'result'},
+    'check_interrupted': {'check_id', 'launch_sha256'},
     'override': {'check_id', 'patch_sha256', 'input_digests', 'report_sha256s', 'policy_sha256',
                  'finding_ids', 'reason', 'approved_via', 'decision_ref', 'decision_sha256',
                  'source_manifest_sha256', 'base_tree'},
@@ -45,7 +46,7 @@ FIELDS = {
     'invalidated': {'reason', 'observation_sha256'},
     'discarded': {'reason', 'observation_sha256'},
 }
-ACTORS = {'sealed': {'mah'}, 'check_started': {'mah'}, 'check_finished': {'mah'},
+ACTORS = {'sealed': {'mah'}, 'check_started': {'mah'}, 'check_finished': {'mah'}, 'check_interrupted': {'mah'},
           'override': {'user'}, 'verified': {'controller'}, 'decision': {'user'},
           'invalidated': {'mah'}, 'discarded': {'mah', 'user'}}
 
@@ -80,7 +81,11 @@ def _typed_payload(kind, actor, payload):
         payload = json.loads(json.dumps(payload, allow_nan=False))
     except (ValueError, TypeError, RecursionError) as exc:
         raise LedgerError(20, 'Invalid event JSON') from exc
-    _require(isinstance(payload, dict) and payload.keys() == COMMON | FIELDS[kind]
+    required = COMMON | FIELDS[kind]
+    if kind == 'check_started' and isinstance(payload, dict) and 'previous_check_id' in payload:
+        required |= {'previous_check_id'}
+        _require(valid_id(ID, payload['previous_check_id']), 'Invalid previous check ID')
+    _require(isinstance(payload, dict) and payload.keys() == required
              and type(payload['schema_version']) is int and payload['schema_version'] == 1,
              'Event payload does not match its versioned whitelist')
     for key, value in payload.items():
@@ -390,6 +395,11 @@ class DeliveryLedger:
                 self._source_binding(sealed)
         if kind == 'check_finished':
             self._check_evidence(sealed, payload)
+        if kind == 'check_interrupted':
+            staging = self.root / sealed.run_id / 'checks' / (payload['check_id'] + '.pending')
+            raw = dw._read(staging, 'LAUNCHED')
+            _require(raw is not None and sha256(raw).hexdigest() == payload['launch_sha256'],
+                     'Interrupted launch record hash mismatch')
         with transaction(self.database) as db:
             replay = self._replay(db, delivery_id, operation_id, kind, actor, payload)
             if replay is not None:
@@ -462,18 +472,25 @@ class DeliveryLedger:
             return
         started = next((e for e in reversed(history) if e['kind'] == 'check_started'), None)
         finished = next((e for e in reversed(history) if e['kind'] == 'check_finished'), None)
-        pending = started is not None and (finished is None or started['seq'] > finished['seq'])
+        closed = next((e for e in reversed(history) if e['kind'] in {'check_finished', 'check_interrupted'}), None)
+        pending = started is not None and (closed is None or started['seq'] > closed['seq'])
         if kind == 'check_started':
+            previous = history[-1]['payload']['check_id'] if history[-1]['kind'] == 'check_interrupted' else None
             _require(not pending and p['predecessor_seq'] == view['seq'] and
+                     p.get('previous_check_id') == previous and
                      not any(e['kind'] == 'check_started' and e['payload']['check_id'] == p['check_id'] for e in history),
                      'A check is already pending or its ID/predecessor was reused')
+        elif kind == 'check_interrupted':
+            _require(pending and p['check_id'] == started['payload']['check_id'],
+                     'Interruption must close the latest pending check')
         elif kind == 'check_finished':
             _require(pending and p['predecessor_seq'] == started['seq'] and
                      all(p[k] == started['payload'][k] for k in ('check_id', 'input_digests', 'policy_sha256')),
                      'Finished result is not for the latest pending check')
             _gate(p['result'], sealed)
         elif kind in {'override', 'verified'}:
-            _require(not pending and finished is not None and p['check_id'] == view['check_id'], 'Latest completed check required')
+            _require(not pending and finished is not None and p['check_id'] == finished['payload']['check_id']
+                     and p['check_id'] == view['check_id'], 'Latest completed check required')
             if kind == 'override':
                 eligible, reports, ids = _gate(finished['payload']['result'], sealed)
                 _require(view['gate'] == 'blocked' and all(finished['payload']['core_checks'].values()) and eligible

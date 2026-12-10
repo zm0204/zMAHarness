@@ -210,11 +210,33 @@ def _stop(process, job):
             raise ProtocolError("checker process-tree cleanup could not be confirmed") from exc
 
 
-def _invoke(argv, staged_request, output, folder, deadline, *, observe_process=None, working_directory=None):
+@contextmanager
+def _observed_job(scope, closed):
+    job = scope.__enter__()
+    try:
+        yield job
+    finally:
+        scope.__exit__(*sys.exc_info())
+        closed()
+
+
+def _invoke(argv, staged_request, output, folder, deadline, *, observe_process=None, working_directory=None,
+            observe_launcher=None):
     if sys.platform not in ("linux", "win32"):
         raise ProtocolError("checker runner requires Windows or Linux")
     windows = os.name == "nt"
     scope = process_scope.WindowsJob() if windows else nullcontext()
+    stopped = False
+    if observe_launcher is not None:
+        tree_empty = observe_launcher("creating", None)
+        if windows:
+            def closed():
+                if stopped and assigned:
+                    observe_launcher("job_empty", process)
+            scope = _observed_job(scope, closed)
+        else:
+            # The launcher forwards the tree receipt alongside a separate stdin file.
+            argv = ("--tree-empty-file", str(tree_empty), "--prompt-file", os.devnull, *argv)
     command = [sys.executable, "-I", "-B", "-S", str(LAUNCHER),
                *argv, "--request", str(staged_request), "--output", str(output)]
     environment = _environment(folder)
@@ -229,9 +251,13 @@ def _invoke(argv, staged_request, output, folder, deadline, *, observe_process=N
         )
         assigned = False
         try:
+            if observe_launcher is not None:
+                observe_launcher("created", process)
             if job is not None:
                 job.assign(process.pid)
                 assigned = True
+                if observe_launcher is not None:
+                    observe_launcher("assigned", process)
             if observe_process is not None:
                 observe_process(process)
             for stream in (process.stdout, process.stderr):
@@ -241,7 +267,11 @@ def _invoke(argv, staged_request, output, folder, deadline, *, observe_process=N
             # The launcher can't start the checker until it belongs to the Windows job.
             if time.monotonic() >= deadline:
                 raise ProtocolError("checker timed out")
+            if observe_launcher is not None:
+                observe_launcher("releasing", process)
             process.stdin.write(b"1")
+            if observe_launcher is not None:
+                observe_launcher("released", process)
             while True:
                 if time.monotonic() >= deadline:
                     raise ProtocolError("checker timed out")
@@ -255,6 +285,7 @@ def _invoke(argv, staged_request, output, folder, deadline, *, observe_process=N
         finally:
             try:
                 _stop(process, job if assigned else None)
+                stopped = True
             finally:
                 for reader in readers:
                     reader.join(timeout=process_scope.CLEANUP_SECONDS)
@@ -286,11 +317,12 @@ def _core_verified(evidence, scan_input):
 
 def _run_gate(request, module_config, patch_path=None, core_evidence=None, *,
              module_seconds=MODULE_SECONDS, gate_seconds=GATE_SECONDS,
-             save_report=None, module_roots=(), source_roots=()):
+             save_report=None, module_roots=(), source_roots=(), observe_launcher=None):
     """Trust caller-owned core evidence and deployment roots; never execute worker config.
 
     save_report(raw_bytes, module_metadata) must durably preserve the bytes or raise.
     Without a callback the exact bytes are retained as report_base64 in the result.
+    observe_launcher(phase, process) supplies the Linux receipt path at "creating".
     """
     gate_deadline = time.monotonic() + gate_seconds
     try:
@@ -318,6 +350,7 @@ def _run_gate(request, module_config, patch_path=None, core_evidence=None, *,
 
     outcomes = []
     pinned = []
+    observer = {} if observe_launcher is None else {"observe_launcher": observe_launcher}
     for module in modules:
         try:
             pinned.append(_materials(module, request, module_roots, source_roots))
@@ -346,7 +379,7 @@ def _run_gate(request, module_config, patch_path=None, core_evidence=None, *,
                 staged_request.write_bytes(canonical_json(request))
                 output = folder / "report.sarif"
                 try:
-                    _invoke((executable, *module.argv[1:]), staged_request, output, folder, deadline)
+                    _invoke((executable, *module.argv[1:]), staged_request, output, folder, deadline, **observer)
                 finally:
                     if output.exists() and not is_link(output.lstat()) and output.is_file():
                         raw = read_file(output, MAX_REPORT_BYTES, "report output")
@@ -409,12 +442,13 @@ def _run_gate(request, module_config, patch_path=None, core_evidence=None, *,
 
 def run_gate(request, module_config, patch_path=None, core_evidence=None, *,
              module_seconds=MODULE_SECONDS, gate_seconds=GATE_SECONDS,
-             save_report=None, module_roots=(), source_roots=()):
+             save_report=None, module_roots=(), source_roots=(), observe_launcher=None):
     """Run the standalone gate; raw reports go to save_report or report_base64."""
     try:
         result = _run_gate(request, module_config, patch_path, core_evidence,
                            module_seconds=module_seconds, gate_seconds=gate_seconds,
-                           save_report=save_report, module_roots=module_roots, source_roots=source_roots)
+                           save_report=save_report, module_roots=module_roots, source_roots=source_roots,
+                           observe_launcher=observe_launcher)
     except (ProtocolError, OSError, ValueError, TypeError, RecursionError) as exc:
         result = _failure(str(exc), category="artifact_invalid")
     result["protocol_revision"] = validator.PROTOCOL_REVISION
