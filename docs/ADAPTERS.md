@@ -121,8 +121,12 @@ Worker 的輸出只留在 `<prefix>.stdout.pending`、`<prefix>.stderr.pending`�
 
 ### claude-print 委派實作
 
-只有使用者明確要求委派實作（T5）時，主控才會用 `mah delegate prepare` 出卡。每次派工都需要使用者同意。
 `mah route --task delegate_implement --mode worktree` 以唯讀方式檢查 `directory-v1` 路線。目錄候選、手打與預設回退都須通過 registry 寫入能力、啟用狀態、原生 CLI 與 `tested_cli` 的 major.minor 檢查及訂閱登入檢查，測試用的 `fake` 一律排除。
+
+- T4 只在 `route` 的 `t4.eligible` 為 `true` 時提議。GPT／Codex 主控須有不同額度池的推薦 Worker，且本機 `[triggers]` 的 `t4_delegate_enabled` 已啟用。開關預設為 `false`，留待後續整合後啟用。門檻由 `t4_codex_used_percent` 設定，預設 70%。
+- T4 只讀 ChatGPT 池的 `app_server` 快照。採用可確認仍未重設的最高用量視窗。快照須在 TTL 內，或符合既有例外，即額度吃緊或耗盡、視窗未重設、快照最多 24 小時。不同來源或池的快照會被擋下。同一來源及池的快照不含帳號資訊，因此無法偵測帳號切換。
+- `mah delegate prepare --trigger T4 --controller <gpt|codex>` 重新檢查資格並要求採用正常路由的推薦。池、快照、門檻和評估時間納入卡片雜湊。`mah card create` 再讀取主控與 Worker 的快取。已知 Worker 額度用完或冷卻中時，兩個步驟都會拒絕。Worker 額度未知時可繼續檢查其餘條件。
+- T5 預設走 `mah delegate prepare`，適用於使用者明確要求把具名修改委派出去。Claude 主控明確委派給 Claude 時可帶 `--controller claude`，卡片會標明兩者共用家族與額度池，以及對額度與視角的影響。每張卡都要單獨核准，核准後最多派工一次。
 
 Worker 只有 `Read` 與 `Edit` 工具，不能執行指令，只能在可拋棄的工作區修改。交付須通過安全閘門與主控驗收，絕不自動合併。
 
@@ -138,8 +142,7 @@ Worker 只有 `Read` 與 `Edit` 工具，不能執行指令，只能在可拋棄
 
 `codex-exec`（[`codex_exec.py`](../mah/adapters/codex_exec.py)）只啟動原生 `codex.exe`，**只支援 Context-Bundle**。`-s read-only` 無法把讀取範圍綁在 Disposable Worktree 內。
 
-- Disposable Worktree 與非唯讀模板一律在預留 Grant 之前以結束碼 17 拒絕。`defaults.delegate_implement.adapter` 的設定預設值仍是
-  `codex-exec`。以 `codex-exec` 為目標的 `delegate-implement` 卡片在建立時會以結束碼 2 拒絕。
+- Disposable Worktree 與非唯讀模板一律在預留 Grant 之前以結束碼 17 拒絕。以 `codex-exec` 為目標的 `delegate-implement` 卡片在建立時會以結束碼 2 拒絕。
 - 執行期間 JSONL 只要出現 `agent_message`、`reasoning`、`error` 以外的 item（0.154.0 的工具類有 `command_execution`、`file_change`、
   `mcp_tool_call`、`collab_tool_call`、`web_search`、`todo_list`，也包括日後新增的類型），結果一律判為 `FAILED`，原因 `codex_tool_item_observed`，
   不寫出 `result.json` 與 `DONE`；收據的 `observation.tool_items` 記錄實際類型。`error` 是 CLI 的提示（smoke 中為 Code Mode 不可用），不算工具。

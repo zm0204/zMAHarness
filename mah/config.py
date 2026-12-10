@@ -25,7 +25,8 @@ DEFAULTS = {
     },
     "triggers": {"t1_failed_fix_rounds": 2, "t2_risky_diff_lines": 80,
                  "t2_risky_paths": ["auth", "security", "migration", "permission"],
-                 "t3_read_files": 15, "t3_read_kb": 200, "t4_codex_used_percent": 70},
+                 "t3_read_files": 15, "t3_read_kb": 200, "t4_codex_used_percent": 70,
+                 "t4_delegate_enabled": False},
     "verify": {"allowed_command_prefixes": ["pytest", "npm test", "npm run test", "dotnet test"],
                "timeout_s": 900},
     "privacy": {"retain_run_dirs_days": 30},
@@ -140,7 +141,7 @@ def _merge(defaults, supplied, prefix=""):
                    any(character in item for character in ("\r", "\n", "\0")) for item in value):
                 raise ConfigError(f"{name} 必須是單行文字陣列")
             value = value.copy()
-        elif isinstance(value, int):
+        elif type(value) is int:
             if name == "triggers.t4_codex_used_percent":
                 valid = 0 <= value <= 100
             elif name == "api.connect_timeout_s":
