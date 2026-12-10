@@ -1,4 +1,4 @@
-"""Named edits for the internal offline Worker; never executes arbitrary edit code."""
+"""Synthetic Worker for the fake Adapter only, with fixed named edits."""
 import argparse
 import json
 from pathlib import Path
