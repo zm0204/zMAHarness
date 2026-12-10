@@ -10,7 +10,6 @@ receipt-integrity reason string.
 """
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
-import errno
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -31,7 +30,8 @@ from ..executable_path import refuse_inside_roots
 from ..ledger import (AGY_OUTPUT_CONFLICT, READ_ONLY_TEMPLATES, TARGET_ID, TEMPLATE_TIMEOUTS,
                       EXECUTION_TERMINAL_STATES as TERMINAL_STATES,
                       LedgerError, event, path_identity, require_bound_workspace, timestamp, valid_id)
-from ..run_manager import _bytes, _publish, _read, _result_document, record_observation
+from ..run_manager import (_bytes, _definite_spawn_error, _publish, _read, _result_document,
+                           _write_tree_is_empty, record_observation)
 from ..verifier import Verifier, _template_valid, requirements_for
 from .cli_common import (CAPTURE_STATES, InvocationPlan, _bundle_workspace_snapshot, _count, _invocation_snapshot,
                          _json, _require_bundle_directory, _response_agrees, _response_schema)
@@ -450,6 +450,8 @@ class CliWorkerAdapter:
             try:
                 require_bound_workspace(cwd, launch_scope)
                 owner, exit_code, termination = self._run_write(plan, audit, Path(temporary))
+                if termination == "not_started":
+                    return service.result(run_id) | audit.counts()
                 failure = audit.failure
                 result = None
                 if termination == "exited" and failure is None:
@@ -479,8 +481,8 @@ class CliWorkerAdapter:
                 if termination in {"interrupted", "timeout"}:
                     manager.record_write_exit(run_id, exit_code, termination, None)
                     raise LedgerError(20, "Claude 程序樹已清空，但無法封存執行證據") from exc
-                state = manager.ledger.get_run(run_id)["state"]
-                manager.ledger.transition(run_id, state, "SUBMISSION_UNKNOWN")
+                if manager.mark_write_submission_unknown(run_id) == "FAILED":
+                    return service.result(run_id) | audit.counts()
                 raise LedgerError(21, "無法封存 Claude 執行證據，請保留 Run 檢查") from exc
         manager.record_write_exit(run_id, exit_code, termination, failure)
         report = service.collect(run_id) if raw is not None else service.result(run_id)
@@ -495,28 +497,48 @@ class CliWorkerAdapter:
         windows = os.name == "nt"
         windows_scope = contained_runner.process_scope.WindowsJob() if windows else nullcontext()
         argv = [sys.executable, "-I", "-B", "-S", str(contained_runner.LAUNCHER)]
-        tree_empty = folder / "tree-empty"
+        tree_empty = plan.stdin_file.parent / "tree-empty"
         if not windows:
+            try:
+                tree_empty.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise ProtocolError("Claude tree-empty marker already exists")
             argv += ["--tree-empty-file", str(tree_empty)]
         argv += ["--prompt-file", str(plan.stdin_file), *plan.argv]
         out_path, err_path = folder / "stdout", folder / "stderr"
         deadline = self._clock() + plan.timeout_s
         termination = "exited"
+        release_pending = False
+        environment = self.worker_environment()
         with windows_scope as job, out_path.open("xb") as stdout, err_path.open("xb") as stderr, out_path.open("rb") as reader:
-            process = self._spawn(argv, cwd=plan.cwd, env=self.worker_environment(), shell=False,
-                stdin=subprocess.PIPE, stdout=stdout, stderr=stderr, start_new_session=not windows,
-                creationflags=subprocess.CREATE_NO_WINDOW if windows else 0)
+            try:
+                process = self._spawn(argv, cwd=plan.cwd, env=environment, shell=False,
+                    stdin=subprocess.PIPE, stdout=stdout, stderr=stderr, start_new_session=not windows,
+                    creationflags=subprocess.CREATE_NO_WINDOW if windows else 0)
+            except OSError as exc:
+                detail = {"errno": exc.errno, "winerror": getattr(exc, "winerror", None)}
+                if not _definite_spawn_error(**detail):
+                    raise
+                self.manager.record_write_not_started(plan.run_id, plan.metadata, detail)
+                return None, None, "not_started"
             assigned = False
             identity = None
             try:
                 if job is not None:
                     job.assign(process.pid)
                     assigned = True
-                identity = self.manager.mark_running(plan.run_id, pid=process.pid)
+                identity = self.manager.mark_running(plan.run_id, pid=process.pid,
+                    write_containment="windows-job" if assigned else "linux-subreaper")
                 if self._clock() < deadline:
+                    self.manager.mark_write_releasing(plan.run_id, identity)
+                    release_pending = True
                     process.stdin.write(b"1")
                     process.stdin.flush()
-                while True:
+                else:
+                    termination = "timeout"
+                while release_pending:
                     self._audit_write_output(audit, reader, err_path)
                     if audit.failure or process.poll() is not None:
                         break
@@ -529,7 +551,7 @@ class CliWorkerAdapter:
                 termination = "interrupted"
             finally:
                 contained_runner._stop(process, job if assigned else None)
-            if identity is None or (not windows and not tree_empty.is_file()):
+            if identity is None or (release_pending and not windows and not _write_tree_is_empty(tree_empty)):
                 raise ProtocolError("Claude process-tree observation could not be confirmed")
             if termination == "exited":
                 self._audit_write_output(audit, reader, err_path, eof=True)
@@ -688,7 +710,7 @@ class CliWorkerAdapter:
                                       env=self.worker_environment(), shell=False)
             except OSError as exc:
                 winerror = getattr(exc, "winerror", None)
-                confirmed = (exc.errno in (errno.ENOENT, errno.EACCES, errno.ENOEXEC) or winerror in (2, 3, 5, 193))
+                confirmed = _definite_spawn_error(exc.errno, winerror)
                 detail = {"errno": exc.errno, "winerror": winerror}
                 error = "process_not_started" if confirmed else "process_launch_unknown"
                 return CliLaunchHandle(plan, None, None, started_at, clock_started, error, detail)

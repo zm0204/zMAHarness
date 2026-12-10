@@ -1,7 +1,9 @@
 """Claude write launch with a Python-only claude.exe stand-in and real snapshot edits."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+import errno
 from hashlib import sha256
 from io import StringIO
 import json
@@ -11,6 +13,7 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Barrier
 from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
@@ -233,6 +236,199 @@ class ClaudeWriteTests(unittest.TestCase):
         self.assertFalse((self.directory / "DONE").exists())
         self.assert_stopped()
 
+    def assert_launch_state(self, state, *, used, active):
+        run = self.ledger.get_run(self.run_id)
+        self.assertEqual(run["state"] if run else None, state)
+        self.assertEqual(self.ledger.get_grant(self.grant)["used_dispatches"], used)
+        self.assertEqual([run["run_id"] for run in self.manager.status()], [self.run_id] if active else [])
+
+    def cli_dispatch(self, run_id=None):
+        with (patch.object(cli, "create_adapter", return_value=self.adapter),
+              patch.object(cli, "RunManager", return_value=self.manager)):
+            return self.cli("dispatch", "--grant", self.grant, "--run-id", run_id or self.run_id,
+                "--template", "delegate-implement", "--adapter", "claude-print", "--model", "sonnet",
+                "--effort", "low", "--task-file", self.directory / "task.md", "--workspace", self.snapshot.workspace)
+
+    def fail_launcher_spawn(self, error):
+        def spawn(argv, **options):
+            if argv[0] == str(self.exe):
+                return self.spawn(argv, **options)
+            raise error
+        return patch.object(self.adapter, "_spawn", side_effect=spawn)
+
+    def launch_details(self, state):
+        with transaction(self.manager.database) as db:
+            return [json.loads(row[0]) for row in db.execute(
+                "SELECT detail_json FROM run_events WHERE run_id=? AND to_state=? ORDER BY id", (self.run_id, state))]
+
+    def test_rejection_before_reservation_and_cancellation_before_claim(self):
+        self.prepare(card_version="0.0.0")
+        self.assertEqual(self.cli_dispatch()[0], 10)
+        self.assert_launch_state(None, used=0, active=False)
+        for method in ("prepare", "claim_launch"):
+            with self.subTest(method=method):
+                self.prepare()
+                with patch.object(self.manager, method, side_effect=OSError(errno.EIO, "before claim")):
+                    self.assertEqual(self.cli_dispatch()[0], 2)
+                self.assert_launch_state("CANCELLED", used=0, active=False)
+                self.assertFalse(self.launch_details("LAUNCHING"))
+        self.assertEqual(self.launches, [])
+        self.assertFalse(self.exe.with_suffix(".pid").exists())
+
+    def test_definite_spawn_errors_close_without_collecting_or_refunding(self):
+        for number, winerror in [(value, None) for value in (errno.ENOENT, errno.EACCES, errno.ENOEXEC)] + [
+                (None, value) for value in (2, 3, 5, 193)]:
+            with self.subTest(errno=number, winerror=winerror):
+                self.prepare()
+                error = OSError(number, "definite spawn failure")
+                error.winerror = winerror
+                with self.fail_launcher_spawn(error):
+                    code, stdout, stderr = self.cli_dispatch()
+                self.assertEqual(code, 20, stderr)
+                self.assertEqual(json.loads(stdout)["state_reason"], "process_not_started")
+                self.assert_launch_state("FAILED", used=1, active=False)
+                self.assertEqual(self.ledger.get_grant(self.grant)["status"], "EXHAUSTED")
+                receipt = self.directory / "termination.receipt.json"
+                self.assertEqual(json.loads(receipt.read_bytes()), dict(run_id=self.run_id, termination="not_started",
+                    invocation_sha256=sha256((self.directory / "invocation.json").read_bytes()).hexdigest(),
+                    errno=number, winerror=winerror))
+                self.assertEqual(self.launch_details("FAILED")[0]["termination_receipt_sha256"],
+                                 sha256(receipt.read_bytes()).hexdigest())
+                self.assertFalse(self.launch_details("COLLECTING"))
+                self.assertEqual(self.cli_dispatch("claude-" + uuid4().hex)[0], 11)
+        self.assertEqual(self.launches, [])
+        self.assertFalse(self.exe.with_suffix(".pid").exists())
+
+    def test_ambiguous_spawn_error_keeps_active(self):
+        self.prepare()
+        with self.fail_launcher_spawn(OSError(errno.EIO, "ambiguous spawn failure")):
+            self.assertEqual(self.cli_dispatch()[0], 21)
+        self.assert_launch_state("SUBMISSION_UNKNOWN", used=1, active=True)
+        self.assertFalse((self.directory / "termination.receipt.json").exists())
+        self.assertEqual(self.launches, [])
+        self.assertFalse(self.exe.with_suffix(".pid").exists())
+        with self.assertRaisesRegex(LedgerError, "缺少 launcher") as raised:
+            self.resolve_failure()
+        self.assertEqual(raised.exception.code, 20)
+
+    def test_definite_errno_outside_spawn_does_not_prove_no_process(self):
+        self.prepare()
+        responses = [self.adapter.worker_environment(), OSError(errno.EACCES, "before spawn")]
+        with patch.object(self.adapter, "worker_environment", side_effect=responses):
+            self.assertEqual(self.cli_dispatch()[0], 21)
+        self.assert_launch_state("SUBMISSION_UNKNOWN", used=1, active=True)
+        self.assertFalse((self.directory / "termination.receipt.json").exists())
+        self.assertEqual(self.launches, [])
+
+    def test_termination_receipt_recovers_rolled_back_transition(self):
+        self.prepare()
+        change = self.manager._change
+
+        def rollback(db, run, state, **details):
+            if state == "FAILED":
+                raise RuntimeError("controller stopped before committing FAILED")
+            return change(db, run, state, **details)
+
+        with (self.fail_launcher_spawn(OSError(errno.ENOENT, "not started")),
+              patch.object(self.manager, "_change", side_effect=rollback), self.assertRaises(RuntimeError)):
+            self.dispatch()
+        self.assert_launch_state("LAUNCHING", used=1, active=True)
+        path = self.directory / "termination.receipt.json"
+        raw = path.read_bytes()
+        path.write_bytes(dw.canonical(json.loads(raw) | {"invocation_sha256": "0" * 64}))
+        with self.assertRaisesRegex(LedgerError, "缺少 launcher"):
+            self.resolve_failure()
+        path.write_bytes(raw)
+        self.assertEqual(self.resolve_failure()["state_reason"], "process_not_started")
+        self.assert_launch_state("FAILED", used=1, active=False)
+
+    def resolve_failure(self):
+        return DeliveryService(self.manager).resolve(self.run_id, action="mark_failed", reason="操作者中斷")
+
+    def stop_before_release(self, method="mark_write_releasing", error=None):
+        launchers = []
+
+        def track(argv, **options):
+            process = self.spawn(argv, **options)
+            if argv[0] != str(self.exe):
+                launchers.append(process)
+            return process
+
+        def interrupt(*args, **kwargs):
+            self.assertIsNone(launchers[0].poll())
+            self.assertFalse(self.exe.with_suffix(".pid").exists())
+            raise error or runner.ProtocolError("injected before release")
+
+        with (patch.object(self.adapter, "_spawn", side_effect=track),
+              patch.object(self.manager, method, side_effect=interrupt),
+              self.assertRaises(type(error) if error else LedgerError) as raised):
+            self.dispatch()
+        if error is None:
+            self.assertEqual(raised.exception.code, 21)
+        self.assertIsNotNone(launchers[0].poll())
+        self.assertFalse(self.exe.with_suffix(".pid").exists())
+        return launchers[0].pid
+
+    def test_controller_disappears_between_spawn_and_mark_running(self):
+        self.prepare()
+        self.stop_before_release("mark_running", BaseException("controller gone"))
+        self.assert_launch_state("LAUNCHING", used=1, active=True)
+        self.assertFalse(self.launch_details("RUNNING"))
+        with (patch.object(self.manager, "process_probe", return_value=("gone", None)),
+              self.assertRaisesRegex(LedgerError, "主控程序消失") as raised):
+            self.resolve_failure()
+        self.assertEqual(raised.exception.code, 20)
+        self.assert_launch_state("LAUNCHING", used=1, active=True)
+
+    def test_waiting_launcher_requires_creation_identity_and_unsealed_run(self):
+        self.prepare()
+        pid = self.stop_before_release()
+        self.assert_launch_state("SUBMISSION_UNKNOWN", used=1, active=True)
+        detail, = self.launch_details("RUNNING")
+        self.assertEqual(detail["write_launch"]["stage"], "waiting")
+        self.assertEqual(detail["process"]["pid"], pid)
+        for status in (("alive", "reused"), ("gone", "mismatched"), ("unknown", None)):
+            with (self.subTest(status=status), patch.object(self.manager, "process_probe", return_value=status),
+                  self.assertRaisesRegex(LedgerError, "無法確認已結束")):
+                self.resolve_failure()
+        with (patch.object(self.manager, "process_probe", side_effect=PermissionError),
+              self.assertRaisesRegex(LedgerError, "無法確認已結束")):
+            self.resolve_failure()
+        with transaction(self.manager.database) as db:
+            db.execute("UPDATE run_events SET detail_json=? WHERE run_id=? AND to_state='RUNNING'",
+                       (dump(detail | {"process": {"pid": pid}}), self.run_id))
+        with self.assertRaisesRegex(LedgerError, "無法確認已結束"):
+            self.resolve_failure()
+        with transaction(self.manager.database) as db:
+            db.execute("UPDATE run_events SET detail_json=? WHERE run_id=? AND to_state='RUNNING'",
+                       (dump(detail), self.run_id))
+        sealed = self.directory / "delivery" / self.run_id
+        sealed.mkdir(parents=True)
+        with self.assertRaisesRegex(LedgerError, "已有封存交付"):
+            self.resolve_failure()
+        self.assert_launch_state("SUBMISSION_UNKNOWN", used=1, active=True)
+        sealed.rmdir()
+        self.assertEqual(self.resolve_failure()["state"], "FAILED")
+        self.assert_launch_state("FAILED", used=1, active=False)
+
+    def test_parallel_resolve_closes_waiting_launcher_once(self):
+        self.prepare()
+        self.stop_before_release()
+        barrier = Barrier(2)
+
+        def resolve():
+            barrier.wait(timeout=10)
+            try:
+                return self.resolve_failure()["state"]
+            except LedgerError as exc:
+                return exc.code, str(exc)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _: resolve(), range(2)))
+        self.assertCountEqual(outcomes, ["FAILED", (20, "Run 已結案")])
+        self.assertEqual(len(self.launch_details("FAILED")), 1)
+        self.assert_launch_state("FAILED", used=1, active=False)
+
     def test_fixed_argv_and_scope(self):
         argv = self.adapter.build_write_argv(self.exe, run_id="unused", model="sonnet", effort="low")
         self.assertEqual(argv[:-1], (str(self.exe), *WRITE_FLAGS))
@@ -327,7 +523,7 @@ class ClaudeWriteTests(unittest.TestCase):
         grant = self.ledger.get_grant(self.grant)
         self.assertEqual((grant["status"], grant["used_dispatches"]), ("EXHAUSTED", 1))
 
-    def test_unconfirmed_interrupt_stays_active_until_launch_process_is_gone(self):
+    def test_released_interrupt_without_receipt_requires_whole_tree_evidence(self):
         self.prepare(scenario="interrupted")
         stop = runner._stop
 
@@ -337,9 +533,16 @@ class ClaudeWriteTests(unittest.TestCase):
 
         with (patch.object(self.adapter, "_audit_write_output", side_effect=self.interrupt_after_edit),
               patch.object(runner, "_stop", side_effect=stop_without_confirmation),
-              self.assertRaisesRegex(LedgerError, "無法封存")):
+              self.assertRaisesRegex(LedgerError, "無法封存") as raised):
             self.dispatch()
-        self.assertEqual(self.manager.status()[0]["state"], "SUBMISSION_UNKNOWN")
+        self.assertEqual(raised.exception.code, 21)
+        self.assert_launch_state("SUBMISSION_UNKNOWN", used=1, active=True)
+        waiting, released = self.launch_details("RUNNING")
+        self.assertEqual(released["process"], waiting["process"])
+        self.assertEqual(released["write_launch"]["stage"], "release_pending")
+        self.assertEqual(probe_process(released["process"]["pid"])[0], "gone")
+        self.assertEqual(probe_process(int(self.exe.with_suffix(".pid").read_text(encoding="ascii")))[0], "gone")
+        self.assertFalse((self.directory / "process.receipt.json").exists())
         self.assertNotEqual(self.cli("collect", self.run_id)[0], 0)
         cli_args = ("resolve", self.run_id, "--mark-failed", "--reason", "操作者中斷")
         sealed = self.directory / ".pending" / ("delivery-" + self.run_id) / "SEALED"
@@ -347,9 +550,26 @@ class ClaudeWriteTests(unittest.TestCase):
         sealed.touch()
         self.assertIn("已有封存交付", self.cli(*cli_args)[2])
         sealed.unlink()
-        code, stdout, stderr = self.cli(*cli_args)
-        self.assertEqual(code, 0, stderr)
-        report = json.loads(stdout)
+        if sys.platform == "linux":
+            marker = self.directory / "tree-empty"
+            saved = marker.rename(self.directory / "tree-empty.saved")
+            with self.assertRaisesRegex(LedgerError, "整棵程序樹") as denied:
+                self.resolve_failure()
+            saved.rename(marker)
+            report = self.resolve_failure()
+        else:
+            owner = self.launch_details("LAUNCHING")[0]["process"]["pid"]
+            self.assertEqual(owner, os.getpid())
+            with self.assertRaisesRegex(LedgerError, "整棵程序樹") as denied:
+                self.resolve_failure()
+            with patch.object(self.manager, "process_probe", side_effect=lambda pid: (
+                    ("alive", "reused-owner") if pid == owner else probe_process(pid))):
+                with self.assertRaisesRegex(LedgerError, "整棵程序樹"):
+                    self.resolve_failure()
+            with patch.object(self.manager, "process_probe", side_effect=lambda pid: (
+                    ("gone", None) if pid == owner else probe_process(pid))):
+                report = self.resolve_failure()
+        self.assertEqual(denied.exception.code, 20)
         self.assertEqual((report["state"], report["state_reason"], report["delivery"]), ("FAILED", "操作者中斷", None))
         self.assertEqual(self.manager.status(), [])
         self.assertEqual(self.ledger.get_grant(self.grant)["used_dispatches"], 1)

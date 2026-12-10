@@ -416,25 +416,27 @@ class DeliveryService:
         with transaction(self.manager.database) as db:
             run = self.manager._run(db, run_id)
             _require(run['template'] == 'delegate-implement', '需要實作交付 Run')
-            delivery = db.execute('SELECT delivery_id FROM deliveries WHERE run_id=?', (run_id,)).fetchone()
             state = run['state']
+            _require(state != 'FAILED', 'Run 已結案')
+            delivery = db.execute('SELECT delivery_id FROM deliveries WHERE run_id=?', (run_id,)).fetchone()
             if state in {'SUBMISSION_UNKNOWN', 'LAUNCHING', 'LAUNCHED', 'RUNNING'}:
-                folder = self.manager.root / run_id
+                folder = self.manager._directory(run_id)
                 _require(delivery is None and not lexists(folder / 'delivery' / run_id)
                          and not lexists(folder / '.pending' / ('delivery-' + run_id) / 'SEALED'),
-                         '已有封存交付，不能以程序消失標記失敗')
-                for recorded_state in ('RUNNING', 'LAUNCHED', 'LAUNCHING'):
-                    status, process = self.manager._last_process(db, run, recorded_state)
-                    if status != 'missing':
-                        break
-                _require(status == 'gone', '啟動程序仍存在或無法確認已結束，不能標記失敗')
-                self.manager._change(db, run, 'FAILED', reason=reason, evidence={'process': process})
+                         '已有封存交付，不能以啟動中斷標記失敗')
+                evidence = self.manager.write_launch_end_evidence(db, run)
+                failure = 'process_not_started' if 'termination_receipt_sha256' in evidence else reason
+                self.manager._change(db, run, 'FAILED', reason=failure, evidence=evidence | {'user_reason': reason})
             else:
-                _require(state in {'COLLECTING', 'DELIVERED', 'FAILED'}, '只有未驗收交付可附原因標為失敗')
-                if delivery is None and state != 'FAILED':
+                _require(state in {'COLLECTING', 'DELIVERED'}, '只有未驗收交付可附原因標為失敗')
+                if delivery is None:
                     self.manager._change(db, run, 'FAILED', reason=reason)
         if delivery:
-            self._append(delivery[0], 'discarded', dict(reason=reason, observation_sha256=digest(reason)))
+            try:
+                self._append(delivery[0], 'discarded', dict(reason=reason, observation_sha256=digest(reason)))
+            except LedgerError:
+                _require(self.ledger.get_run(run_id)['state'] != 'FAILED', 'Run 已結案')
+                raise
         return self.result(run_id)
 
     def command(self, args):
