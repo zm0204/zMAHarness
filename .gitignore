@@ -46,6 +46,7 @@
 !/mah/run_manager.py
 !/tests/v2/test_run_manager.py
 !/mah/fake_adapter.py
+!/mah/_fake_worker.py
 !/mah/verifier.py
 !/tests/v2/test_verifier.py
 !/templates/
@@ -247,7 +248,6 @@
 !/docs/v2/PHASE5B_C2.md
 !/mah/delivery_service.py
 !/tests/v2/test_delivery_service.py
-!/tests/v2/fixtures/delivery_worker.py
 !/mah/windows_streams.py
 !/mah/delegate_card.py
 !/tests/v2/test_delegate_card.py

@@ -1,6 +1,6 @@
 # zMAHarness 離線安全示範
 
-安裝 Git 和 Python 3.11 以上版本，然後從 zMAHarness 的 `git clone` 根目錄執行。示範會使用 clone 內的 `tests/v2/fixtures/delivery_worker.py`。四個情境都使用帳本或合成 Worker，在本機執行，無需模型帳號。
+安裝 Git 和 Python 3.11 以上版本，然後從 zMAHarness 的 `git clone` 根目錄執行。示範透過 FakeAdapter 使用 `mah/_fake_worker.py` 內的合成 Worker。四個情境都使用帳本或合成 Worker，在本機執行，無需模型帳號。
 
 ```sh
 python examples/security-demo/run.py all
