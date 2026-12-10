@@ -1,5 +1,5 @@
 # zMAHarness 模型目錄。由維護者管理；程式只讀。
-# 規則：表裡沒有的模型一律「未分級」，可手動指定，但不會自動推薦。不要讓程式或 AI 猜等級。
+# 規則：表裡沒有的模型一律「未分級」，僅唯讀任務可手動指定。不要讓程式或 AI 猜等級。
 # 目錄只影響推薦，不影響授權：card create／dispatch 不讀這個檔；Orchestrator 由 registry 硬性拒絕。
 schema_version = 1
 updated = "2026-12-03"
@@ -283,6 +283,21 @@ picks = [
   { model = "claude-sonnet", effort = "medium" },    # 額度備援
   { model = "gpt-6.2-sol", effort = "medium" },      # 額度備援
 ]
+
+[[cells]]
+task = "delegate_implement"
+level = "light"
+picks = [{ model = "claude-sonnet", effort = "low" }]
+
+[[cells]]
+task = "delegate_implement"
+level = "standard"
+picks = [{ model = "claude-sonnet", effort = "low" }]
+
+[[cells]]
+task = "delegate_implement"
+level = "deep"
+picks = [{ model = "claude-sonnet", effort = "low" }]
 
 # ───────────── 選項 3 ─────────────
 [option3]

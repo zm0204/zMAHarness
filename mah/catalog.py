@@ -14,7 +14,7 @@ SUPPORTED_SCHEMA_VERSIONS = frozenset({1})
 MODEL_STATUSES = frozenset({"recommended", "selectable", "refused"})
 MODEL_COSTS = frozenset({"economy", "premium"})
 MODEL_BILLINGS = frozenset({"subscription", "cloud_api", "local"})
-TASKS = frozenset({"review", "second_opinion", "research"})
+TASKS = frozenset({"review", "second_opinion", "research", "delegate_implement"})
 LEVELS = ("light", "standard", "deep")
 OPTION3_KEYS = frozenset({"save", "upgrade"})
 
@@ -129,6 +129,8 @@ class Catalog:
         by_level = {cell.level: cell for cell in self.cells if cell.task == task}
         if level in by_level:
             return by_level[level]
+        if task == "delegate_implement":
+            return None
         index = LEVELS.index(level)
         # Missing cells fall back to higher levels first, then lower levels (spec §2.3).
         for candidate in (*LEVELS[index + 1:], *reversed(LEVELS[:index])):

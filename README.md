@@ -98,7 +98,8 @@ Skill 舊名為 `harness`。重跑安裝時，若 `.agents/skills` 或 `.claude/
 
 ### 委派實作
 
-只有 `claude-print` 支援 `delegate-implement`。只有在使用者明確要求委派實作（T5）時，主控才會用 `mah delegate prepare` 出卡。每次派工都需要使用者同意。`mah route` 仍不會推薦委派實作。
+只有 `claude-print` 支援 `delegate-implement`。只有在使用者明確要求委派實作（T5）時，主控才會用 `mah delegate prepare` 出卡。每次派工都需要使用者同意。
+`mah route --task delegate_implement --mode worktree` 以唯讀方式檢查無 Git 的 `directory-v1` 快照路線，預設建議 `claude-print / sonnet / low`，以既有額度快照排序。主控為 Claude 時會拒絕同家族推薦，委派實作也不接受 `--mode bundle`。
 
 Worker 只有 `Read` 與 `Edit` 工具，不能執行指令，只能在可拋棄的工作區修改。交付須通過安全閘門與主控驗收，絕不自動合併。寫入派工允許同一 minor 版本（`2.1.x`）內的更新，minor 或 major 版本一旦變更即拒絕。
 

@@ -98,7 +98,8 @@ Both modes bind the approved scope and keep receipts. Even after verification su
 
 ### Delegated implementation
 
-Only `claude-print` supports `delegate-implement`. The controller creates a card with `mah delegate prepare` only when the user explicitly requests delegated implementation (T5). Each dispatch requires the user's consent. `mah route` still does not recommend delegated implementation.
+Only `claude-print` supports `delegate-implement`. The controller creates a card with `mah delegate prepare` only when the user explicitly requests delegated implementation (T5). Each dispatch requires the user's consent.
+`mah route --task delegate_implement --mode worktree` checks eligibility for a Git-free `directory-v1` snapshot with `claude-print / sonnet / low` as the default and ranks using existing quota snapshots. It rejects same-family recommendations for a Claude controller and rejects `--mode bundle`.
 
 The Worker has only the `Read` and `Edit` tools, cannot run commands, and can make changes only in a disposable workspace. Delivery must pass the safety gate and the controller's acceptance checks. Changes are never merged automatically. Write dispatches allow updates within the same minor release series (`2.1.x`) and are refused if the minor or major version changes.
 
