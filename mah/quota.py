@@ -11,10 +11,13 @@ import subprocess
 
 from . import login_status, process_tree
 from .adapters import registry
-from .catalog import load_catalog, local_catalog_path
+from .adapters.api_providers import LOCAL_PROVIDER_KINDS, split_provider_model
+from .adapters.cli_common import _json
+from .catalog import RoutingSettings, load_catalog, local_catalog_path
 from .config import adapter_enabled
 from .db import connect_read_only
 from .executable_path import inside_roots
+from .ledger import RUN_ID, LedgerError, valid_id
 from .model_detect import (
     OVERALL_TIMEOUT_SECONDS,
     PARTIAL_TIMEOUT_WARNING,
@@ -26,7 +29,9 @@ from .model_detect import (
     update_routing_cache,
     write_routing_cache,
 )
-from .worker_failure import AGY_MAX_COOLDOWN, AGY_STDERR_MAX_BYTES, _agy_429
+from .worker_failure import (
+    AGY_MAX_COOLDOWN, AGY_STDERR_MAX_BYTES, API_MAX_RETRY_AFTER, WORKER_FAILURE_CLASSIFIER, _agy_429,
+)
 
 QUOTA_TIMEOUT_SECONDS = 10
 STALE_SNAPSHOT_MAX_AGE = timedelta(hours=24)
@@ -66,7 +71,7 @@ class QuotaState:
     state: str  # "ok" | "tight" | "exhausted" | "cooling" | "unknown"
     windows: tuple[QuotaWindow, ...] = ()
     until: str | None = None
-    source: str = "none"  # "app_server" | "claude_usage" | "agy_429" | "none"
+    source: str = "none"
     fetched_at: str | None = None
     stale: bool = False
     age_seconds: int | None = None
@@ -418,6 +423,23 @@ def _parse_agy_429_cooldown(stderr_text, finished_at, *, unknown_minutes):
     return match[2] if match is not None else None
 
 
+def _legacy_agy_cooldown(row, finished_at, runs_root, catalog, unknown_minutes):
+    stderr_file = runs_root / row["run_id"] / "agy.stderr.txt"
+    try:
+        with stderr_file.open("rb") as handle:
+            raw = handle.read(AGY_STDERR_MAX_BYTES)
+    except OSError:
+        return None
+    until = _parse_agy_429_cooldown(
+        raw.decode("utf-8", errors="replace"), finished_at, unknown_minutes=unknown_minutes,
+    )
+    if until is None:
+        return None
+    model = row["model_requested"]
+    route = catalog.classify_adapter_id("agy-print", model)[3] if catalog is not None else None
+    return route.quota if route is not None else f"agy:id:{model}", until
+
+
 def derive_agy_cooldowns(config, catalog, *, now=None):
     """Read-only derivation of active agy 429 cooldowns from ledger + run stderr receipts (spec §4.5)."""
     moment = now or datetime.now(UTC)
@@ -445,36 +467,122 @@ def derive_agy_cooldowns(config, catalog, *, now=None):
         finished_at = _parse_iso(row["finished_at"])
         if finished_at is None or finished_at < cutoff:
             continue
-        stderr_file = runs_root / row["run_id"] / "agy.stderr.txt"
-        try:
-            with stderr_file.open("rb") as handle:
-                raw = handle.read(AGY_STDERR_MAX_BYTES)
-        except OSError:
-            continue
-        cooldown_until = _parse_agy_429_cooldown(
-            raw.decode("utf-8", errors="replace"), finished_at, unknown_minutes=unknown_minutes,
-        )
-        if cooldown_until is None or cooldown_until <= moment:
-            continue
-
-        model_requested = row["model_requested"]
-        pool = None
-        if catalog is not None:
-            kind, _model, _effort, route = catalog.classify_adapter_id("agy-print", model_requested)
-            if kind in ("known", "refused") and route is not None:
-                pool = route.quota
-        if pool is None:
-            pool = f"agy:id:{model_requested}"
-
-        prev = latest_until.get(pool)
-        if prev is None or cooldown_until > prev:
-            latest_until[pool] = cooldown_until
+        cooldown = _legacy_agy_cooldown(row, finished_at, runs_root, catalog, unknown_minutes)
+        if cooldown is not None:
+            pool, until = cooldown
+            if until > moment and (pool not in latest_until or until > latest_until[pool]):
+                latest_until[pool] = until
 
     fetched = _iso_utc(moment)
     return {
         pool: QuotaState(pool=pool, state="cooling", until=_iso_utc(until), source="agy_429", fetched_at=fetched)
         for pool, until in latest_until.items()
     }
+
+
+def _recorded_worker_cooldown(row, failure, finished_at, unknown_minutes):
+    if (not isinstance(failure, dict)
+            or failure.keys() != {"kind", "pool", "reset_at", "reset_source", "evidence", "classifier"}
+            or failure["classifier"] != WORKER_FAILURE_CLASSIFIER
+            or failure["kind"] not in ("rate_limited", "quota_exhausted")):
+        return None
+    pool, evidence = failure["pool"], failure["evidence"]
+    if (not isinstance(pool, str) or not pool or not pool.isprintable()
+            or any(character.isspace() for character in pool)):
+        return None
+
+    adapter = row["adapter"]
+    if adapter == "agy-print":
+        if not pool.startswith("agy:") or len(pool) == 4 or evidence not in ("agy:RESOURCE_EXHAUSTED", "http:429"):
+            return None
+        reset_source, cap = "worker_reported", AGY_MAX_COOLDOWN
+    elif adapter == "openai-api":
+        provider, _model = split_provider_model(row["model_requested"])
+        if evidence != "http:429" or pool not in {f"api:{provider}", *(f"local:{k}" for k in LOCAL_PROVIDER_KINDS)}:
+            return None
+        reset_source, cap = "retry_after", API_MAX_RETRY_AFTER
+    else:
+        if pool != "chatgpt" or evidence != "codex:usage_limit":
+            return None
+        reset_source, cap = None, None
+
+    if failure["reset_at"] is None and failure["reset_source"] is None:
+        until = finished_at + timedelta(minutes=unknown_minutes)
+        source = "worker_failure_estimated"
+    else:
+        until = _parse_iso(failure["reset_at"])
+        if until is None or reset_source is None or failure["reset_source"] != reset_source:
+            return None
+        source = "worker_failure"
+    delta = until - finished_at
+    if delta < timedelta() or (cap is not None and delta > cap):
+        return None
+    return pool, until.astimezone(UTC), source
+
+
+def derive_worker_cooldowns(config, catalog, *, now=None):
+    """Read active Worker cooldowns from the failed Runs and their latest FAILED transitions."""
+    try:
+        moment = now if now is not None else datetime.now(UTC)
+        if moment.tzinfo is None:
+            return {}
+        routing = catalog.routing if catalog is not None else RoutingSettings()
+        cutoff = moment - timedelta(days=routing.agy_cooldown_horizon_days)
+        runs_root = config.values["paths"]["state_dir"] / "runs"
+        fetched_at = _iso_utc(moment)
+        with closing(connect_read_only(config.database)) as db:
+            rows = db.execute(
+                """SELECT r.run_id, r.adapter, r.model_requested, r.finished_at, CAST(e.detail_json AS BLOB) AS detail
+                   FROM runs AS r
+                   LEFT JOIN (
+                       SELECT run_id, MAX(id) AS id FROM run_events
+                       WHERE to_state = 'FAILED' AND from_state IS NOT 'FAILED' GROUP BY run_id
+                   ) AS failed ON failed.run_id = r.run_id
+                   LEFT JOIN run_events AS e ON e.id = failed.id
+                   WHERE r.state = 'FAILED' AND r.finished_at IS NOT NULL
+                     AND r.adapter IN ('agy-print', 'codex-exec', 'openai-api')
+                   ORDER BY failed.id DESC"""
+            ).fetchall()
+    except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError, KeyError, OverflowError, RuntimeError):
+        return {}
+
+    latest = {}
+    states = {}
+    for row in rows:
+        try:
+            finished_at = _parse_iso(row["finished_at"])
+            if finished_at is None or not cutoff <= finished_at <= moment:
+                continue
+            finished_at = finished_at.astimezone(UTC)
+            raw = row["detail"]
+            detail = _json(raw.decode("utf-8")) if raw is not None else {}
+            if not isinstance(detail, dict):
+                continue
+            if "worker_failure" in detail:
+                cooldown = _recorded_worker_cooldown(
+                    row, detail["worker_failure"], finished_at, routing.agy_unknown_cooldown_minutes,
+                )
+                if cooldown is None:
+                    continue
+                pool, until, source = cooldown
+                until_text = until.isoformat()
+            elif (row["adapter"] == "agy-print" and "worker_failure_checked" not in detail
+                  and valid_id(RUN_ID, row["run_id"])):
+                cooldown = _legacy_agy_cooldown(
+                    row, finished_at, runs_root, catalog, routing.agy_unknown_cooldown_minutes,
+                )
+                if cooldown is None:
+                    continue
+                pool, until = cooldown
+                source, until_text = "agy_429", _iso_utc(until)
+            else:
+                continue
+        except (OSError, LedgerError, ValueError, TypeError, OverflowError, RecursionError):
+            continue
+        if until > moment and (pool not in latest or until > latest[pool]):
+            latest[pool] = until
+            states[pool] = QuotaState(pool=pool, state="cooling", until=until_text, source=source, fetched_at=fetched_at)
+    return states
 
 
 def _decode_cached_quota(pool, entry, *, now, ttl_minutes, tight_percent):

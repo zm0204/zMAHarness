@@ -1,5 +1,6 @@
 """Offline run lifecycle. This module never starts or reattaches a worker."""
 from contextlib import closing
+from dataclasses import asdict
 from datetime import datetime
 from hashlib import sha256
 import json
@@ -9,12 +10,13 @@ from subprocess import TimeoutExpired
 
 from .adapters.registry import policy_for
 from .atomic_io import atomic_write
+from .catalog import load_catalog
 from .context_bundle import _head, bundle_manifest
 from .db import connect, transaction
 from .executable_path import refuse_inside_roots
 from .ledger import (READ_ONLY_TEMPLATES, BUSY_QUERY, RUN_ID, SHA256, SNAPSHOT_HEAD_FIELD, TARGET_ID, TEMPLATE_TIMEOUTS,
                      EXECUTION_TERMINAL_STATES as TERMINAL_STATES,
-                     LedgerError, event, path_identity, require_dispatch_scope, timestamp, valid_id)
+                     LedgerError, dump, event, path_identity, require_dispatch_scope, timestamp, valid_id)
 from .process_identity import probe_process
 
 RESULT_STATES = {"RUNNING", "TIMED_OUT", "SUBMISSION_UNKNOWN", "COLLECTING"}
@@ -110,12 +112,13 @@ def _result_document(data, run, max_summary_chars):
 
 
 class RunManager:
-    def __init__(self, ledger, *, process_probe=probe_process, max_summary_chars=2000):
+    def __init__(self, ledger, *, process_probe=probe_process, max_summary_chars=2000, catalog=None):
         self.ledger = ledger
         self.database = ledger.database
         self.root = self.database.parent / "runs"
         self.process_probe = process_probe
         self.max_summary_chars = max_summary_chars
+        self.catalog = catalog
 
     def _directory(self, run_id):
         if not valid_id(RUN_ID, run_id):
@@ -133,8 +136,41 @@ class RunManager:
         return run
 
     def _change(self, db, run, state, **details):
+        if state == "FAILED" and run["adapter"] == "agy-print":
+            # Keep the legacy stderr fallback limited to failures predating this check.
+            details["evidence"] = (details.get("evidence") or {}) | {"worker_failure_checked": True}
         self.ledger._transition(db, run, state, **details)
-        return self._run(db, run["run_id"])
+        changed = self._run(db, run["run_id"])
+        if state == "FAILED":
+            self._record_worker_failure(db, changed)
+        return changed
+
+    def _record_worker_failure(self, db, run):
+        # The Ledger already chose the timestamp and inserted the event in this transaction.
+        transition = db.execute(
+            """SELECT id, ts, detail_json FROM run_events WHERE run_id = ? ORDER BY id DESC LIMIT 1""",
+            (run["run_id"],),
+        ).fetchone()
+        try:
+            from .worker_failure import WORKER_FAILURE_CLASSIFIER, classify_worker_failure
+
+            catalog = self.catalog
+            if catalog is None and run["adapter"] == "agy-print":
+                catalog, _warnings = load_catalog()
+            failure = classify_worker_failure(
+                dict(run, finished_at=transition["ts"]), self._directory(run["run_id"]), catalog=catalog,
+            )
+            if failure is None:
+                return
+            record = asdict(failure) | {"classifier": WORKER_FAILURE_CLASSIFIER}
+            if failure.reset_source == "estimated":
+                # Store the missing reset so derivation can apply its configured estimate.
+                record.update(reset_at=None, reset_source=None)
+            detail = dump(json.loads(transition["detail_json"]) | {"worker_failure": record})
+        except Exception:
+            # Classification is optional and must never prevent a FAILED transition.
+            return
+        db.execute("UPDATE run_events SET detail_json = ? WHERE id = ?", (detail, transition["id"]))
 
     def prepare(self, run_id, task):
         directory = self._directory(run_id)
