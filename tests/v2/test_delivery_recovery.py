@@ -1,5 +1,7 @@
 """Offline fault injection with real controller, launcher, and checker processes."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from hashlib import sha1, sha256
 import json
 import os
 from pathlib import Path
@@ -8,11 +10,12 @@ import subprocess
 import sys
 from threading import Event
 from time import monotonic, sleep
+from types import ModuleType
 import unittest
 from unittest.mock import patch
 
 import test_delivery_service as fixtures
-from mah import db, delivery_service
+from mah import audit, db, delivery_service
 from mah.delivery_protocol import runner
 from mah.ledger import LedgerError
 from mah.process_identity import probe_process
@@ -72,16 +75,11 @@ if (root / 'hang').exists():
 
 
 class DeliveryRecoveryTests(unittest.TestCase):
+    setUp = fixtures.DeliveryServiceTests.setUp
     git = fixtures.DeliveryServiceTests.git
     prepare = fixtures.DeliveryServiceTests.prepare
     set_mode = fixtures.DeliveryServiceTests.set_mode
     dispatch = fixtures.DeliveryServiceTests.dispatch
-
-    def setUp(self):
-        # Start with the deployed v4 schema and exercise its in-place whitelist expansion.
-        legacy = tuple(sql.replace(",'check_interrupted'", "") for sql in db.DELIVERY_SCHEMA)
-        with patch.object(db, 'DELIVERY_SCHEMA', legacy):
-            fixtures.DeliveryServiceTests.setUp(self)
 
     def seal(self, mode='clean'):
         self.script.write_text(fixtures.CHECKER.replace("if config['mode']", TRACK_CHECKER + "if config['mode']", 1),
@@ -134,10 +132,121 @@ class DeliveryRecoveryTests(unittest.TestCase):
         self.assertNotEqual(old, new)
         history = self.service.history(self.run_id)
         self.assertEqual([e['kind'] for e in history],
-                         ['sealed', 'check_started', 'check_interrupted', 'check_started', 'check_finished'])
-        self.assertEqual(history[2]['payload']['check_id'], old)
-        self.assertEqual(history[3]['payload']['previous_check_id'], old)
+                         ['sealed', 'check_started', 'check_started', 'check_finished'])
+        self.assertEqual(history[1]['payload']['check_id'], old)
+        restarted = history[2]['payload']
+        self.assertEqual(restarted['previous_check_id'], old)
+        self.assertEqual(restarted['check_id'], new)
+        self.assertEqual(restarted['predecessor_seq'], history[1]['seq'])
+        marker = self.manager.root / self.run_id / 'checks' / (old + '.pending') / 'LAUNCHED'
+        self.assertEqual(restarted['interrupted_launch_sha256'], sha256(marker.read_bytes()).hexdigest())
+        self.assertEqual(audit._delivery_description('check_started', restarted), '確認前次檢查程序樹已清空，重新檢查')
         return new
+
+    def stop_before_release(self):
+        process, folder, old, record = self.start('created')
+        self.kill(process)
+        pid = record['launchers'][0]['process']['pid']
+        self.wait_for(lambda: probe_process(pid) == ('gone', None))
+        return folder, old
+
+    def test_fc6743e_v4_opens_before_and_after_atomic_restart(self):
+        # Check the original Git blob ID so shallow CI can run the exact old
+        # module independently without fetching history or duplicating its DDL.
+        source = Path(db.__file__).read_bytes().replace(b'\r\n', b'\n')
+        self.assertEqual(sha1(f'blob {len(source)}\0'.encode() + source).hexdigest(),
+                         '1cb5955f41817d388ff6b32d46b86681c92d655f')
+        old_db = ModuleType('mah._fc6743e_db')
+        exec(compile(source, db.__file__, 'exec'), old_db.__dict__)
+        database = self.ledger.database.with_name('original-v4.sqlite3')
+        old_db.initialize(database)
+
+        def schema():
+            with closing(db.connect_read_only(database)) as connection:
+                return [tuple(row) for row in connection.execute(
+                    'SELECT type,name,sql FROM sqlite_master ORDER BY type,name')]
+
+        original_schema = schema()
+        statements = []
+        connect = db.connect
+
+        def trace_connect(*args, **kwargs):
+            connection = connect(*args, **kwargs)
+            connection.set_trace_callback(statements.append)
+            return connection
+
+        with patch.object(db, 'connect', side_effect=trace_connect):
+            self.ledger = fixtures.GrantLedger(database, clock=lambda: self.now)
+        self.assertTrue(statements)
+        self.assertFalse({'CREATE', 'ALTER', 'DROP', 'REINDEX', 'VACUUM'} &
+                         {sql.split()[0].upper() for sql in statements if sql.strip()})
+        self.assertEqual(schema(), original_schema)
+        self.manager = fixtures.RunManager(self.ledger)
+        self.service = delivery_service.DeliveryService(self.manager)
+        self.seal()
+        _, old = self.stop_before_release()
+        self.recovered(old, self.service.resolve(self.run_id))
+        old_db.initialize(database)
+        self.assertEqual(schema(), original_schema)
+        with closing(db.connect_read_only(database)) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT value FROM schema_meta WHERE key='ledger_schema_version'").fetchone()[0], '4')
+
+    def test_invalid_restart_payloads_are_rejected(self):
+        self.seal()
+        folder, old = self.stop_before_release()
+        marker = (folder / 'LAUNCHED').read_bytes()
+        wrong = folder.with_name('wrong.pending')
+        wrong.mkdir()
+        (wrong / 'LAUNCHED').write_bytes(marker)
+        started = self.service.history(self.run_id)[-1]
+        payload = started['payload'] | dict(check_id='replacement', predecessor_seq=started['seq'])
+        restart = dict(previous_check_id=old, interrupted_launch_sha256=sha256(marker).hexdigest())
+
+        def denied(fields, reason):
+            before = self.service.history(self.run_id)
+            with self.assertRaisesRegex(LedgerError, reason):
+                self.service.journal.append(self.run_id, expected_seq=before[-1]['seq'],
+                    operation_id='invalid-replacement', kind='check_started',
+                    payload=payload | fields | dict(predecessor_seq=before[-1]['seq']))
+            self.assertEqual(self.service.history(self.run_id), before)
+
+        for key, value in restart.items():
+            with self.subTest(only=key):
+                denied({key: value}, 'whitelist')
+        denied({}, 'pending')
+        denied(restart | dict(previous_check_id='wrong'), 'pending')
+        denied(restart | dict(interrupted_launch_sha256='0' * 64), 'hash mismatch')
+        self.recovered(old, self.service.resolve(self.run_id))
+        denied(restart, 'pending')
+
+    def test_second_interruption_cannot_split_the_restart_commit(self):
+        self.seal()
+        _, old = self.stop_before_release()
+        append = self.service.journal.append
+        prior = self.service.history(self.run_id)
+
+        def interrupt(*args, **kwargs):
+            self.assertEqual(kwargs['kind'], 'check_started')
+            self.assertEqual(kwargs['payload']['previous_check_id'], old)
+            if after_commit:
+                append(*args, **kwargs)
+            raise RuntimeError('interrupted at replacement append')
+
+        for after_commit in (False, True):
+            with patch.object(self.service.journal, 'append', side_effect=interrupt):
+                with self.assertRaisesRegex(RuntimeError, 'at replacement append'):
+                    self.service.resolve(self.run_id)
+            history = self.service.history(self.run_id)
+            view = self.service.show(self.run_id)
+            self.assertEqual(view['gate'], 'pending')
+            self.assertEqual(history[:len(prior)], prior)
+            self.assertEqual(len(history), len(prior) + int(after_commit))
+            self.assertEqual(history[-1]['kind'], 'check_started')
+            self.assertEqual(view['check_id'], history[-1]['payload']['check_id'])
+            self.assertEqual(self.scans(), [])
+        new = self.recovered(old, self.service.resolve(self.run_id))
+        self.assertEqual(self.scans(), [new])
 
     def test_unreleased_launcher_and_unreliable_process_queries(self):
         self.seal()
@@ -237,9 +346,7 @@ class DeliveryRecoveryTests(unittest.TestCase):
 
     def test_legacy_marker_stays_pending_until_mark_failed(self):
         self.seal()
-        process, folder, _, record = self.start('created')
-        self.kill(process)
-        self.wait_for(lambda: probe_process(record['launchers'][0]['process']['pid']) == ('gone', None))
+        folder, _ = self.stop_before_release()
         marker = folder / 'LAUNCHED'
         marker.write_bytes(b'1')
         self.refuse()
