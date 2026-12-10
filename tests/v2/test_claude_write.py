@@ -27,7 +27,7 @@ from mah.delivery_artifact import DeliveryLimits, EVIDENCE_FILES, verify_deliver
 from mah.delivery_protocol import runner
 from mah.delivery_service import DeliveryService, digest, snapshot_scope
 from mah.ledger import GrantLedger, LedgerError, dump
-from mah.model_detect import cache_path, write_routing_cache
+from mah.model_detect import CACHE_FILENAME, cache_path, write_routing_cache
 from mah.process_identity import probe_process
 from mah.run_manager import RunManager
 
@@ -533,6 +533,68 @@ Worker 只能讀寫這些檔案，不能執行指令或連網；測試由主控�
         self.assertEqual(spawn.call_count, 1)
         self.assertFalse(card_file.exists())
         self.assertFalse(self.worktrees.exists())
+        self.assertEqual(self.ledger.list_grants(), [])
+
+    def t4_worker_quota_fixture(self):
+        now = datetime(2026, 12, 10, 1, tzinfo=UTC)
+        self.enterContext(patch("mah.cli.utc_now", return_value=now))
+        self.enterContext(patch("mah.route.login_reasons", return_value=[]))
+        self.enterContext(patch.object(ClaudePrintAdapter, "check_write_version", return_value=".".join(self.tested)))
+        task, scope, card = (self.root / name for name in ("task.md", "scope.json", "card.json"))
+        task.write_bytes(b"Update answer.txt")
+        scope.write_bytes(dw.canonical(dict(read_scope=[],
+            write_scope=[dict(path="answer.txt", action="modify")], acceptance_plan=[])))
+        prepare = ("delegate", "prepare", "--repo", self.repo, "--task-file", task, "--scope-file", scope,
+                   "--output", card, "--task-key", "answer", "--trigger", "T4", "--controller", "codex")
+        return now, card, prepare
+
+    def cache_t4_worker_quota(self, now, state):
+        reset = (now + timedelta(hours=1)).isoformat()
+        quota = {
+            "chatgpt": dict(state="ok", source="app_server", fetched_at=now.isoformat(), windows=[
+                dict(name="five_hour", used_percent=90, resets_at=reset)]),
+            "claude": dict(state="unknown", source="claude_usage", fetched_at=now.isoformat()),
+        }
+        if state == "exhausted":
+            quota["claude"].update(state="ok", windows=[dict(name="session", used_percent=100, resets_at=reset)])
+        elif state == "cooling":
+            quota["claude"].update(state="cooling", until=reset)
+        self.assertTrue(write_routing_cache(self.ledger.database.with_name(CACHE_FILENAME), {"quota": quota}))
+
+    def test_t4_prepare_refuses_unavailable_worker_and_requires_recommended_target(self):
+        now, card, prepare = self.t4_worker_quota_fixture()
+        for state, reason in (("exhausted", "額度已用完"), ("cooling", "冷卻中")):
+            with self.subTest(state=state):
+                self.cache_t4_worker_quota(now, state)
+                code, _, error = self.cli(*prepare, "--model", "sonnet", "--effort", "low", t4_enabled=True)
+                self.assertEqual(code, 2, error)
+                self.assertIn("Worker", error)
+                self.assertIn(reason, error)
+        self.cache_t4_worker_quota(now, "unknown")
+        for model, effort in (("sonnet", "medium"), ("opus", "low")):
+            with self.subTest(model=model, effort=effort):
+                code, _, error = self.cli(*prepare, "--model", model, "--effort", effort, t4_enabled=True)
+                self.assertEqual(code, 2, error)
+                self.assertIn("claude-print / sonnet · low", error)
+        self.assertFalse(card.exists())
+        self.assertFalse(self.worktrees.exists())
+
+    def test_t4_card_create_refuses_worker_quota_that_changed_after_prepare(self):
+        now, card, prepare = self.t4_worker_quota_fixture()
+        self.cache_t4_worker_quota(now, "unknown")
+        code, rendered, error = self.cli(*prepare, "--model", "sonnet", "--effort", "low", t4_enabled=True)
+        self.assertEqual(code, 0, error)
+        card_id = json.loads(card.read_bytes())["card_id"]
+        for state, reason in (("exhausted", "額度已用完"), ("cooling", "額度池冷卻中")):
+            with self.subTest(state=state):
+                self.cache_t4_worker_quota(now, state)
+                code, _, error = self.cli("card", "create", "--file", card, t4_enabled=True)
+                self.assertEqual(code, 2)
+                self.assertIn("重新執行 mah delegate prepare", error)
+                self.assertIn(f"Worker（Claude）{reason}", error)
+                self.assertIsNone(self.ledger.get_card(card_id))
+        self.cache_t4_worker_quota(now, "unknown")
+        self.assertEqual(self.cli("card", "create", "--file", card, t4_enabled=True), (0, rendered, ""))
         self.assertEqual(self.ledger.list_grants(), [])
 
     def test_cli_delegate_dispatch_runs_only_version_check_and_approved_launch(self):
