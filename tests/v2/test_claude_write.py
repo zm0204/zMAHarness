@@ -275,7 +275,9 @@ class ClaudeWriteTests(unittest.TestCase):
         names = ["builtin-one", "builtin-two"]
         plugins = [dict(name=name, path="builtin", source=f"{name}@builtin") for name in names]
         self.prepare(version=version, card_version=version, profile="claude-write-v1", init={"plugins": plugins})
-        self.assertEqual(self.dispatch()["state"], "DELIVERED")
+        with patch("mah.fake_adapter.FakeAdapter.dispatch_delivery", side_effect=AssertionError("synthetic dispatch")):
+            self.assertEqual(self.dispatch()["state"], "DELIVERED")
+        self.assertFalse(self.evidence("invocation.json").get("synthetic"))
         self.assertEqual(self.ledger.get_run(self.run_id)["cli_version"], version)
         self.assertEqual(self.evidence("capture.json")["plugins"], names)
 

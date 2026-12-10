@@ -15,7 +15,6 @@ from uuid import uuid4
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-FIXTURE = ROOT / 'tests/v2/fixtures/delivery_worker.py'
 sys.path.insert(0, str(ROOT))
 
 from mah import cli, delegate_workspace as dw
@@ -292,8 +291,8 @@ def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, 'reconfigure'):
             stream.reconfigure(encoding='utf-8')
-    if not (ROOT / '.git').exists() or not FIXTURE.is_file() or not dw.TRUSTED_GIT:
-        parser.exit(2, '請安裝 Git，並從包含 Worker fixture 的 zMAHarness git clone 執行。\n')
+    if not (ROOT / '.git').exists() or not dw.TRUSTED_GIT:
+        parser.exit(2, '請安裝 Git，並從 zMAHarness 的 git clone 執行。\n')
     prefix = 'mah-demo-'
     temporary = TemporaryDirectory(prefix=prefix) if args.cleanup else None
     folder = Path(temporary.name if temporary else mkdtemp(prefix=prefix)).resolve()

@@ -75,9 +75,11 @@ class FakeAdapter:
         from .delivery_protocol import runner, validator
         from . import delivery_artifact as artifact, delegate_workspace as dw
         from .process_identity import probe_process
-        fixture = Path(__file__).resolve().parents[1] / 'tests/v2/fixtures/delivery_worker.py'
         if edit_plan not in {'toy-update', 'partial', 'no-change', 'risky-code', 'leaked-secret'}:
             raise LedgerError(2, '未知的具名編輯 fixture')
+        worker = Path(__file__).resolve().with_name('_fake_worker.py')
+        if not worker.is_file():
+            raise LedgerError(20, '缺少 fake Adapter 的內部資源 mah/_fake_worker.py')
         grant = manager.ledger.get_grant(grant_id)
         scope = json.loads(grant['dispatch_scope_json'])
         delivery = scope['delivery_scope']
@@ -115,7 +117,7 @@ class FakeAdapter:
             request, output = folder / 'request.json', folder / 'result.json'
             request.write_bytes(dw.canonical(dict(workspace=str(snapshot.workspace), result=result)))
             try:
-                runner._invoke([sys.executable, '-I', '-B', str(fixture), edit_plan], request, output,
+                runner._invoke([sys.executable, '-I', '-B', str(worker), edit_plan], request, output,
                                folder, monotonic() + scope['timeout_seconds'], observe_process=observe,
                                working_directory=snapshot.workspace)
                 exit_code = 0

@@ -17,7 +17,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from mah import cli, delegate_workspace as dw, delivery_artifact as artifact
+from mah import cli, delegate_workspace as dw, delivery_artifact as artifact, fake_adapter
 from mah.cleanup import cleanup
 from mah.db import connect, transaction
 from mah.delivery_service import DeliveryService, digest, snapshot_scope
@@ -27,6 +27,7 @@ from mah.ledger import GrantLedger, LedgerError
 from mah.run_manager import RunManager
 
 FIXTURES = Path(__file__).parent / 'fixtures'
+FAKE_WORKER = Path(fake_adapter.__file__).resolve().with_name('_fake_worker.py')
 TOY_TEST = [sys.executable, '-I', '-B', '-c', "from pathlib import Path; assert Path('answer.txt').read_text().strip() == '42'"]
 CHECKER = '''import argparse, json
 from pathlib import Path
@@ -76,9 +77,11 @@ class DeliveryServiceTests(unittest.TestCase):
         self.config = SimpleNamespace(values={'privacy': {'retain_run_dirs_days': 1},
             'paths': {'worktree_root': self.worktrees}})
         self.traps = dict(network=0, real_cli=0)
-        original = subprocess.Popen
+        self.original_popen = subprocess.Popen
         def popen(argv, *args, **kwargs):
-            if str(FIXTURES / 'delivery_worker.py') in argv:
+            if str(FAKE_WORKER) in argv:
+                index = argv.index(str(FAKE_WORKER))
+                self.assertEqual(argv[index - 3:index], [sys.executable, '-I', '-B'])
                 self.assertEqual(Path(kwargs['cwd']), self.snapshot.workspace)
             executable = Path(argv[0]).resolve()
             allowed = executable == Path(dw.TRUSTED_GIT).resolve() or (
@@ -87,7 +90,7 @@ class DeliveryServiceTests(unittest.TestCase):
             if not allowed:
                 self.traps['real_cli'] += 1
                 raise AssertionError('unexpected real CLI launch')
-            return original(argv, *args, **kwargs)
+            return self.original_popen(argv, *args, **kwargs)
         def network(*args, **kwargs):
             self.traps['network'] += 1
             raise AssertionError('unexpected network')
@@ -106,9 +109,9 @@ class DeliveryServiceTests(unittest.TestCase):
         self.mode['mode'] = mode
         (self.deployed / 'mode.json').write_bytes(dw.canonical(self.mode))
 
-    def prepare(self, *, modules=False, run_id=None):
+    def prepare(self, *, modules=False, run_id=None, extra_reads=()):
         self.run_id = run_id or 'run-' + uuid4().hex
-        self.snapshot = dw.prepare_snapshot(self.repo, self.run_id, ['answer.txt', 'obsolete.txt'],
+        self.snapshot = dw.prepare_snapshot(self.repo, self.run_id, ['answer.txt', 'obsolete.txt', *extra_reads],
             [dict(path=p, action=a) for p, a in
              {'answer.txt': 'modify', 'created.txt': 'create', 'obsolete.txt': 'delete'}.items()],
             worktree_root=self.worktrees, runs_root=self.manager.root)
@@ -133,6 +136,84 @@ class DeliveryServiceTests(unittest.TestCase):
     def dispatch(self, *, modules=False, edit_plan='toy-update'):
         self.prepare(modules=modules)
         return FakeAdapter(payload={}).dispatch_delivery(self.manager, self.grant, self.run_id, edit_plan=edit_plan)
+
+    def dispatch_from_install(self, *, missing=False):
+        install = self.root / 'install'
+        shutil.copytree(FAKE_WORKER.parent, install / 'mah', ignore=shutil.ignore_patterns('__pycache__'))
+        if missing:
+            (install / 'mah' / FAKE_WORKER.name).unlink()
+        script = '''
+import json
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+install, database, grant, run_id = sys.argv[1:]
+sys.path.insert(0, install)
+from mah import fake_adapter, ledger, run_manager
+from mah.delivery_protocol import runner
+
+assert list(Path(install).iterdir()) == [Path(install) / 'mah']
+assert Path(fake_adapter.__file__).parent == Path(install) / 'mah'
+manager = run_manager.RunManager(ledger.GrantLedger(database))
+with patch.object(runner, '_invoke', wraps=runner._invoke) as invoke, patch.object(
+    manager.ledger, 'check_and_reserve', wraps=manager.ledger.check_and_reserve
+) as reserve:
+    try:
+        result = fake_adapter.FakeAdapter(payload={}).dispatch_delivery(manager, grant, run_id)
+        report = dict(state=result['state'], gate=result['gate'])
+    except ledger.LedgerError as exc:
+        report = dict(code=exc.code, error=str(exc))
+    report.update(reservations=reserve.call_count, launches=invoke.call_count)
+    if invoke.called:
+        report.update(argv=invoke.call_args.args[0], cwd=str(invoke.call_args.kwargs['working_directory']))
+report.update(run_exists=manager.ledger.get_run(run_id) is not None,
+              used_dispatches=manager.ledger.get_grant(grant)['used_dispatches'])
+print(json.dumps(report))
+'''
+        command = [sys.executable, '-I', '-B', '-S', '-c', script, str(install), str(self.ledger.database),
+                   self.grant, self.run_id]
+        with patch('subprocess.Popen', self.original_popen):
+            child = subprocess.run(command, cwd=self.root, capture_output=True, timeout=90)
+        self.assertEqual(child.returncode, 0, child.stderr.decode('utf-8', errors='replace'))
+        return json.loads(child.stdout)
+
+    def test_packaged_fake_worker_ignores_snapshot_scripts(self):
+        decoys = ('delivery_worker.py', FAKE_WORKER.name)
+        for name in decoys:
+            (self.repo / name).write_bytes(b"raise SystemExit('unexpected workspace worker')\n")
+        self.git('add', *decoys, cwd=self.repo)
+        self.git('commit', '-qm', 'snapshot decoys', cwd=self.repo)
+        self.prepare(extra_reads=decoys)
+        workspace = self.snapshot.workspace
+        self.assertTrue(all((workspace / name).is_file() for name in decoys))
+        report = self.dispatch_from_install()
+        self.assertEqual(report, dict(state='DELIVERED', gate='ready', reservations=1, launches=1,
+            argv=[sys.executable, '-I', '-B', str(self.root / 'install' / 'mah' / FAKE_WORKER.name), 'toy-update'],
+            cwd=str(workspace), run_exists=True, used_dispatches=1))
+        self.assertEqual((workspace / 'answer.txt').read_bytes(), b'42\n')
+        self.assertEqual((workspace / 'created.txt').read_bytes(), '新增\n'.encode())
+        self.assertFalse((workspace / 'obsolete.txt').exists())
+        directory = self.snapshot.control.parent
+        invocation = json.loads((directory / 'invocation.json').read_bytes())
+        self.assertIs(invocation['synthetic'], True)
+        payload = json.loads((directory / 'result.json').read_bytes())['template_payload']
+        self.assertEqual(payload['changed_files'], ['answer.txt', 'created.txt', 'obsolete.txt'])
+
+    def test_missing_packaged_fake_worker_fails_before_reservation(self):
+        self.prepare()
+        report = self.dispatch_from_install(missing=True)
+        self.assertEqual(report, dict(code=20, error='缺少 fake Adapter 的內部資源 mah/_fake_worker.py',
+            reservations=0, launches=0, run_exists=False, used_dispatches=0))
+        self.assertEqual((self.snapshot.workspace / 'answer.txt').read_bytes(), b'41\n')
+
+    def test_unknown_fake_edit_plan_is_refused_before_reservation(self):
+        self.prepare()
+        with self.assertRaisesRegex(LedgerError, '未知的具名編輯') as denied:
+            FakeAdapter(payload={}).dispatch_delivery(self.manager, self.grant, self.run_id, edit_plan='unknown')
+        self.assertEqual(denied.exception.code, 2)
+        self.assertIsNone(self.ledger.get_run(self.run_id))
+        self.assertEqual(self.ledger.get_grant(self.grant)['used_dispatches'], 0)
 
     def write(self, name, document):
         path = self.root / name
