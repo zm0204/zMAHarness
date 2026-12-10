@@ -50,8 +50,8 @@ POOL_LABELS = {
 }
 
 
-def evaluate_t4(config, catalog, controller, worker_pool, *, now):
-    """Evaluate delegation against the existing ChatGPT cache policy."""
+def evaluate_t4(config, catalog, controller, worker_pool, *, now, worker_model=None):
+    """Evaluate delegation against cached controller and Worker quotas."""
     triggers = config.values["triggers"] if config is not None else DEFAULTS["triggers"]
     threshold = triggers["t4_codex_used_percent"]
     reasons, snapshot = [], None
@@ -79,6 +79,19 @@ def evaluate_t4(config, catalog, controller, worker_pool, *, now):
                                 window=peak.name, used_percent=peak.used_percent, resets_at=peak.resets_at)
                 if peak.used_percent < threshold:
                     reasons.append(f"Codex 已用 {peak.used_percent}%，低於 T4 門檻 {threshold}%")
+        model_hint = worker_model
+        if catalog is not None and worker_model is not None:
+            _, model, _, _ = catalog.classify_adapter_id("claude-print", worker_model)
+            if model is not None:
+                model_hint = model.key
+        worker_quota = cached_quota_fallback(config, catalog, worker_pool, now=now)
+        state, _, _, _ = _eval_quota(
+            {worker_pool: worker_quota}, worker_pool, model_hint=model_hint,
+            tight_percent=catalog.routing.tight_percent if catalog is not None else 90, now=now,
+        )
+        if state in ("exhausted", "cooling"):
+            status = "額度已用完" if state == "exhausted" else "額度池冷卻中"
+            reasons.append(f"Worker（{_pool_label(worker_pool)}）{status}")
     return dict(eligible=not reasons, reasons=reasons, threshold=threshold, controller_pool="chatgpt",
                 worker_pool=worker_pool, snapshot=snapshot)
 
@@ -1341,7 +1354,11 @@ def route(repo, *, task, level, mode, controller, config_path=None, override=Non
 
     def add_t4(result):
         if delegate:
-            result["t4"] = evaluate_t4(common.config, catalog, controller, result.pop("worker_pool", None), now=moment)
+            worker = result["recommended"]
+            result["t4"] = evaluate_t4(common.config, catalog, controller, result.pop("worker_pool", None),
+                                       now=moment, worker_model=worker["model"] if worker else None)
+            if worker is None:
+                result["t4"]["reasons"].extend(result["reasons"])
         return result
 
     if delegate and mode != "worktree":

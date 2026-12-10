@@ -112,14 +112,47 @@ class DelegateRouteTests(unittest.TestCase):
         }}}))
 
     def t4_cache(self, percent, *, age=timedelta(), reset=timedelta(hours=1),
-                 source="app_server", pool="chatgpt", other_windows=()):
+                 source="app_server", pool="chatgpt", other_windows=(), worker_quota=None):
         state = cache_path(load_config(self.config))
         snapshot = dict(source=source, state="ok", fetched_at=(self.now - age).isoformat(), windows=[
             dict(name="five_hour", used_percent=percent, resets_at=(self.now + reset).isoformat()),
             *other_windows,
         ])
-        self.assertTrue(write_routing_cache(state, {"quota": {pool: snapshot}}))
+        quota = {pool: snapshot}
+        if worker_quota is not None:
+            quota["claude"] = {"source": "claude_usage", "fetched_at": self.now.isoformat(), **worker_quota}
+        self.assertTrue(write_routing_cache(state, {"quota": quota}))
         return state
+
+    def test_t4_route_rejects_exhausted_or_cooling_worker_even_on_override(self):
+        self.configure(defaults="[triggers]\nt4_delegate_enabled = true\n")
+        reset = (self.now + timedelta(hours=1)).isoformat()
+        session = dict(name="session", used_percent=100, resets_at=reset)
+        for quota, reason in (
+            (dict(state="ok", windows=[session]), "額度已用完"),
+            (dict(state="ok", windows=[session | {"used_percent": 20},
+                                      session | {"name": "weekly", "applies_to": "sonnet"}]), "額度已用完"),
+            (dict(state="cooling", until=reset), "冷卻中"),
+        ):
+            self.t4_cache(90, worker_quota=quota)
+            for options in ({}, {"override": "sonnet", "effort": "low"}):
+                with self.subTest(quota=quota, options=options):
+                    result = self.run_route(**options)
+                    if not options:
+                        self.assertIsNone(result["recommended"])
+                    signal = result["t4"]
+                    self.assertFalse(signal["eligible"], signal)
+                    self.assertTrue(any("Worker" in message and reason in message for message in signal["reasons"]))
+
+    def test_t4_route_keeps_threshold_when_worker_quota_is_unknown(self):
+        self.configure(defaults="[triggers]\nt4_delegate_enabled = true\n")
+        for percent, eligible in ((69, False), (90, True)):
+            with self.subTest(percent=percent):
+                self.t4_cache(percent, worker_quota={"state": "unknown"})
+                for options in ({}, {"override": "sonnet", "effort": "low"}):
+                    result = self.run_route(**options)
+                    self.recommended(result)
+                    self.assertEqual(result["t4"]["eligible"], eligible)
 
     def test_t4_boundary_and_highest_unreset_window(self):
         self.configure(defaults="[triggers]\nt4_delegate_enabled = true\n")

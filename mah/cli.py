@@ -244,14 +244,13 @@ def delegate_trigger_fields(args, config):
         raise LedgerError(2, "T4 委派實作須指定 --controller gpt 或 codex")
     now = utc_now()
     result = route(args.repo, task="delegate_implement", level="standard", mode="worktree",
-                   controller=args.controller, config_path=config.path, override=args.model, effort=args.effort,
-                   adapter="claude-print", now=now)
+                   controller=args.controller, config_path=config.path, now=now)
     eligibility = result["t4"]
     if not eligibility["eligible"]:
-        raise LedgerError(2, "T4 委派實作未達條件：" + "；".join(eligibility["reasons"] + result["reasons"]))
+        raise LedgerError(2, "T4 委派實作未達條件：" + "；".join(eligibility["reasons"]))
     worker = result["recommended"]
     if (worker["adapter"], worker["model"], worker["effort"]) != ("claude-print", args.model, args.effort):
-        raise LedgerError(2, f"T4 委派實作須使用路由推薦的模型與思考程度：{worker['display']}")
+        raise LedgerError(2, f"T4 委派實作須使用路由推薦的目標：{worker['adapter']} / {worker['display']}")
     evidence = {key: eligibility[key] for key in ("controller_pool", "worker_pool", "threshold", "snapshot")}
     evidence["evaluated_at"] = timestamp(now)
     validate_trigger_evidence(evidence)
@@ -265,7 +264,10 @@ def recheck_t4_card(card, config):
     evidence = card["trigger_evidence"]
     now = utc_now()
     catalog, _ = load_catalog(local_path=local_catalog_path(config))
-    result = evaluate_t4(config, catalog, "codex", evidence["worker_pool"], now=now)
+    model = card["allowed_targets"][0]["model"]
+    if not valid_id(TARGET_ID, model):
+        raise LedgerError(2, "委派實作的 Worker 模型格式錯誤")
+    result = evaluate_t4(config, catalog, "codex", evidence["worker_pool"], now=now, worker_model=model)
     if datetime.fromisoformat(evidence["snapshot"]["resets_at"]) <= now:
         result["reasons"].append("卡片綁定的額度視窗已重設")
     if result["reasons"]:
@@ -521,7 +523,7 @@ def main(argv=None):
                                   max_bytes=max_bytes))
             return 0
         card_content = read_card(args.file, config) if args.group == "card" and args.action == "create" else None
-        if (card_content and card_content["trigger_ids"] == ["T4"]
+        if (card_content and card_content["trigger_ids"] == ["T4"] and card_content.get("delivery_scope") is not None
                 and DELEGATE_TEMPLATE in card_content["allowed_templates"]):
             recheck_t4_card(card_content, config)
         if args.group == "dispatch":
