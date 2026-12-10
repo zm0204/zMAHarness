@@ -68,7 +68,7 @@ DELIVERY_SCHEMA = (
         seq INTEGER NOT NULL CHECK (typeof(seq) = 'integer' AND seq > 0),
         operation_id TEXT NOT NULL UNIQUE CHECK ({_ID_CHECK.format('operation_id')}),
         kind TEXT NOT NULL CHECK (kind IN ('sealed','check_started','check_finished','override',
-            'verified','decision','invalidated','discarded')),
+            'verified','decision','invalidated','discarded','check_interrupted')),
         actor TEXT NOT NULL CHECK (actor IN ('mah','controller','user')), ts TEXT NOT NULL,
         payload_json TEXT NOT NULL, PRIMARY KEY(delivery_id, seq)
     )""",
@@ -211,11 +211,26 @@ def initialize(database):
                 f'{table}_no_{action}' for table in ('deliveries', 'delivery_events') for action in ('update', 'delete')}
             if not required <= {row[0] for row in db.execute('SELECT name FROM sqlite_master')}:
                 raise ValueError('Ledger schema 4 is incomplete')
+            legacy_events = False
             for statement in DELIVERY_SCHEMA:
                 name = statement.split()[2]
                 actual = db.execute('SELECT sql FROM sqlite_master WHERE name=?', (name,)).fetchone()[0]
+                if name == 'delivery_events' and ' '.join(actual.split()) == ' '.join(
+                        statement.replace(",'check_interrupted'", "").split()):
+                    legacy_events = True
+                    continue
                 if ' '.join(actual.split()) != ' '.join(statement.split()):
                     raise ValueError('Ledger schema 4 definition does not match its version')
+            if legacy_events:
+                # Expand the v4 event whitelist atomically, keeping all existing rows.
+                db.execute('ALTER TABLE delivery_events RENAME TO delivery_events_old')
+                db.execute(DELIVERY_SCHEMA[1])
+                db.execute('INSERT INTO delivery_events SELECT * FROM delivery_events_old')
+                db.execute('DROP TABLE delivery_events_old')
+                for statement in DELIVERY_SCHEMA:
+                    if statement.startswith('CREATE TRIGGER delivery_events_'):
+                        db.execute(statement)
+                _healthy(db)
             return
         if _workers(db) != observed:
             raise ValueError('Worker state changed during migration; retry after quiescing writers')

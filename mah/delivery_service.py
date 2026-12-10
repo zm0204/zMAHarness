@@ -1,9 +1,11 @@
 """Offline directory delivery orchestration. Files/Git/checkers run outside SQL locks."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import asdict
 from hashlib import sha256
+import os
 from os.path import lexists
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
@@ -13,11 +15,110 @@ from .db import connect, transaction
 from .delivery_ledger import CORE, FIELDS, ID, DeliveryLedger, _events, _payload, _require
 from .delivery_protocol import runner, validator
 from .ledger import SHA256, LedgerError, event, path_identity, timestamp, valid_id
+from .process_identity import probe_process
 from .run_manager import _publish, _result_document
 
 
 def digest(value):
     return sha256(dw.canonical(value)).hexdigest()
+
+
+_UNCERTAIN_CHECK = '舊 checker 的程序樹尚未確認結束'
+
+
+@contextmanager
+def _check_lock(parent):
+    # Use a non-inherited OS lock that releases on controller exit. Keep the inode
+    # in place so every contender locks the same file, including during recovery.
+    with (parent / '.check.lock').open('a+b') as lock:
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise LedgerError(30, '已有主控正在檢查此交付') from exc
+        yield
+
+
+def _process_record(pid):
+    status, identity = probe_process(pid)
+    _require(status == 'alive' and identity, _UNCERTAIN_CHECK)
+    return dict(pid=pid, identity=identity)
+
+
+def _tree_empty(staging, launcher, *, owner_gone=False):
+    if launcher['phase'] == 'created':
+        return launcher['job_assigned'] is False
+    if launcher['phase'] == 'assigned':
+        return sys.platform == 'win32' and launcher['job_assigned'] is True
+    if launcher['phase'] not in {'releasing', 'released'}:
+        return False
+    if sys.platform == 'win32':
+        return launcher['job_assigned'] is True and (launcher['job_empty'] is True or owner_gone)
+    return (sys.platform == 'linux'
+            and dw._read(staging, launcher['id'] + '.tree-empty', 0) == b'')
+
+
+def _interrupted_launch(staging, binding):
+    try:
+        raw = dw._read(staging, 'LAUNCHED')
+        _require(raw is not None, _UNCERTAIN_CHECK)
+        record = validator.decode_json(raw)
+        _require(type(record['version']) is int and record['version'] == 1
+                 and record['binding'] == binding and record['platform'] == sys.platform, _UNCERTAIN_CHECK)
+
+        def gone(process):
+            pid, identity = process['pid'], process['identity']
+            prefix = 'win:' if sys.platform == 'win32' else 'proc:'
+            return (type(pid) is int and 0 < pid < 2**32 and isinstance(identity, str)
+                    and identity.startswith(prefix) and len(identity) > len(prefix)
+                    and probe_process(pid) == ('gone', None))
+
+        _require(gone(record['owner']) and isinstance(record['launchers'], list), _UNCERTAIN_CHECK)
+        ids = set()
+        for launcher in record['launchers']:
+            key = launcher['id']
+            _require(len(key) == 32 and valid_id(ID, key) and key not in ids
+                     and gone(launcher['process']) and _tree_empty(staging, launcher, owner_gone=True),
+                     _UNCERTAIN_CHECK)
+            ids.add(key)
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        raise LedgerError(30, _UNCERTAIN_CHECK) from exc
+    return sha256(raw).hexdigest()
+
+
+def _launch_observer(staging, binding):
+    record = dict(version=1, binding=binding, platform=sys.platform, owner=_process_record(os.getpid()),
+                  launchers=[])
+
+    def persist():
+        atomic_write(staging / 'LAUNCHED', dw.canonical(record))
+
+    def observe(phase, process):
+        # Persist a slot before Popen. After Popen, bind its identity, then record
+        # successful Job assignment. Persist release intent before writing the
+        # pipe and treat that intent as release even if the final write is lost.
+        if phase == 'creating':
+            launcher = dict(id=uuid4().hex, phase=phase, job_assigned=False, job_empty=False)
+            record['launchers'].append(launcher)
+        else:
+            launcher = record['launchers'][-1]
+            if phase == 'created':
+                launcher['process'] = _process_record(process.pid)
+            if phase == 'job_empty':
+                launcher['job_empty'] = True  # Emitted after verified Stop and successful CloseHandle.
+            else:
+                launcher['phase'] = phase
+                if phase == 'assigned':
+                    launcher['job_assigned'] = True
+        persist()
+        return staging / (launcher['id'] + '.tree-empty')
+
+    persist()
+    return observe, record['launchers']
 
 
 def snapshot_scope(snapshot, policy, acceptance_plan, *, profile='offline-fake-v1', cli_version=None,
@@ -166,31 +267,50 @@ class DeliveryService:
         return self.result(run_id)
 
     def check(self, delivery_id, *, resume=False):
+        run_id = self.journal.show(delivery_id)['run_id']
+        parent = self.manager.root / run_id / 'checks'
+        parent.mkdir(exist_ok=True)
+        with _check_lock(parent):
+            return self._check_locked(delivery_id, parent, resume)
+
+    def _check_locked(self, delivery_id, parent, resume):
         view, sealed, receipt = self._observe(delivery_id)
-        run, scope, snapshot, _ = self.context(view['run_id'])
+        _, scope, snapshot, _ = self.context(view['run_id'])
         _require(view['validity'] == 'valid', '此交付不可重掃')
+        if resume and view['gate'] != 'pending':
+            return self.show(delivery_id)  # A concurrent resolve already finished.
         policy = scope['policy']
         policy_hash = digest(policy)
         kind = policy['kind']
         inputs = {kind: validator.compute_input_digest(kind, *(receipt[k] for k in
                   ('patch_sha256', 'base_manifest_sha256', 'candidate_manifest_sha256')))}
         history = self.history(delivery_id)
-        pending = view['gate'] == 'pending' and view['check_id'] is not None
-        if pending:
-            if not resume:
-                raise LedgerError(30, '檢查仍待完成，請使用 resolve')
-            started = next(e for e in reversed(history) if e['kind'] == 'check_started')
+        last = history[-1]
+        binding = dict(delivery_id=delivery_id, receipt_sha256=sealed.receipt_sha256,
+                       input_digests=inputs, policy_sha256=policy_hash)
+        if view['gate'] == 'pending' and view['check_id'] is not None and not resume:
+            raise LedgerError(30, '檢查仍待完成，請使用 resolve')
+        if last['kind'] == 'check_started':
+            old_id = last['payload']['check_id']
+            staging = parent / (old_id + '.pending')
+            launch = staging / 'LAUNCHED'
+            # The receipt is published atomically before the directory rename.
+            if (lexists(launch) and not lexists(staging / 'check.receipt.json')
+                    and not lexists(parent / old_id)):
+                launch_hash = _interrupted_launch(staging, binding | dict(check_id=old_id))
+                last = self._append(delivery_id, 'check_interrupted',
+                    dict(check_id=old_id, launch_sha256=launch_hash), operation_id='interrupt:' + old_id)
+        if last['kind'] == 'check_started':
+            started = last
         else:
-            payload = dict(check_id=uuid4().hex, predecessor_seq=view['seq'], input_digests=inputs,
+            payload = dict(check_id=uuid4().hex, predecessor_seq=last['seq'], input_digests=inputs,
                 policy_sha256=policy_hash, source_manifest_sha256=receipt['source_manifest_sha256'], base_tree=receipt['base_tree'])
+            if last['kind'] == 'check_interrupted':
+                payload['previous_check_id'] = last['payload']['check_id']
             started = self._append(delivery_id, 'check_started', payload)
         check_id = started['payload']['check_id']
-        parent = self.manager.root / run['run_id'] / 'checks'
-        parent.mkdir(exist_ok=True)
         folder, staging = parent / check_id, parent / (check_id + '.pending')
-        if not folder.exists():
-            # A started checker without a published receipt is uncertain, even if its controller died.
-            _require(not (staging / 'LAUNCHED').exists(), '舊 checker 的程序樹尚未確認結束')
+        if not lexists(folder) and not lexists(staging / 'check.receipt.json'):
             staging.mkdir(exist_ok=True)
             atomic_write(staging / 'policy.json', dw.canonical(policy))
             core = dict(schema_version=1, receipt_sha256=sealed.receipt_sha256, check_id=check_id,
@@ -205,19 +325,25 @@ class DeliveryService:
             (staging / 'reports').mkdir(exist_ok=True)
             def save(raw, metadata):
                 _publish(staging / 'reports' / (sha256(raw).hexdigest() + '.sarif'), raw)
-            _publish(staging / 'LAUNCHED', b'1')
+            observe, launchers = _launch_observer(staging, binding | dict(check_id=check_id))
             result = runner.run_gate(request, policy['modules'], sealed.path / 'artifact.patch',
                 dict(input_digest=inputs[kind], policy_sha256=policy_hash, checks=core['checks']),
-                save_report=save, module_roots=policy['module_roots'], source_roots=[snapshot.repo, snapshot.workspace])
-            _require(not any('cleanup' in m.get('reason', '') for m in result['modules']),
+                save_report=save, module_roots=policy['module_roots'], source_roots=[snapshot.repo, snapshot.workspace],
+                observe_launcher=observe)
+            _require(all(_tree_empty(staging, item) for item in launchers)
+                     and not any('cleanup' in m.get('reason', '') for m in result['modules']),
                      'checker 程序樹清理未確認，保留 pending')
             payload = dict(schema_version=1, receipt_sha256=sealed.receipt_sha256, check_id=check_id,
                 predecessor_seq=started['seq'], input_digests=inputs, policy_sha256=policy_hash,
                 core_receipt_sha256=digest(core), core_checks=core['checks'], checker_exited=True, result=result)
             _publish(staging / 'check.receipt.json', dw.canonical(payload))
+        published = lexists(folder)
+        raw = dw._read(folder if published else staging, 'check.receipt.json', 32 * artifact.MIB)
+        _require(raw is not None, '缺少已發布的檢查收據')
+        payload = validator.decode_json(raw)
+        if not published:
             staging.rename(folder)
-        payload = validator.decode_json(dw._read(folder, 'check.receipt.json', 32 * artifact.MIB))
-        payload['check_receipt_sha256'] = sha256(dw._read(folder, 'check.receipt.json', 32 * artifact.MIB)).hexdigest()
+        payload['check_receipt_sha256'] = sha256(raw).hexdigest()
         self._observe(delivery_id)
         self.journal.append(delivery_id, expected_seq=started['seq'], operation_id='finish:' + check_id,
                             kind='check_finished', payload=payload)
