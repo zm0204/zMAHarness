@@ -26,6 +26,7 @@ ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_:-]{0,127}")
 TREE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 CORE = {'integrity', 'paths', 'scope', 'size', 'secret_patterns'}
 COMMON = {'schema_version', 'receipt_sha256'}
+RESTART = {'previous_check_id', 'interrupted_launch_sha256'}
 FIELDS = {
     'sealed': {'patch_sha256', 'source_manifest_sha256', 'base_manifest_sha256',
                'candidate_manifest_sha256', 'source_head', 'base_tree', 'candidate_tree',
@@ -80,7 +81,10 @@ def _typed_payload(kind, actor, payload):
         payload = json.loads(json.dumps(payload, allow_nan=False))
     except (ValueError, TypeError, RecursionError) as exc:
         raise LedgerError(20, 'Invalid event JSON') from exc
-    _require(isinstance(payload, dict) and payload.keys() == COMMON | FIELDS[kind]
+    required = COMMON | FIELDS[kind]
+    if kind == 'check_started' and isinstance(payload, dict) and RESTART & payload.keys():
+        required |= RESTART
+    _require(isinstance(payload, dict) and payload.keys() == required
              and type(payload['schema_version']) is int and payload['schema_version'] == 1,
              'Event payload does not match its versioned whitelist')
     for key, value in payload.items():
@@ -89,8 +93,9 @@ def _typed_payload(kind, actor, payload):
                      or valid_id(SHA256, value), 'Invalid event hash: ' + key)
         if key in {'source_head', 'base_tree', 'candidate_tree', 'actual_tree'}:
             _require(valid_id(TREE, value), 'Invalid Git tree/head')
-    if 'check_id' in payload:
-        _require(valid_id(ID, payload['check_id']), 'Invalid check ID')
+    for key in ('check_id', 'previous_check_id'):
+        if key in payload:
+            _require(valid_id(ID, payload[key]), 'Invalid check ID')
     if 'predecessor_seq' in payload:
         _require(type(payload['predecessor_seq']) is int and payload['predecessor_seq'] > 0,
                  'Invalid check predecessor')
@@ -390,6 +395,11 @@ class DeliveryLedger:
                 self._source_binding(sealed)
         if kind == 'check_finished':
             self._check_evidence(sealed, payload)
+        if kind == 'check_started' and 'previous_check_id' in payload:
+            staging = self.root / sealed.run_id / 'checks' / (payload['previous_check_id'] + '.pending')
+            raw = dw._read(staging, 'LAUNCHED')
+            _require(raw is not None and sha256(raw).hexdigest() == payload['interrupted_launch_sha256'],
+                     'Interrupted launch record hash mismatch')
         with transaction(self.database) as db:
             replay = self._replay(db, delivery_id, operation_id, kind, actor, payload)
             if replay is not None:
@@ -464,7 +474,10 @@ class DeliveryLedger:
         finished = next((e for e in reversed(history) if e['kind'] == 'check_finished'), None)
         pending = started is not None and (finished is None or started['seq'] > finished['seq'])
         if kind == 'check_started':
-            _require(not pending and p['predecessor_seq'] == view['seq'] and
+            # A replacement closes the prior attempt and becomes pending in one append.
+            previous = started['payload']['check_id'] if pending else None
+            _require(p['predecessor_seq'] == view['seq'] and
+                     p.get('previous_check_id') == previous and
                      not any(e['kind'] == 'check_started' and e['payload']['check_id'] == p['check_id'] for e in history),
                      'A check is already pending or its ID/predecessor was reused')
         elif kind == 'check_finished':
