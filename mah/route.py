@@ -32,7 +32,7 @@ from .model_detect import (
     query_cwd,
 )
 from .preflight import INVALID_MODEL_ID, AdapterCheckReport, adapter_checks, common_checks
-from .quota import QuotaState, cached_quota_fallback, get_quota_states
+from .quota import QuotaState, _active_windows, cached_quota_fallback, get_quota_states
 
 CONTROLLER_FAMILIES = {"gpt": "gpt", "codex": "gpt", "claude": "claude", "gemini": "gemini", "other": None}
 DELEGATE_TASK = "delegate_implement"
@@ -48,6 +48,39 @@ POOL_LABELS = {
     "local:lmstudio": "本機 LM Studio",
     "local:ollama": "本機 Ollama",
 }
+
+
+def evaluate_t4(config, catalog, controller, worker_pool, *, now):
+    """Evaluate delegation against the existing ChatGPT cache policy."""
+    triggers = config.values["triggers"] if config is not None else DEFAULTS["triggers"]
+    threshold = triggers["t4_codex_used_percent"]
+    reasons, snapshot = [], None
+    if controller not in ("gpt", "codex"):
+        reasons.append(f"T4 僅支援 GPT／Codex 主控（目前為 {controller}）")
+    if not worker_pool:
+        reasons.append("沒有推薦的委派實作 Worker")
+    elif worker_pool == "chatgpt":
+        reasons.append("Worker 與主控共用 ChatGPT 額度池")
+    if not triggers["t4_delegate_enabled"]:
+        reasons.append("本機設定 triggers.t4_delegate_enabled 未啟用")
+    if not reasons:
+        quota = cached_quota_fallback(config, catalog, "chatgpt", now=now)
+        if quota.pool != "chatgpt" or quota.source != "app_server":
+            reasons.append("沒有可用的 ChatGPT app_server 額度快照（來源不符、缺少或已過期）")
+        elif quota.stale and quota.state not in ("tight", "exhausted"):
+            reasons.append("過期的 ChatGPT 快照未達額度吃緊或耗盡的例外條件")
+        else:
+            windows = _active_windows(quota.windows, model_hint=None, now=now, require_future_reset=True)
+            if not windows:
+                reasons.append("ChatGPT 額度快照沒有可確認尚未重設的視窗")
+            else:
+                peak = max(windows, key=lambda window: window.used_percent)
+                snapshot = dict(source=quota.source, fetched_at=quota.fetched_at, stale=quota.stale,
+                                window=peak.name, used_percent=peak.used_percent, resets_at=peak.resets_at)
+                if peak.used_percent < threshold:
+                    reasons.append(f"Codex 已用 {peak.used_percent}%，低於 T4 門檻 {threshold}%")
+    return dict(eligible=not reasons, reasons=reasons, threshold=threshold, controller_pool="chatgpt",
+                worker_pool=worker_pool, snapshot=snapshot)
 
 
 @dataclass(frozen=True)
@@ -515,6 +548,7 @@ def _legacy_defaults(common, task, mode, *, excluded_family, catalog=None, warni
             "display": f"{model_id} · {effort}", "family": family,
             "billing": "subscription", "status": "default",
         },
+        **({"worker_pool": "claude"} if task == DELEGATE_TASK else {}),
         "alternate": None, "note": None, "note_data": None,
         "needs_unsandboxed_dispatch": common.needs_unsandboxed_dispatch,
         "fallback": "defaults", "warnings": list(warnings),
@@ -815,7 +849,7 @@ def _route_override(common, catalog, *, task, level, mode, controller, override,
             note, note_data = _override_quota_note(
                 selected.model_id, pool, model.key, quota, tight_percent=tight_percent, now=now,
             )
-            out = _delegate_result({**base_meta, "resolved": True}, warnings, [],
+            out = _delegate_result({**base_meta, "resolved": True, "worker_pool": pool}, warnings, [],
                                    recommended=_recommended_dict(selected), note=note, note_data=note_data)
             if verbose:
                 out.update(_verbose_payload({}, quota, skipped, config))
@@ -1284,6 +1318,7 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
     out = {
         **base_meta, "ok": True, "card": True, "reasons": [],
         "recommended": _recommended_dict(option2),
+        **({"worker_pool": option2.route.quota} if delegate else {}),
         "alternate": _alternate_dict(option3, option3_purpose) if option3 is not None else None,
         "note": note, "note_data": note_data, "warnings": all_warnings,
     }
@@ -1302,19 +1337,26 @@ def route(repo, *, task, level, mode, controller, config_path=None, override=Non
     moment = now or datetime.now(UTC)
     common = common_checks(repo, config_path)
     delegate = task == DELEGATE_TASK
+    catalog = None
+
+    def add_t4(result):
+        if delegate:
+            result["t4"] = evaluate_t4(common.config, catalog, controller, result.pop("worker_pool", None), now=moment)
+        return result
+
     if delegate and mode != "worktree":
-        return _delegate_result({
+        return add_t4(_delegate_result({
             "template": DELEGATE_TEMPLATE, "needs_unsandboxed_dispatch": common.needs_unsandboxed_dispatch,
             "fallback": None, "catalog": {"updated": None, "local_overrides": False},
-        }, [], ["委派實作只支援 --mode worktree（無 Git 的 directory-v1 快照），不支援 bundle"])
+        }, [], ["委派實作只支援 --mode worktree（無 Git 的 directory-v1 快照），不支援 bundle"]))
     if not common.ok:
-        return {
+        return add_t4({
             "ok": False, "card": False, "reasons": list(common.reasons),
             "recommended": None, "alternate": None, "note": None, "note_data": None,
             "needs_unsandboxed_dispatch": common.needs_unsandboxed_dispatch,
             "fallback": None, "warnings": [],
             "catalog": {"updated": None, "local_overrides": False},
-        }
+        })
 
     def finish(result):
         if delegate:
@@ -1326,7 +1368,7 @@ def route(repo, *, task, level, mode, controller, config_path=None, override=Non
                 if candidate is not None:
                     candidate.setdefault("billing", "subscription")
                     candidate.setdefault("billing_notice", None)
-        return result
+        return add_t4(result)
 
     def reject_without_catalog(warnings, reason):
         return finish(_delegate_result({
@@ -1334,7 +1376,6 @@ def route(repo, *, task, level, mode, controller, config_path=None, override=Non
             "fallback": None, "catalog": {"updated": None, "local_overrides": False},
         }, warnings, [reason]))
 
-    catalog = None
     try:
         catalog, warnings = load_catalog(local_path=local_catalog_path(common.config), repo_path=repo_catalog_path)
         if catalog is None:

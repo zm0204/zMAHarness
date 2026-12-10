@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from hmac import compare_digest
 import json
+from math import isfinite
 from os.path import lexists, normcase
 from pathlib import Path
 import re
@@ -90,6 +91,32 @@ def dump(value):
 
 def digest(text):
     return sha256(text.encode("utf-8")).hexdigest()
+
+
+def validate_trigger_evidence(evidence):
+    message = "委派實作的 T4 trigger_evidence 格式錯誤"
+    if not isinstance(evidence, dict) or evidence.keys() != {
+            "controller_pool", "worker_pool", "threshold", "snapshot", "evaluated_at"}:
+        raise LedgerError(2, message)
+    snapshot, threshold = evidence["snapshot"], evidence["threshold"]
+    if (evidence["controller_pool"] != "chatgpt" or evidence["worker_pool"] == "chatgpt"
+            or not valid_id(TARGET_ID, evidence["worker_pool"]) or type(threshold) is not int
+            or not 0 <= threshold <= 100 or not isinstance(snapshot, dict) or snapshot.keys() != {
+                "source", "fetched_at", "stale", "window", "used_percent", "resets_at"}):
+        raise LedgerError(2, message)
+    percent, window = snapshot["used_percent"], snapshot["window"]
+    try:
+        fetched, reset, evaluated = (datetime.fromisoformat(value) for value in (
+            snapshot["fetched_at"], snapshot["resets_at"], evidence["evaluated_at"]))
+        valid = (snapshot["source"] == "app_server" and type(snapshot["stale"]) is bool
+                 and isinstance(window, str) and window.isprintable() and bool(window.strip())
+                 and type(percent) in (int, float) and isfinite(percent) and percent >= threshold
+                 and all(moment.tzinfo is not None for moment in (fetched, reset, evaluated))
+                 and reset > max(fetched, evaluated))
+    except (TypeError, ValueError, OverflowError):
+        valid = False
+    if not valid:
+        raise LedgerError(2, message)
 
 
 def path_identity(value):
@@ -204,7 +231,8 @@ class GrantLedger:
     def create_card(self, card_id, *, repo_root, task_key, trigger_ids, prepare_mode,
                     allowed_templates, allowed_targets, max_dispatches, ttl_minutes,
                     override_suggestion_limit=False, enabled_adapters=None,
-                    timeout_seconds=None, workspace_path=None, task_sha256=None, snapshot_head=None, delivery_scope=None):
+                    timeout_seconds=None, workspace_path=None, task_sha256=None, snapshot_head=None, delivery_scope=None,
+                    trigger_evidence=None, controller=None):
         if not valid_id(IDENTIFIER, card_id) or not valid_id(IDENTIFIER, task_key):
             raise LedgerError(2, "Invalid card or task identifier")
         if prepare_mode not in ("card", "prep_then_card", "explicit"):
@@ -231,9 +259,20 @@ class GrantLedger:
                 raise LedgerError(16, "Requested effort exceeds the hard limit")
         if delegate_deferred(allowed_templates, [target["adapter"] for target in allowed_targets]):
             raise LedgerError(2, DELEGATE_DEFERRED)
+        t4_delegate = DELEGATE_TEMPLATE in allowed_templates and "T4" in trigger_ids
+        if t4_delegate:
+            if (tuple(trigger_ids) != ("T4",) or prepare_mode != "card" or delivery_scope is None
+                    or [target["adapter"] for target in allowed_targets] != ["claude-print"]):
+                raise LedgerError(2, "委派實作的 T4 卡須單獨觸發並綁定單一 claude-print 目標")
+            validate_trigger_evidence(trigger_evidence)
+        elif trigger_evidence is not None:
+            raise LedgerError(2, "trigger_evidence 僅適用於委派實作的 T4 卡")
+        if controller is not None and (controller != "claude" or delivery_scope is None
+                                       or tuple(trigger_ids) != ("T5",) or prepare_mode != "explicit"):
+            raise LedgerError(2, "controller 僅記錄 Claude 主控的 T5 委派實作")
         if delivery_scope is not None or (DELEGATE_TEMPLATE in allowed_templates
                                           and any(target["adapter"] != "fake" for target in allowed_targets)):
-            if tuple(trigger_ids) != ("T5",) or prepare_mode != "explicit":
+            if not t4_delegate and (tuple(trigger_ids) != ("T5",) or prepare_mode != "explicit"):
                 raise LedgerError(2, "委派實作僅接受使用者明確要求的 T5 派工")
             if any(target["adapter"] == "claude-print" for target in allowed_targets):
                 version = delivery_scope.get("cli_version") if isinstance(delivery_scope, dict) else None
@@ -267,6 +306,10 @@ class GrantLedger:
                     or delivery_scope.get('workspace_format') != 'directory-v1'):
                 raise LedgerError(2, '實作交付需要單次、單模板、單目標與純目錄快照')
             scope['delivery_scope'] = delivery_scope
+        if t4_delegate:
+            scope["trigger_evidence"] = trigger_evidence
+        if controller is not None:
+            scope["controller"] = controller
         content = dump({
             "card_id": card_id, "repo_root": repo, "task_key": task_key, "trigger_ids": trigger_ids,
             "prepare_mode": prepare_mode, "allowed_templates": allowed_templates,

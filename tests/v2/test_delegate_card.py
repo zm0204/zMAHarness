@@ -66,9 +66,41 @@ class DelegateCardTests(unittest.TestCase):
             show_card(card)
         self.assertEqual(output.getvalue(), GOLDEN.replace('未做外掛程式分析', '外掛程式分析（Semgrep）'))
 
-    def test_delegate_card_requires_t5_explicit_request_and_claude_version(self):
+    def test_delegate_card_requires_valid_trigger_mode_and_claude_version(self):
         for changes in ({'trigger_ids': ['T4']}, {'trigger_ids': ['T4', 'T5']}, {'prepare_mode': 'card'},
                         {'delivery_scope': self.card['delivery_scope'] | {'cli_version': None}}):
             with self.subTest(changes=changes), self.assertRaisesRegex(LedgerError, '委派實作'):
                 self.create(**changes)
         self.assertIsNone(self.ledger.get_card('card'))
+
+    def t4(self):
+        return dict(trigger_ids=['T4'], prepare_mode='card', trigger_evidence=dict(
+            controller_pool='chatgpt', worker_pool='claude', threshold=70, evaluated_at='2026-12-10T01:00:00+00:00',
+            snapshot=dict(source='app_server', stale=False, window='five_hour', used_percent=70,
+                          fetched_at='2026-12-10T00:59:00+00:00', resets_at='2026-12-10T02:00:00+00:00')))
+
+    def test_t4_rejects_mixed_triggers_wrong_adapter_and_invalid_evidence(self):
+        t4 = self.t4()
+        evidence = t4['trigger_evidence']
+        for changes in (
+            {'trigger_ids': ['T4', 'T5']},
+            {'allowed_targets': [self.card['allowed_targets'][0] | {'adapter': 'fake'}]},
+            {'allowed_targets': [self.card['allowed_targets'][0] | {'adapter': 'codex-exec'}]},
+            {'trigger_evidence': evidence | {'worker_pool': 'chatgpt'}},
+            {'trigger_evidence': evidence | {'evaluated_at': 'yesterday'}},
+            {'trigger_evidence': evidence | {'snapshot': evidence['snapshot'] | {'used_percent': 69}}},
+            {'trigger_evidence': evidence | {'snapshot': evidence['snapshot'] | {'resets_at': '2026-12-10'}}},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(LedgerError):
+                self.create(**(t4 | changes))
+        self.assertIsNone(self.ledger.get_card('card'))
+
+    def test_t4_approval_creates_a_single_grant_only_after_consent(self):
+        card = self.create(**self.t4())
+        self.assertEqual(self.ledger.list_grants(), [])
+        with patch('mah.ledger.policy_for', return_value=self.policy):
+            grant_id = self.ledger.approve('card', card['content_sha256'], via='codex_prompt')
+            with self.assertRaisesRegex(LedgerError, 'not pending approval'):
+                self.ledger.approve('card', card['content_sha256'], via='codex_prompt')
+        self.assertEqual(self.ledger.get_grant(grant_id)['max_dispatches'], 1)
+        self.assertEqual(len(self.ledger.list_grants()), 1)
