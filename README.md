@@ -11,7 +11,7 @@ zMAHarness 採用 **Single-Agent First** 工作流。主控 Agent（日常預設
 - **作業系統**　Windows 11。
 - **主控**　[Codex Desktop](https://openai.com/codex/)、[Claude Code](https://code.claude.com/docs/) 或 [Antigravity](https://antigravity.google/)。
 - **Gemini Worker（預設）**　從 [Google 官方文件](https://antigravity.google/docs/install?tab=cli) 安裝 Antigravity CLI（`agy`），並使用個人 Google AI Pro 訂閱登入。可用的模型分級與帳號實際可用清單以 `python -B -m mah models` 為準。`gemini-pro-orchestrator-` 開頭的 Orchestrator 模型會自行派出子代理，`--settings` 的 deny 規則能否約束子代理尚未驗證，zMAHarness 一律拒絕（出卡與派工皆為結束碼 2）。
-- **Claude Worker（選用）**　以 `npm install -g @anthropic-ai/claude-code` 安裝 Claude Code CLI，再執行 `claude auth login`（或執行 `claude` 依畫面）以 Claude 帳號登入。zMAHarness 啟動 Worker 時不傳入任何 API 金鑰變數（移除所有 `ANTHROPIC_` 開頭的變數），出卡前也會以 `claude auth status` 確認 CLI 是以 Claude 訂閱帳號登入；未登入、登入已到期，或使用 API 金鑰、`apiKeyHelper`、第三方供應商時都不出卡。在這兩項檢查下，Worker 會使用你的 Claude 訂閱，跟你平常使用 Claude 共用同一份用量上限；實際計費仍以 Anthropic 的帳號設定為準。你自己在終端機執行 `claude` 時不受這些檢查保護。殘餘風險：使用者層級的 `~/.claude/CLAUDE.md` 與 `~/.claude/settings.json` 裡的 hooks 等使用者設定仍會載入 Worker，無法以參數關閉；請保持這些設定不含會寫檔、連網或改變指示的內容。zMAHarness 只啟動套件內的原生 `claude.exe`，不經由 npm 的 `claude.cmd` 轉呼。
+- **Claude Worker（選用）**　以 `npm install -g @anthropic-ai/claude-code` 安裝 Claude Code CLI，再執行 `claude auth login`（或執行 `claude` 依畫面）以 Claude 帳號登入。zMAHarness 啟動 Worker 時不傳入任何 API 金鑰變數（移除所有 `ANTHROPIC_` 開頭的變數），出卡前也會以 `claude auth status` 確認 CLI 是以 Claude 訂閱帳號登入；未登入、登入已到期，或使用 API 金鑰、`apiKeyHelper`、第三方供應商時都不出卡。在這兩項檢查下，Worker 會使用你的 Claude 訂閱，跟你平常使用 Claude 共用同一份用量上限；實際計費仍以 Anthropic 的帳號設定為準。你自己在終端機執行 `claude` 時不受這些檢查保護。殘餘風險：使用者層級的 `~/.claude/CLAUDE.md` 與 `~/.claude/settings.json` 裡的 hooks 等使用者設定仍會載入 Worker，無法以參數關閉；請保持這些設定不含會寫檔、連網或改變指示的內容。zMAHarness 只啟動套件內的原生 `claude.exe`，不經由 npm 的 `claude.cmd` 轉呼。 Anthropic 不允許第三方工具提供或中轉 Claude 訂閱登入，對自動化呼叫也沒有明文開放；建議日後改用 API key（選用的 API key 模式規劃中，目前只支援訂閱登入）。使用訂閱帳號的風險由你自行承擔，見 [DISCLAIMER](DISCLAIMER.md)。
 - **GPT Worker（選用）**　以 `npm install -g @openai/codex` 安裝 Codex CLI，再執行 `codex login` 以 ChatGPT 帳號登入。zMAHarness 啟動 Worker 時不傳入任何 API 金鑰變數（移除所有 `OPENAI_` 開頭的變數，以及 `CODEX_HOME` 以外的 `CODEX_` 變數），出卡前也會以 `codex login status` 確認 CLI 是以 ChatGPT 帳號登入；未登入或以 API 金鑰登入時都不出卡。在這兩項檢查下，Worker 會使用你的 ChatGPT 訂閱，跟你平常使用 Codex 共用同一份用量上限（`codex-exec` 與 Codex Desktop 共用同一份 ChatGPT 額度，Desktop 用完時 Worker 也會失敗）；實際計費仍以 OpenAI 的帳號設定為準。執行期間只要 JSONL 出現工具項目，該次結果一律判為不可驗收。`codex-exec` **只支援 Context-Bundle**。GPT code-mode 模型可能看見 `functions.exec`、`functions.wait`，兩者的執行端必須停用。每次派工前都會自動探測工具宣告，新版 CLI 註冊的未知工具會被拒絕。帳號實際可用的 GPT 模型與思考程度以 `python -B -m mah models` 為準（探測細節見 [Adapter 說明](docs/ADAPTERS.md#codex-exec)）。若 Codex 日後提供正式零工具入口，將改用該入口。Codex 仍可能載入全域 `AGENTS.md` 或在正式執行時刷新模型目錄，詳見 [Adapter 說明](docs/ADAPTERS.md#codex-exec)。最後實測版本是 codex-cli 0.169.0（見 [smoke 紀錄](docs/v2/CODEX_SMOKE_TEST.md)）；不鎖定版本，升級後由派工前的功能與工具宣告檢查把關，不合格就拒絕派工。zMAHarness 只啟動套件內的原生 `codex.exe`，不經由 npm 的 `codex.cmd` 轉呼。
 - **本機工具**　Git、PowerShell 5.1 或 7、Python 3.11 以上。請將要使用的 `python.exe` 加入 PATH，並啟用 Python 使用者套件目錄。
 
@@ -94,14 +94,14 @@ Skill 舊名為 `harness`。重跑安裝時，若 `.agents/skills` 或 `.claude/
 ### 同意的信任模型
 
 - **對話核准（`codex_prompt`，預設）**：你在主控對話中同意後，由主控執行 `mah grant approve --via codex_prompt` 寫入同意紀錄。這筆紀錄是主控寫入的，CLI 只能檢查卡片雜湊、範圍與次數，無法防止不遵守 Skill 的主控自行寫入。
-- **終端機核准（`manual_cli`）**：需要硬性保證時，在本機 TOML 設定 `approval.mode = "manual_cli"`。之後每張卡都必須由你在互動終端機執行 `mah grant approve <card_id> --sha <完整 SHA-256> --via manual_cli`，親手輸入畫面上的確認碼；`--via codex_prompt` 會以結束碼 10 拒絕。預設的 `codex_prompt` 模式兩種方式都接受。
+- **終端機核准（`manual_cli`）**：不希望由主控代為記錄同意時，在本機 TOML 設定 `approval.mode = "manual_cli"`。之後每張卡都必須由你在互動終端機執行 `mah grant approve <card_id> --sha <完整 SHA-256> --via manual_cli`，親手輸入畫面上的確認碼；`--via codex_prompt` 會以結束碼 10 拒絕。預設的 `codex_prompt` 模式兩種方式都接受。它能防止主控忘了詢問或自行核准；但同一 Windows 帳號下，能開終端機、改寫帳本或程式的惡意程式擋不住，見 [DISCLAIMER](DISCLAIMER.md)。
 
 ### 委派實作
 
 只有 `claude-print` 支援 `delegate-implement`。只有在使用者明確要求委派實作（T5）時，主控才會用 `mah delegate prepare` 出卡。每次派工都需要使用者同意。
 `mah route --task delegate_implement --mode worktree` 以唯讀方式檢查無 Git 的 `directory-v1` 快照路線，預設建議 `claude-print / sonnet / low`，以既有額度快照排序。主控為 Claude 時會拒絕同家族推薦，委派實作也不接受 `--mode bundle`。
 
-Worker 只有 `Read` 與 `Edit` 工具，不能執行指令，只能在可拋棄的工作區修改。交付須通過安全閘門與主控驗收，絕不自動合併。寫入派工允許同一 minor 版本（`2.1.x`）內的更新，minor 或 major 版本一旦變更即拒絕。
+Worker 只有 `Read` 與 `Edit` 工具，不能執行指令，只能在可拋棄的工作區修改。交付須通過安全閘門與主控驗收，絕不自動合併。寫入派工允許同一 minor 版本（`2.1.x`）內的更新，minor 或 major 版本一旦變更即拒絕。交付閘門的核心金鑰檢查涵蓋：PEM 私鑰、GitHub token（`ghp_` 等與 `github_pat_`）、Google API key（`AIza`）、AWS 存取金鑰 ID（`AKIA`／`ASIA`）、`sk-` 開頭的金鑰（含 `sk-proj-`、`sk-ant-`），以及 `api_key`、`client_secret`、`access_token`、`password` 等欄位以引號指定的長字串；其他格式（例如 Slack、Stripe、JWT）需要另外設定掃描模組。沒有設定掃描模組時，結果會標示只做了核心檢查。
 
 ## 本機設定與故障排除
 

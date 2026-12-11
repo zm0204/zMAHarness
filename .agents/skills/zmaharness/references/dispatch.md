@@ -29,7 +29,7 @@ zMAHarness 安裝目錄用於載入引擎。所有 `--repo <repo_root>` 和 Card
 Codex 請求沙盒外或提權執行，Claude Code 使用一般的權限確認，Antigravity 在 `run_command` 設定 `BypassSandbox: true` 由使用者單次核准。
 **不要對 `python` 選 always allow**，這會放行所有 Python 指令。被拒絕時回報原因，由主控 Agent 自己繼續原任務。
 Card 的 `allowed_targets` 與 `dispatch` 的 `--adapter`、`--model`、`--effort` 一律照抄 `mah route` 輸出的 `adapter`、`model`、`effort`（不得自行改寫模型 ID 或補尾綴）。
-所有 Worker 目前只支援唯讀分析模板（`review`、`second-opinion`、`research`）；`delegate-implement` 對所有 Worker 都是延後階段的功能，`card create` 會以結束碼 2 拒絕，不要提議。
+所有 Worker 都支援唯讀分析模板（`review`、`second-opinion`、`research`）；只有 `claude-print` 支援 `delegate-implement`，依 SKILL.md 的「委派實作」段落出卡；其他 Worker 的 `delegate-implement` 卡片由 `card create` 以結束碼 2 拒絕，不要提議。
 `agy-print` 只支援 Context-Bundle，因 2026-12-03 確認無法限制工作區外讀取，Disposable Worktree 會在出卡及預留 Grant 前以結束碼 17 拒絕。
 `codex-exec` 只支援 Context-Bundle，Disposable Worktree 會在預留 Grant 之前以結束碼 17 拒絕；Worker 輸出出現任何工具呼叫時，結果以 `codex_tool_item_observed` 判為失敗。
 `openai-api` 本機 provider 的 `billing` 為 `local`，`billing_notice` 為 `null`，卡片不顯示計費行。
