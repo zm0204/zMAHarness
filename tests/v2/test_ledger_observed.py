@@ -52,8 +52,9 @@ class ClaudeObservedTests(WorkerFixture, unittest.TestCase):
     model = "sonnet"
 
     def make_adapter(self):
-        self.executable = self.root / "bin" / "claude.exe"
-        self.executable.write_bytes(b"stand-in path; never executed")
+        self.executable = self.root / "bin" / ("claude.exe" if os.name == "nt" else "claude")
+        self.executable.write_bytes(b"stand-in path; never executed" if os.name == "nt" else b"\x7fELF")
+        self.executable.chmod(0o755)
         return ClaudePrintAdapter(self.manager, command=str(self.executable))
 
     def replay(self, argv, **kwargs):

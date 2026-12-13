@@ -152,7 +152,9 @@ class WorkerFixture:
 
     def substitute(self, argv, **kwargs):
         self.assertFalse(kwargs["shell"])
-        self.assertTrue(str(argv[0]).endswith(".exe"))
+        self.assertEqual(str(argv[0]), str(self.executable.resolve()))
+        if os.name == "nt":
+            self.assertTrue(str(argv[0]).endswith(".exe"))
         self.started.append((tuple(argv), dict(kwargs["env"])))
         return self.real_popen([sys.executable, "-I", "-B", str(self.stand_in), *argv[1:]], **kwargs)
 

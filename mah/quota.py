@@ -679,7 +679,7 @@ def _resolve_adapter_executable(config, adapter, exclude_roots):
     executable = lookup(config)
     if executable is None:
         return None
-    roots = (config.values["paths"]["worktree_root"], *exclude_roots)
+    roots = (config.values["paths"]["worktree_root"], config.database.parent / "runs", *exclude_roots)
     if inside_roots(executable, roots):
         return None
     return executable

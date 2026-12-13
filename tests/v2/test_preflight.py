@@ -99,6 +99,7 @@ class PreflightTests(unittest.TestCase):
         self.agy = self.root / "tools" / "agy.exe"
         self.agy.parent.mkdir()
         self.agy.write_bytes(b"never executed by preflight")
+        self.agy.chmod(0o755)
         self.plain = self.root / "drive-export"
         self.plain.mkdir()
 
@@ -340,6 +341,7 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual((rep_found["billing"], rep_found["billing_notice"]), ("local", None))
 
 
+@unittest.skipUnless(os.name == "nt" and shutil.which("powershell"), "requires Windows PowerShell")
 class ApiDoctorQuotaTests(unittest.TestCase):
     def test_doctor_quota_filter_preserves_disabled_baseline_and_skips_local(self):
         # Execute the actual Doctor quota-summary block with deterministic input.

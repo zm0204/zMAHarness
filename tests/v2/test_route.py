@@ -53,6 +53,7 @@ class WorkspaceSupportAndPreflightSplitTests(unittest.TestCase):
             agy = root / "bin" / "agy.exe"
             agy.parent.mkdir()
             agy.write_bytes(b"fake")
+            agy.chmod(0o755)
             cfg = root / "harness.local.toml"
             cfg.write_text(
                 f'[paths]\nstate_dir = "state"\n[adapters]\nenabled = ["agy-print"]\n'
@@ -428,9 +429,10 @@ class RouteTests(unittest.TestCase):
         self.tools.mkdir()
         self.agy = self.tools / "agy.exe"
         self.codex = self.tools / "codex.exe"
-        self.claude = self.tools / "claude.exe"
+        self.claude = self.tools / ("claude.exe" if os.name == "nt" else "claude")
         for exe in (self.agy, self.codex, self.claude):
-            exe.write_bytes(b"fake")
+            exe.write_bytes(b"fake" if os.name == "nt" else b"\x7fELF")
+            exe.chmod(0o755)
         self.cfg_path = self.root / "harness.local.toml"
         self.cfg_path.write_text(
             '[paths]\nstate_dir = "state"\n[adapters]\n'

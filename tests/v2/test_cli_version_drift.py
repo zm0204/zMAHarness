@@ -48,9 +48,10 @@ class CliVersionDriftUnitTests(unittest.TestCase):
         self.tools.mkdir()
         self.agy = self.tools / "agy.exe"
         self.codex = self.tools / "codex.exe"
-        self.claude = self.tools / "claude.exe"
+        self.claude = self.tools / ("claude.exe" if os.name == "nt" else "claude")
         for exe in (self.agy, self.codex, self.claude):
-            exe.write_bytes(b"fake")
+            exe.write_bytes(b"fake" if os.name == "nt" else b"\x7fELF")
+            exe.chmod(0o755)
         self.cfg_path = self.root / "harness.local.toml"
         self.cfg_path.write_text(
             '[paths]\nstate_dir = "state"\n[adapters]\n'
@@ -109,7 +110,7 @@ class CliVersionDriftUnitTests(unittest.TestCase):
                     return _completed(0, stdout=f"{TESTED_AGY}\n".encode())
                 if exe_name == "codex.exe":
                     return _completed(0, stdout=b"codex-cli 0.170.0\n")
-                if exe_name == "claude.exe":
+                if exe_name == self.claude.name.lower():
                     raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", 5))
             raise AssertionError(f"unexpected run_contained: {argv}")
 
@@ -154,7 +155,7 @@ class CliVersionDriftUnitTests(unittest.TestCase):
               patch("mah.model_detect.claude_login_reasons", return_value=[]),
               patch("mah.quota.get_quota_states", return_value=({}, []))):
             second = models_report(self.config, now=self.now)
-        self.assertEqual(version_calls, ["claude.exe"])
+        self.assertEqual(version_calls, [self.claude.name.lower()])
         self.assertEqual(second["cli_versions"]["codex"]["status"], "drifted")
 
     def test_mah_route_never_spawns_version_subprocess_and_surfaces_cached_drift_only(self):

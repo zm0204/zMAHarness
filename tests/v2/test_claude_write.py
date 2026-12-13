@@ -117,8 +117,11 @@ class ClaudeWriteTests(unittest.TestCase):
         self.ledger = GrantLedger(self.root / "state" / "ledger.sqlite3")
         self.manager = RunManager(self.ledger)
         self.worktrees = self.root / "workspaces"
-        self.exe = self.root / "claude.exe"
-        self.exe.write_text(FAKE_CLAUDE, encoding="utf-8")
+        self.exe = self.root / ("claude.exe" if os.name == "nt" else "claude")
+        self.script = self.root / "claude.py"
+        self.script.write_text(FAKE_CLAUDE, encoding="utf-8")
+        self.exe.write_bytes(b"stand-in" if os.name == "nt" else b"\x7fELF")
+        self.exe.chmod(0o755)
         self.adapter = ClaudePrintAdapter(self.manager, command=str(self.exe))
         self.launches = []
         policy = replace(registry.policy_for("claude-print"), allows_delegate_implement=True)
@@ -151,7 +154,7 @@ class ClaudeWriteTests(unittest.TestCase):
             self.assertEqual(json.loads(args[-1]), _response_schema(self.run_id, "delegate-implement", 2000))
             self.launches.append(args[offset:])
         self.assertEqual(args[offset], str(self.exe))
-        args[offset:offset] = [sys.executable, "-I", "-B"]
+        args[offset:offset + 1] = [sys.executable, "-I", "-B", str(self.script)]
         return subprocess.Popen(args, **options)
 
     def prepare(self, *, scenario="success", init=None, timeout=15, version=None, card_version=None,

@@ -2,7 +2,9 @@
 import ntpath
 import os
 from pathlib import Path
+import stat
 from subprocess import TimeoutExpired
+import sys
 
 from ..catalog import load_repo_catalog
 from ..executable_path import which
@@ -34,8 +36,15 @@ FORBIDDEN_TOOLS = frozenset({"Bash", "PowerShell", "Edit", "MultiEdit", "Write",
 CLAUDE_ENV = frozenset(WORKER_ENV | {"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_GIT_BASH_PATH", "DISABLE_AUTOUPDATER"})
 NPM_SHIMS = ("claude.cmd", "claude.ps1", "claude")
 NPM_NATIVE = Path("node_modules") / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
-MISSING_EXECUTABLE = ("找不到 claude 的原生執行檔（.exe）。zMAHarness 不經由 .cmd、.bat、.ps1 轉呼啟動；"
-                      "請在本機 TOML 把 claude_command 設成 claude.exe 的絕對路徑。")
+ELF_MAGIC = b"\x7fELF"
+DISALLOWED_LINUX_SUFFIXES = frozenset({".exe", ".cmd", ".bat", ".ps1", ".sh"})
+MISSING_EXECUTABLE = (
+    ("找不到 claude 的原生執行檔（.exe）。zMAHarness 不經由 .cmd、.bat、.ps1 轉呼啟動；"
+     "請在本機 TOML 把 claude_command 設成 claude.exe 的絕對路徑。")
+    if os.name == "nt" else
+    ("找不到 claude 的原生執行檔（Linux ELF）。zMAHarness 不經由 shell 包裝或 Windows shim 啟動；"
+     "請安裝 Linux 原生 Claude Code，或在本機 TOML 把 claude_command 設成原生執行檔的絕對路徑。")
+)
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 WRITE_TOOLS = ("Read", "Edit")
 WRITE_AUDIT_TOOLS = (*WRITE_TOOLS, "StructuredOutput")
@@ -45,15 +54,105 @@ WRITE_VERSION_MISMATCH = "Claude CLI 已更新，需重新驗證寫入設定"
 def _native_file(path):
     try:
         resolved = Path(path).resolve(strict=True)
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError):
         return None
     return resolved if resolved.is_file() and resolved.suffix.lower() == ".exe" else None
 
 
+def _is_wsl_windows_mount(path):
+    parts = Path(os.path.normpath(os.fspath(path))).parts
+    return (len(parts) >= 3 and parts[0] == "/" and parts[1].lower() == "mnt"
+            and len(parts[2]) == 1 and parts[2].isascii() and parts[2].isalpha())
+
+
+def _linux_trusted_dirs():
+    bins = [Path("/usr/local/bin"), Path("/usr/bin")]
+    versions = []
+    try:
+        home = Path.home()
+    except RuntimeError:
+        home = None
+    if home is not None:
+        bins.insert(0, home / ".local" / "bin")
+        versions.append(home / ".local" / "share" / "claude" / "versions")
+    resolved_bins = []
+    for directory in bins:
+        try:
+            resolved_bins.append(directory.resolve())
+        except (OSError, RuntimeError):
+            pass
+    resolved_versions = []
+    for directory in versions:
+        try:
+            resolved_versions.append(directory.resolve())
+        except (OSError, RuntimeError):
+            pass
+    return tuple(resolved_bins), tuple(resolved_versions)
+
+
+def _linux_native_file(path):
+    try:
+        raw = Path(path)
+        if _is_wsl_windows_mount(raw):
+            return None
+        resolved = raw.resolve(strict=True)
+        if _is_wsl_windows_mount(resolved):
+            return None
+        info = resolved.stat()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    if raw.suffix.lower() in DISALLOWED_LINUX_SUFFIXES or resolved.suffix.lower() in DISALLOWED_LINUX_SUFFIXES:
+        return None
+    if not (info.st_mode & 0o111) or not os.access(resolved, os.X_OK):
+        return None
+    try:
+        with resolved.open("rb") as handle:
+            if handle.read(len(ELF_MAGIC)) != ELF_MAGIC:
+                return None
+    except OSError:
+        return None
+    return resolved
+
+
+def _is_trusted_linux_location(found, resolved):
+    try:
+        found_parent = found.parent.resolve()
+    except (OSError, RuntimeError):
+        return False
+    trusted_bins, trusted_versions = _linux_trusted_dirs()
+    if found_parent not in trusted_bins:
+        return False
+    if any(resolved.is_relative_to(root) for root in trusted_versions):
+        return True
+    return resolved.parent in trusted_bins and resolved.name == "claude"
+
+
+def _resolve_linux_claude(command):
+    raw = str(command)
+    if Path(raw).is_absolute():
+        return _linux_native_file(raw)
+    if os.path.dirname(raw):
+        return None
+    found = which(raw)
+    if found is None:
+        return None
+    found_path = Path(found)
+    if found_path.name != "claude":
+        return None
+    resolved = _linux_native_file(found_path)
+    if resolved is None or not _is_trusted_linux_location(found_path, resolved):
+        return None
+    return resolved
+
+
 def resolve_claude_executable(command):
-    """Return the native claude.exe for claude_command, or None. Never runs or parses a shim."""
+    """Return the native Claude executable for claude_command, or None. Never runs or parses a shim."""
     if not command:
         return None
+    if os.name != "nt":
+        return _resolve_linux_claude(command) if sys.platform == "linux" else None
     if Path(command).is_absolute():
         return _native_file(command)
     found = which(str(command))

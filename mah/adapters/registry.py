@@ -4,6 +4,7 @@ The registry only answers queries; callers keep their own errors and exit codes.
 Adapter modules are imported lazily so that importing the registry never loads a
 worker implementation or creates an import cycle.
 """
+import os
 import re
 
 from .base import AdapterPolicy
@@ -165,8 +166,13 @@ WORKSPACE_SUPPORT = {
 }
 # The preflight reason when the lookup finds nothing; a generic sentence is used otherwise.
 EXECUTABLE_MISSING_REASONS = {
-    "claude-print": ("找不到 claude 的原生執行檔（.exe）。zMAHarness 不經由 .cmd、.bat、.ps1 轉呼啟動；"
-                     "請在本機 TOML 把 claude_command 設成 claude.exe 的絕對路徑。"),
+    "claude-print": (
+        ("找不到 claude 的原生執行檔（.exe）。zMAHarness 不經由 .cmd、.bat、.ps1 轉呼啟動；"
+         "請在本機 TOML 把 claude_command 設成 claude.exe 的絕對路徑。")
+        if os.name == "nt" else
+        ("找不到 claude 的原生執行檔（Linux ELF）。zMAHarness 不經由 shell 包裝或 Windows shim 啟動；"
+         "請安裝 Linux 原生 Claude Code，或在本機 TOML 把 claude_command 設成原生執行檔的絕對路徑。")
+    ),
     "codex-exec": ("找不到 codex 的原生執行檔（.exe）。zMAHarness 不經由 .cmd、.bat、.ps1 轉呼啟動；"
                    "請在本機 TOML 把 codex_command 設成 codex.exe 的絕對路徑。"),
 }

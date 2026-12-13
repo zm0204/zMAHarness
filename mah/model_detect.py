@@ -325,7 +325,7 @@ def _resolve_executable(config, adapter, exclude_roots):
     executable = lookup(config)
     if executable is None:
         return None, "executable_missing"
-    roots = (config.values["paths"]["worktree_root"], *exclude_roots)
+    roots = (config.values["paths"]["worktree_root"], config.database.parent / "runs", *exclude_roots)
     if inside_roots(executable, roots):
         return None, EXECUTABLE_INSIDE_PROJECT.format(path=Path(executable).resolve())
     return executable, None

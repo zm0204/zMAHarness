@@ -352,8 +352,14 @@ class CliWorkerAdapter:
                 "請依 JSON Schema 回傳單一結果物件。\n\n" + task_text).encode("utf-8")
 
     def _guard_argv(self, plan):
-        if not plan.argv or not str(plan.argv[0]).lower().endswith(".exe"):
-            raise LedgerError(17, f"{self.id} must launch a native .exe directly")
+        if not plan.argv:
+            raise LedgerError(17, f"{self.id} must launch a native executable directly")
+        first = str(plan.argv[0]).lower()
+        if os.name == "nt":
+            if not first.endswith(".exe"):
+                raise LedgerError(17, f"{self.id} must launch a native .exe directly")
+        elif first.endswith((".cmd", ".bat", ".ps1", ".sh")):
+            raise LedgerError(17, f"{self.id} must not launch a script or shim directly")
         # Re-resolved at prepare and at launch; any other executable (for example cmd.exe) is refused.
         if str(plan.argv[0]) != str(self.resolve_executable()):
             raise LedgerError(17, f"{self.id} executable differs from the resolved native .exe")

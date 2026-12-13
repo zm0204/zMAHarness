@@ -139,7 +139,7 @@ def adapter_checks(config, adapter, repo_root=None, *, quota_state=None, check_c
     if executable_found is False:
         reasons.append(executable_missing_reason(adapter) or f"找不到 {adapter} 的 Worker 執行檔，請安裝或檢查本機設定。")
     elif executable is not None:
-        roots = (repo_root, config.values["paths"]["worktree_root"])
+        roots = (repo_root, config.values["paths"]["worktree_root"], config.database.parent / "runs")
         if inside_roots(executable, roots):
             reasons.append(EXECUTABLE_INSIDE_PROJECT.format(path=Path(executable).resolve()))
         elif adapter == "codex-exec" and not check_codex_quota:
