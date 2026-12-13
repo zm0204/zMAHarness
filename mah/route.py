@@ -32,7 +32,7 @@ from .model_detect import (
     query_cwd,
 )
 from .preflight import INVALID_MODEL_ID, AdapterCheckReport, adapter_checks, common_checks
-from .quota import QuotaState, _active_windows, cached_quota_fallback, get_quota_states
+from .quota import QuotaState, _active_windows, cached_quota_fallback, get_quota_states, worker_snapshots
 
 CONTROLLER_FAMILIES = {"gpt": "gpt", "codex": "gpt", "claude": "claude", "gemini": "gemini", "other": None}
 DELEGATE_TASK = "delegate_implement"
@@ -84,7 +84,7 @@ def evaluate_t4(config, catalog, controller, worker_pool, *, now, worker_model=N
             _, model, _, _ = catalog.classify_adapter_id("claude-print", worker_model)
             if model is not None:
                 model_hint = model.key
-        worker_quota = cached_quota_fallback(config, catalog, worker_pool, now=now)
+        worker_quota = worker_snapshots(config, catalog, [worker_pool], now=now)[worker_pool]
         state, _, _, _ = _eval_quota(
             {worker_pool: worker_quota}, worker_pool, model_hint=model_hint,
             tight_percent=catalog.routing.tight_percent if catalog is not None else 90, now=now,
@@ -155,9 +155,9 @@ def _stale_phrase(qstate):
 
 
 def _eval_quota(quota_states, pool, *, model_hint, tight_percent, now):
-    if pool.startswith("local:"):
-        return "ok", None, None, None
     qstate = quota_states.get(pool)
+    if pool.startswith("local:") and (qstate is None or qstate.state != "cooling"):
+        return "ok", None, None, None
     if qstate is None:
         return "unknown", None, None, None
     state, until, pct = qstate.evaluate(model_hint=model_hint, tight_percent=tight_percent, now=now)
@@ -407,6 +407,7 @@ def _parallel_probe(config, catalog, adapters, pools, *, repo_root, refresh, now
     """Run only needed adapter checks, model detections, and quota queries in parallel within `overall_timeout`."""
     unique_adapters = tuple(dict.fromkeys(adapters))
     unique_pools = tuple(p for p in dict.fromkeys(pools) if not p.startswith("local:"))
+    local_pools = {p for p in pools if p.startswith("local:")}
     ttl_hours = catalog.routing.detect_ttl_hours if catalog is not None else 12
     exclude_roots = (repo_root,) if repo_root else ()
 
@@ -428,6 +429,9 @@ def _parallel_probe(config, catalog, adapters, pools, *, repo_root, refresh, now
             )[a]
         )
     agy_pools = [p for p in unique_pools if p.startswith("agy:")]
+    if local_pools:
+        # Local servers have no quota endpoint, but a failed Run can still record HTTP 429.
+        tasks["local_cooldowns"] = lambda: worker_snapshots(config, catalog, local_pools, now=now)
     for pool_name in unique_pools:
         if pool_name.startswith("agy:"):
             continue
@@ -460,7 +464,7 @@ def _parallel_probe(config, catalog, adapters, pools, *, repo_root, refresh, now
         else:
             detected[adapter] = DetectionRecord(adapter=adapter, status="unknown", source="live", detail="timeout")
 
-    quota_states = {}
+    quota_states = dict(done.get("local_cooldowns", {}))
     for pool_name in unique_pools:
         if pool_name.startswith("agy:"):
             continue
@@ -508,7 +512,7 @@ def _default_family(catalog, adapter, model_id):
     return None
 
 
-def _legacy_defaults(common, task, mode, *, excluded_family, catalog=None, warnings):
+def _legacy_defaults(common, task, mode, *, excluded_family, catalog=None, warnings, now=None):
     """Fallback when the repo catalog cannot be loaded or an unexpected routing error occurs (spec §7.3)."""
     config = common.config
     default = config.values["defaults"].get(task)
@@ -533,6 +537,11 @@ def _legacy_defaults(common, task, mode, *, excluded_family, catalog=None, warni
                 reasons.append("此 Worker 無法寫入：無法從目錄確認本機預設模型與思考程度")
         if adapter == "claude-print" and excluded_family == "claude":
             reasons.append(DELEGATE_SAME_FAMILY)
+        if not reasons:
+            quota = worker_snapshots(config, catalog, ["claude"], now=now)["claude"]
+            state = quota.evaluate(model_hint="claude-sonnet", now=now)[0]
+            if state in ("cooling", "exhausted"):
+                reasons.append("Worker（Claude）額度池冷卻中" if state == "cooling" else "Worker（Claude）額度已用完")
     elif excluded_family is not None:
         if family == excluded_family:
             reasons.append(f"本機預設 {model_id} 與主控同家族，不推薦")
@@ -858,7 +867,9 @@ def _route_override(common, catalog, *, task, level, mode, controller, override,
             if selected is None:
                 return reject_write(["此 Worker 無法寫入", *(row["reason"] for row in skipped)], resolved=True)
             pool = selected.route.quota
-            quota = {pool: cached_quota_fallback(config, catalog, pool, now=now)}
+            quota = worker_snapshots(config, catalog, [pool], now=now)
+            if quota[pool].evaluate(now=now)[0] == "cooling":
+                return reject_write([f"Worker（{_pool_label(pool)}）額度池冷卻中"], resolved=True)
             note, note_data = _override_quota_note(
                 selected.model_id, pool, model.key, quota, tight_percent=tight_percent, now=now,
             )
@@ -1190,7 +1201,7 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
     if delegate:
         # Live quota probes may update the cache; write-task routing only reads existing snapshots.
         adapter_reports, detected, quota_warnings = {}, {}, []
-        quota_states = {p: cached_quota_fallback(config, catalog, p, now=now) for p in dict.fromkeys(needed_pools)}
+        quota_states = worker_snapshots(config, catalog, needed_pools, now=now)
     else:
         adapter_reports, detected, quota_states, quota_warnings = _parallel_probe(
             config, catalog, needed_adapters, needed_pools,
@@ -1398,7 +1409,8 @@ def route(repo, *, task, level, mode, controller, config_path=None, override=Non
         if catalog is None:
             if delegate and override is not None:
                 return reject_without_catalog(warnings, "此 Worker 無法寫入：目錄無法載入，無法確認手打模型")
-            return finish(_legacy_defaults(common, task, mode, excluded_family=excluded_family, warnings=warnings))
+            return finish(_legacy_defaults(common, task, mode, excluded_family=excluded_family, warnings=warnings,
+                                           now=moment))
         if not delegate:
             exclude_roots = (common.repo_root,) if common.repo_root else ()
             drift_warnings = cached_cli_version_warnings(common.config, catalog, exclude_roots=exclude_roots)

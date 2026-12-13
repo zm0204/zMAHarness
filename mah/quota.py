@@ -698,6 +698,20 @@ def cached_quota_fallback(config, catalog, pool_name, *, now=None):
     return cached_state or QuotaState(pool=pool_name, state="unknown", source="none", detail="timeout")
 
 
+def worker_snapshots(config, catalog, pools, *, now):
+    """Read existing Worker evidence only. Never probe or update the routing cache."""
+    cooldowns = derive_worker_cooldowns(config, catalog, now=now)
+    states = {}
+    for pool in dict.fromkeys(pools):
+        state = cooldowns.get(pool)
+        if state is None or state.evaluate(now=now)[0] != "cooling":
+            if pool.startswith("local:"):
+                continue
+            state = cached_quota_fallback(config, catalog, pool, now=now)
+        states[pool] = state
+    return states
+
+
 def get_quota_states(config, catalog=None, pools=None, *, refresh=False, now=None, exclude_roots=(),
                      overall_timeout=OVERALL_TIMEOUT_SECONDS):
     """Query or derive quota states for requested pools (or all known pools when pools is None).
@@ -779,15 +793,14 @@ def get_quota_states(config, catalog=None, pools=None, *, refresh=False, now=Non
 
     need_chatgpt = "chatgpt" in target_pools
     need_claude = "claude" in target_pools
-    need_agy = any(p.startswith("agy:") for p in target_pools) or pools is None
 
     tasks = {}
     if need_chatgpt:
         tasks["chatgpt"] = fetch_chatgpt
     if need_claude:
         tasks["claude"] = fetch_claude
-    if need_agy:
-        tasks["agy"] = lambda: derive_agy_cooldowns(config, catalog, now=moment)
+    if target_pools:
+        tasks["cooldowns"] = lambda: derive_worker_cooldowns(config, catalog, now=moment)
 
     done, _errors, timed_out = process_tree.run_parallel_with_deadline(tasks, timeout=overall_timeout)
     if timed_out:
@@ -815,10 +828,11 @@ def get_quota_states(config, catalog=None, pools=None, *, refresh=False, now=Non
                 clear_claude_breaker = True
         else:
             states["claude"] = cached_quota_fallback(config, catalog, "claude", now=moment)
-    if need_agy and "agy" in done:
-        for p, state in done["agy"].items():
-            if pools is None or p in target_pools:
-                states[p] = state
+    # A successful quota probe cannot clear a failed Run's unexpired cooldown.
+    # Keep it out of the cache so rereading a Run never extends its deadline.
+    for pool, state in done.get("cooldowns", {}).items():
+        if pools is None or pool in target_pools:
+            states[pool] = state
 
     for pool_name in target_pools:
         if pool_name not in states:

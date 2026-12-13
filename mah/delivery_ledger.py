@@ -400,6 +400,15 @@ class DeliveryLedger:
             raw = dw._read(staging, 'LAUNCHED')
             _require(raw is not None and sha256(raw).hexdigest() == payload['interrupted_launch_sha256'],
                      'Interrupted launch record hash mismatch')
+            try:
+                record = validator.decode_json(raw)
+            except ValueError as exc:
+                raise LedgerError(20, 'Invalid interrupted launch record') from exc
+            binding = dict(delivery_id=delivery_id, check_id=payload['previous_check_id'],
+                           receipt_sha256=sealed.receipt_sha256, input_digests=payload['input_digests'],
+                           policy_sha256=payload['policy_sha256'])
+            _require(isinstance(record, dict) and type(record.get('version')) is int and record['version'] == 1
+                     and record.get('binding') == binding, 'Invalid launch record for pending check')
         with transaction(self.database) as db:
             replay = self._replay(db, delivery_id, operation_id, kind, actor, payload)
             if replay is not None:
@@ -478,6 +487,7 @@ class DeliveryLedger:
             previous = started['payload']['check_id'] if pending else None
             _require(p['predecessor_seq'] == view['seq'] and
                      p.get('previous_check_id') == previous and
+                     (not pending or all(p[k] == started['payload'][k] for k in ('input_digests', 'policy_sha256'))) and
                      not any(e['kind'] == 'check_started' and e['payload']['check_id'] == p['check_id'] for e in history),
                      'A check is already pending or its ID/predecessor was reused')
         elif kind == 'check_finished':

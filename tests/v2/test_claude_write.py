@@ -32,6 +32,7 @@ from mah.delivery_service import DeliveryService, digest, snapshot_scope
 from mah.ledger import GrantLedger, LedgerError, dump
 from mah.model_detect import CACHE_FILENAME, cache_path, write_routing_cache
 from mah.process_identity import probe_process
+from mah.quota import QuotaState
 from mah.run_manager import RunManager
 
 
@@ -760,7 +761,7 @@ Worker 只能讀寫這些檔案，不能執行指令或連網；測試由主控�
         self.assertFalse(self.worktrees.exists())
         self.assertEqual(self.ledger.list_grants(), [])
 
-    def t4_worker_quota_fixture(self):
+    def t4_worker_quota_fixture(self, trigger="T4"):
         now = datetime(2026, 12, 10, 1, tzinfo=UTC)
         self.enterContext(patch("mah.cli.utc_now", return_value=now))
         self.enterContext(patch("mah.route.login_reasons", return_value=[]))
@@ -770,7 +771,7 @@ Worker 只能讀寫這些檔案，不能執行指令或連網；測試由主控�
         scope.write_bytes(dw.canonical(dict(read_scope=[],
             write_scope=[dict(path="answer.txt", action="modify")], acceptance_plan=[])))
         prepare = ("delegate", "prepare", "--repo", self.repo, "--task-file", task, "--scope-file", scope,
-                   "--output", card, "--task-key", "answer", "--trigger", "T4", "--controller", "codex")
+                   "--output", card, "--task-key", "answer", "--trigger", trigger, "--controller", "codex")
         return now, card, prepare
 
     def cache_t4_worker_quota(self, now, state):
@@ -821,6 +822,146 @@ Worker 只能讀寫這些檔案，不能執行指令或連網；測試由主控�
         self.cache_t4_worker_quota(now, "unknown")
         self.assertEqual(self.cli("card", "create", "--file", card, t4_enabled=True), (0, rendered, ""))
         self.assertEqual(self.ledger.list_grants(), [])
+
+    def check_delegate_flow(self, trigger, approve):
+        now, path, prepare = self.t4_worker_quota_fixture(trigger)
+        if trigger == "T4":
+            self.cache_t4_worker_quota(now, "unknown")
+        self.run_id = run_id = "claude-" + uuid4().hex
+        self.directory = self.manager.root / run_id
+        argv = [sys.executable, "-I", "-B", "-c",
+                "from pathlib import Path; assert Path('answer.txt').read_bytes() == b'42\\n'"]
+        plan = dict(test_id="answer", argv=argv, cwd_relative=".", environment_policy_sha256=digest({}))
+        scope = self.root / "scope.json"
+        scope.write_bytes(dw.canonical(json.loads(scope.read_bytes()) | {"acceptance_plan": [plan]}))
+        self.enterContext(patch("mah.route.get_quota_states", side_effect=AssertionError("live probe")))
+        refresh = self.enterContext(patch("mah.quota.refresh_routing_cache_best_effort"))
+        self.addCleanup(refresh.assert_not_called)
+        self.enterContext(patch.object(ClaudePrintAdapter, "_spawn", side_effect=self.spawn))
+
+        def command(*args, expected=0):
+            code, stdout, stderr = self.cli(*args, t4_enabled=trigger == "T4")
+            self.assertEqual(code, expected, stderr)
+            return stdout
+
+        with patch("mah.route.datetime", wraps=datetime) as clock:
+            clock.now.return_value = now
+            routed = json.loads(command("route", "--repo", self.repo, "--task", "delegate_implement",
+                "--level", "standard", "--mode", "worktree", "--controller", "codex"))
+        self.assertEqual(routed["t4"]["eligible"], trigger == "T4")
+        worker = routed["recommended"]
+        self.assertEqual(worker["adapter"], "claude-print")
+        target = ("--model", worker["model"], "--effort", worker["effort"])
+        prepare = (*prepare, *target, "--run-id", run_id)
+        create = ("card", "create", "--file", path)
+        blocked = QuotaState("claude", "cooling", until=(now + timedelta(minutes=1)).isoformat())
+        expired = replace(blocked, until=now.isoformat())
+        with patch("mah.quota.derive_worker_cooldowns", return_value={"claude": blocked}) as cooldown:
+            code, _, error = self.cli(*prepare, t4_enabled=True)
+            self.assertEqual(code, 2)
+            self.assertIn("冷卻中", error)
+            self.assertFalse(path.exists())
+            self.assertFalse(self.worktrees.exists())
+            cooldown.return_value = {"claude": expired}
+            rendered = command(*prepare)
+            card = json.loads(path.read_bytes())
+            card_id = card["card_id"]
+            self.assertEqual(card["trigger_ids"], [trigger])
+            cooldown.return_value = {"claude": blocked}
+            code, _, error = self.cli(*create, t4_enabled=True)
+            self.assertEqual(code, 2)
+            self.assertIn("冷卻中", error)
+            self.assertIsNone(self.ledger.get_card(card_id))
+            if trigger == "T4":
+                altered = card | {"trigger_evidence": card["trigger_evidence"] | {"worker_pool": "other"}}
+                path.write_bytes(dw.canonical(altered))
+                code, _, error = self.cli(*create, t4_enabled=True)
+                self.assertEqual(code, 2)
+                self.assertIn("額度池不符", error)
+                self.assertIsNone(self.ledger.get_card(card_id))
+                path.write_bytes(dw.canonical(card))
+            cooldown.return_value = {"claude": expired}
+            self.assertEqual(command(*create), rendered)
+        stored = self.ledger.get_card(card_id)
+        self.assertEqual(stored["status"], "PROPOSED")
+        self.assertEqual(self.ledger.list_grants(), [])
+        self.assertEqual(self.launches, [])
+        consent = ("grant", "approve", card_id, "--sha", stored["content_sha256"], "--via", "codex_prompt")
+        if not approve:
+            command("card", "reject", card_id)
+            self.assertEqual(self.ledger.get_card(card_id)["status"], "REJECTED")
+            command(*consent, expected=10)
+            self.assertEqual(self.ledger.list_grants(), [])
+            self.assertIsNone(self.ledger.get_run(run_id))
+            self.assertEqual(self.launches, [])
+            return
+
+        grant = json.loads(command(*consent))
+        self.assertEqual((grant["max_dispatches"], grant["used_dispatches"]), (1, 0))
+        self.assertEqual(len(self.ledger.list_grants()), 1)
+        self.assertEqual(self.launches, [])
+        result = dict(schema_version="2.0", run_id=run_id, template="delegate-implement", status="completed",
+            summary="Updated answer", blocked_reason=None, open_questions=[],
+            template_payload=dict(changed_files=["answer.txt"], commands_run=[], notes=""))
+        self.exe.with_suffix(".json").write_bytes(dw.canonical(dict(scenario="success", init={}, attempts=[],
+            workspace=card["workspace_path"], result=result, version=".".join(self.tested), create=False)))
+        dispatch = ("dispatch", "--grant", grant["grant_id"], "--run-id", run_id, "--template",
+                    routed["template"], "--adapter", worker["adapter"], *target,
+                    "--task-file", self.root / "task.md", "--workspace", card["workspace_path"])
+        report = json.loads(command(*dispatch, expected=30))
+        self.assertEqual((report["state"], report["delivery"]["gate"]), ("DELIVERED", "ready"))
+        self.assertEqual(self.ledger.get_grant(grant["grant_id"])["used_dispatches"], 1)
+        self.assertNotEqual(self.cli(*dispatch)[0], 0)
+        self.assertEqual(len(self.launches), 1)
+        self.verify_and_accept(command, report, plan)
+
+    def verify_and_accept(self, command, report, plan):
+        run_id = self.run_id
+        service = DeliveryService(self.manager)
+        sealed = service.journal._seal(report["delivery"])
+        receipt = verify_delivery(sealed)
+        actual = self.root / "acceptance"
+        shutil.copytree(sealed.path / "candidate", actual)
+        self.assertEqual((actual / "answer.txt").read_bytes(), b"42\n")
+        self.assertEqual((self.repo / "answer.txt").read_bytes(), b"41\n")
+        env = {k: v for k, v in os.environ.items() if k.upper() in {"SYSTEMROOT", "WINDIR"}}
+        checked = subprocess.run(plan["argv"], cwd=actual, env=env, capture_output=True, check=True)
+        out, err = self.root / "stdout", self.root / "stderr"
+        out.write_bytes(checked.stdout)
+        err.write_bytes(checked.stderr)
+        test = plan | dict(exit_code=checked.returncode, stdout_path=str(out), stderr_path=str(err),
+                           stdout_sha256=sha256(checked.stdout).hexdigest(),
+                           stderr_sha256=sha256(checked.stderr).hexdigest())
+        evidence = self.root / "verify.json"
+        evidence.write_bytes(dw.canonical(dict(run_id=run_id, delivery_id=run_id,
+            check_id=report["delivery"]["check_id"], task_sha256=receipt["task_sha256"],
+            result_sha256=receipt["result_sha256"], delivery_receipt_sha256=sealed.receipt_sha256,
+            reviewed_patch_sha256=receipt["patch_sha256"], apply_base_source_sha256=receipt["source_manifest_sha256"],
+            applied_modes_sha256=digest(receipt["candidate_modes"]), applied_manifest_sha256=digest(dw.inventory(actual)),
+            tests=[test], confirmed=True, difference_reason="", acceptance_root=str(actual))))
+        verified = json.loads(command("verify", run_id, "--evidence-file", evidence))
+        self.assertEqual((verified["state"], verified["acceptance_status"]), ("SUCCEEDED", "PENDING"))
+        last = service.history(run_id)[-1]
+        self.assertEqual(last["kind"], "verified")
+        decision = self.root / "decision.json"
+        decision.write_bytes(dw.canonical(dict(operation_id="decision", delivery_id=run_id, decision="accept",
+            verification_receipt_sha256=last["payload"]["verification_receipt_sha256"],
+            reason="確認修改符合要求", approved_via="codex_prompt", decision_ref="chat:final-reply")))
+        accepted = json.loads(command("accept", run_id, "--decision-file", decision))
+        self.assertEqual(accepted["acceptance_status"], "ACCEPTED")
+        self.assertEqual(len(self.launches), 1)
+
+    def test_t4_reject_before_grant(self):
+        self.check_delegate_flow("T4", False)
+
+    def test_t5_reject_before_grant(self):
+        self.check_delegate_flow("T5", False)
+
+    def test_t4_approve_once_through_final_decision(self):
+        self.check_delegate_flow("T4", True)
+
+    def test_t5_approve_once_through_final_decision(self):
+        self.check_delegate_flow("T5", True)
 
     def test_cli_delegate_dispatch_runs_only_version_check_and_approved_launch(self):
         self.prepare()

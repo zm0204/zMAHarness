@@ -112,9 +112,32 @@ class WorkerCooldownTests(unittest.TestCase):
             classify.assert_not_called()
         self.assertEqual(self.failed_events(codex["run_id"]), before)
         self.assertEqual(self.derive(self.clock)["chatgpt"].until, (FINISHED + timedelta(hours=1)).isoformat())
-        snapshots, _warnings = get_quota_states(self.config, self.catalog, ["chatgpt"], now=self.clock)
+        pools = ["chatgpt", "agy:gemini", "api:toy-proxy"]
+        snapshots, _warnings = get_quota_states(self.config, self.catalog, pools, now=self.clock)
+        self.assertEqual(snapshots, self.derive(self.clock))
+        self.assertEqual(set(snapshots), set(pools))
+        snapshots, _warnings = get_quota_states(self.config, self.catalog, pools, now=FINISHED + timedelta(hours=1))
         self.assertEqual(snapshots["chatgpt"].state, "unknown")
+        self.assertEqual(snapshots["api:toy-proxy"].state, "unknown")
+        self.assertEqual(snapshots["agy:gemini"].state, "cooling")
         self.assertFalse(cache_path(self.config).exists())
+
+    def test_query_uses_latest_provider_reset_and_isolates_other_pools(self):
+        for seconds in (300, 120):
+            _, bound = self.seed("openai-api", "toy:synth", state="FAILED", finished=FINISHED.isoformat())
+            failure = dict(kind="rate_limited", pool="api:toy", reset_source="retry_after",
+                           reset_at=(FINISHED + timedelta(seconds=seconds)).isoformat(),
+                           evidence="http:429", classifier="worker-failure-v1")
+            with transaction(self.ledger.database) as db:
+                event(db, bound[0], FINISHED.isoformat(), "COLLECTING", "FAILED", {"worker_failure": failure})
+        pools = ["api:toy", "api:other", "chatgpt"]
+        reset = FINISHED + timedelta(minutes=5)
+        states, _ = get_quota_states(self.config, self.catalog, pools, now=FINISHED)
+        self.assertEqual(states["api:toy"].until, reset.isoformat())
+        self.assertEqual([states[p].state for p in pools], ["cooling", "unknown", "unknown"])
+        self.assertEqual(set(get_quota_states(self.config, self.catalog, ["chatgpt"], now=FINISHED)[0]), {"chatgpt"})
+        states, _ = get_quota_states(self.config, self.catalog, pools, now=reset)
+        self.assertEqual(states["api:toy"].state, "unknown")
 
     def test_non_quota_and_non_failed_collects_and_manual_failure(self):
         for stderr, kwargs, state in (
@@ -185,6 +208,7 @@ class WorkerCooldownTests(unittest.TestCase):
         with patch("mah.worker_failure.classify_worker_failure", wraps=classify_worker_failure) as classify:
             expected = derive_agy_cooldowns(self.config, self.catalog, now=FINISHED)
             self.assertEqual(self.derive(), expected)
+            self.assertEqual(get_quota_states(self.config, self.catalog, list(expected), now=FINISHED)[0], expected)
             self.assertEqual(len(expected), 3)
             classify.assert_not_called()
 
@@ -221,3 +245,6 @@ class WorkerCooldownTests(unittest.TestCase):
         self.assertFalse(self.config.database.exists())
         self.config.database.write_bytes(b"not SQLite")
         self.assertEqual(self.derive(), {})
+        pools = ["chatgpt", "claude", "agy:gemini", "api:toy"]
+        states, _ = get_quota_states(self.config, self.catalog, pools, now=FINISHED)
+        self.assertEqual([states[p].state for p in pools], ["unknown"] * len(pools))
