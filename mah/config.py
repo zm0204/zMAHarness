@@ -26,7 +26,7 @@ DEFAULTS = {
     "triggers": {"t1_failed_fix_rounds": 2, "t2_risky_diff_lines": 80,
                  "t2_risky_paths": ["auth", "security", "migration", "permission"],
                  "t3_read_files": 15, "t3_read_kb": 200, "t4_codex_used_percent": 70,
-                 "t4_delegate_enabled": False},
+                 "t4_delegate_enabled": True},
     "verify": {"allowed_command_prefixes": ["pytest", "npm test", "npm run test", "dotnet test"],
                "timeout_s": 900},
     "privacy": {"retain_run_dirs_days": 30},

@@ -148,9 +148,7 @@ suggested_controller = "Codex Sol High"
 
 - **已完成（3d）**：模型目錄（`mah/model_catalog.toml`）、本機覆寫（`models.local.toml`）、帳號可用模型偵測（`mah models`）與額度感知路由（`mah route`）。
 
-以下項目**規劃中，尚未實作**：
-
-- T4（主控額度使用率偏高）留待下一階段啟用。
+- **T4 委派實作提議**預設開啟。既有額度快照顯示 GPT／Codex 主控已用至少 70%，且有不同額度池的合格 Worker 時，主控可依 `mah route` 的 `t4.eligible` 提議一次具名修改。仍須你核准該卡才會派工。要關閉提議，請在本機 TOML 的 `[triggers]` 設定 `t4_delegate_enabled = false`。
 
 ## 離線驗證
 

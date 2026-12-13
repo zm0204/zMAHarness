@@ -201,6 +201,10 @@ class DelegateRouteTests(unittest.TestCase):
         self.assertTrue(signal["snapshot"]["stale"])
 
     def test_t4_requires_enabled_setting_and_heterogeneous_worker_pool(self):
+        before = self.config.read_bytes()
+        self.t4_cache(70)
+        self.assertTrue(self.run_route()["t4"]["eligible"])
+        self.assertEqual(self.config.read_bytes(), before)
         self.configure(defaults="[triggers]\nt4_delegate_enabled = false\n")
         self.t4_cache(100)
         signal = self.run_route()["t4"]
