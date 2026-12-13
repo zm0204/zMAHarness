@@ -3,6 +3,7 @@ from dataclasses import fields, replace
 import json
 import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -11,8 +12,9 @@ from uuid import uuid4
 
 from mah.adapters import registry
 from mah.adapters.base import Adapter, AdapterPolicy
-from mah.adapters.claude_print import (FORBIDDEN_TOOLS, MISSING_EXECUTABLE, ClaudePrintAdapter, claude_environment,
-                                       resolve_claude_executable)
+from mah.adapters.claude_print import (FORBIDDEN_TOOLS, MISSING_EXECUTABLE, ClaudePrintAdapter, _is_wsl_windows_mount,
+                                       claude_environment, resolve_claude_executable)
+from mah.executable_path import EXECUTABLE_INSIDE_PROJECT
 from mah.ledger import LedgerError
 from mah.preflight import preflight
 
@@ -49,12 +51,15 @@ class ClaudeExecutableTests(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
 
-    def file(self, relative):
+    def file(self, relative, data=b"synthetic", *, mode=None):
         path = self.root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"synthetic")
+        path.write_bytes(data)
+        if mode is not None:
+            path.chmod(mode)
         return path
 
+    @unittest.skipUnless(os.name == "nt", "Windows .exe resolver")
     def test_absolute_native_exe_is_used(self):
         native = self.file("custom/claude.exe")
         self.assertEqual(resolve_claude_executable(str(native)), native.resolve())
@@ -65,11 +70,13 @@ class ClaudeExecutableTests(unittest.TestCase):
                 self.assertIsNone(resolve_claude_executable(str(self.file(f"shims/{name}"))))
         self.assertIsNone(resolve_claude_executable(str(self.root / "missing" / "claude.exe")))
 
+    @unittest.skipUnless(os.name == "nt", "Windows .exe resolver")
     def test_path_lookup_that_finds_an_exe_uses_it(self):
         native = self.file("local/bin/claude.exe")
         with patch("mah.adapters.claude_print.which", return_value=str(native)):
             self.assertEqual(resolve_claude_executable("claude"), native.resolve())
 
+    @unittest.skipUnless(os.name == "nt", "Windows npm shim layout")
     def test_npm_shims_map_to_the_package_native_exe(self):
         native = self.file("npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe")
         for shim in ("claude.cmd", "claude.ps1", "claude"):
@@ -86,9 +93,10 @@ class ClaudeExecutableTests(unittest.TestCase):
             self.assertIsNone(resolve_claude_executable("claude"))
 
     def test_relative_command_resolves_next_to_the_local_toml(self):
-        native = self.file("tools/claude.exe")
+        rel = "tools/claude.exe" if os.name == "nt" else "tools/claude"
+        native = self.file(rel, b"synthetic" if os.name == "nt" else b"\x7fELF", mode=0o755)
         config = SimpleNamespace(path=self.root / "harness.local.toml",
-                                 values={"adapters": {"claude_command": "tools/claude.exe"},
+                                 values={"adapters": {"claude_command": rel},
                                          "limits": {"max_task_bytes": 1024}})
         adapter = ClaudePrintAdapter.from_config(None, config)
         self.assertEqual((adapter.resolve_executable(), adapter.max_task_bytes), (native.resolve(), 1024))
@@ -106,6 +114,101 @@ class ClaudeExecutableTests(unittest.TestCase):
             report = preflight(self.root, "claude-print")
         self.assertFalse(report["adapter_executable_found"])
         self.assertIn(MISSING_EXECUTABLE, report["reasons"])
+
+
+@unittest.skipUnless(sys.platform == "linux", "Linux native ELF resolver")
+class LinuxClaudeExecutableTests(unittest.TestCase):
+    def setUp(self):
+        scratch = TemporaryDirectory(prefix="mah-claude-linux-")
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+        self.home = self.root / "home"
+        self.home.mkdir()
+
+    def write_bin(self, path, data=b"\x7fELF\x02\x01\x01\x00", mode=0o755):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        path.chmod(mode)
+        return path
+
+    def test_native_installer_symlink_and_direct_trusted_elf_are_accepted(self):
+        version_bin = self.write_bin(self.home / ".local" / "share" / "claude" / "versions" / "2.1.336")
+        link = self.home / ".local" / "bin" / "claude"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(version_bin)
+        with patch.dict(os.environ, {"HOME": str(self.home), "PATH": str(link.parent)}):
+            self.assertEqual(resolve_claude_executable("claude"), version_bin.resolve())
+        link.unlink()
+        direct = self.write_bin(link)
+        with patch.dict(os.environ, {"HOME": str(self.home), "PATH": str(link.parent)}):
+            self.assertEqual(resolve_claude_executable("claude"), direct.resolve())
+
+    def test_explicit_absolute_elf_is_accepted_and_non_elf_or_non_exec_rejected(self):
+        elf = self.write_bin(self.root / "opt" / "claude")
+        self.assertEqual(resolve_claude_executable(str(elf)), elf.resolve())
+        self.assertIsNone(resolve_claude_executable(str(self.write_bin(self.root / "opt" / "noexec", mode=0o644))))
+        self.assertIsNone(resolve_claude_executable(str(self.write_bin(
+            self.root / "opt" / "wrapper", b"#!/bin/sh\nexec /bin/true\n"))))
+        for name in ("claude.exe", "claude.cmd", "claude.bat", "claude.ps1", "claude.sh"):
+            with self.subTest(name=name):
+                self.assertIsNone(resolve_claude_executable(str(self.write_bin(self.root / "opt" / name))))
+        folder = self.root / "opt" / "dir"
+        folder.mkdir()
+        self.assertIsNone(resolve_claude_executable(str(folder)))
+
+    def test_symlink_to_untrusted_location_or_wrong_name_is_refused(self):
+        untrusted = self.write_bin(self.root / "untrusted" / "claude")
+        link = self.home / ".local" / "bin" / "claude"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(untrusted)
+        with patch.dict(os.environ, {"HOME": str(self.home), "PATH": str(link.parent)}):
+            self.assertIsNone(resolve_claude_executable("claude"))
+        # A symlink inside ~/.local/bin pointing to a differently named binary in the same dir is also refused.
+        other = self.write_bin(self.home / ".local" / "bin" / "other")
+        link.unlink()
+        link.symlink_to(other)
+        with patch.dict(os.environ, {"HOME": str(self.home), "PATH": str(link.parent)}):
+            self.assertIsNone(resolve_claude_executable("claude"))
+        # Untrusted PATH directory is refused even for a valid ELF binary.
+        with patch.dict(os.environ, {"HOME": str(self.home), "PATH": str(untrusted.parent)}):
+            self.assertIsNone(resolve_claude_executable("claude"))
+
+    def test_shell_wrapper_and_windows_mnt_shim_are_refused(self):
+        wrapper = self.write_bin(self.home / ".local" / "bin" / "claude", b"#!/bin/sh\nexec /bin/true\n")
+        with patch.dict(os.environ, {"HOME": str(self.home), "PATH": str(wrapper.parent)}):
+            self.assertIsNone(resolve_claude_executable("claude"))
+        self.assertTrue(_is_wsl_windows_mount(Path("/mnt/c/Users/user/AppData/Roaming/npm/claude")))
+        self.assertTrue(_is_wsl_windows_mount(Path("/mnt/d/tools/claude.exe")))
+        self.assertFalse(_is_wsl_windows_mount(Path("/mnt/disk1/claude")))
+        self.assertFalse(_is_wsl_windows_mount(Path("/home/user/.local/bin/claude")))
+        self.assertIsNone(resolve_claude_executable("/mnt/c/Users/user/AppData/Roaming/npm/claude"))
+        # Even if a symlink resolves to /mnt/c, it is rejected before inspecting the target.
+        with patch("mah.adapters.claude_print.which", return_value="/mnt/c/Users/user/AppData/Roaming/npm/claude"):
+            self.assertIsNone(resolve_claude_executable("claude"))
+        link = self.home / ".local" / "bin" / "claude"
+        link.unlink()
+        link.symlink_to("/mnt/c/Users/user/AppData/Roaming/npm/claude")
+        with patch.dict(os.environ, {"HOME": str(self.home), "PATH": str(link.parent)}):
+            self.assertIsNone(resolve_claude_executable("claude"))
+
+    def test_preflight_refuses_elf_inside_repo_worktree_or_runs(self):
+        repo = self.root / "repo"
+        worktrees = self.root / "worktrees"
+        state = self.root / "state"
+        runs = state / "runs"
+        for label, directory in (("repo", repo), ("worktree", worktrees), ("runs", runs)):
+            with self.subTest(location=label):
+                elf = self.write_bin(directory / "bin" / "claude")
+                cfg = self.root / f"{label}.toml"
+                cfg.write_text(
+                    f'[paths]\nstate_dir = {json.dumps(str(state))}\nworktree_root = {json.dumps(str(worktrees))}\n'
+                    f'[adapters]\nenabled = ["claude-print"]\nclaude_command = {json.dumps(str(elf))}\n',
+                    encoding="utf-8",
+                )
+                with patch("mah.preflight.git_toplevel", return_value=(str(repo), None)):
+                    report = preflight(repo, "claude-print", cfg)
+                self.assertFalse(report["ok"])
+                self.assertIn(EXECUTABLE_INSIDE_PROJECT.format(path=elf.resolve()), report["reasons"])
 
 
 class ClaudeEnvironmentTests(unittest.TestCase):
@@ -130,8 +233,9 @@ class ClaudeDispatchTests(WorkerFixture, unittest.TestCase):
     model = "sonnet"
 
     def make_adapter(self):
-        self.executable = self.root / "bin" / "claude.exe"
-        self.executable.write_bytes(b"stand-in path; never executed")
+        self.executable = self.root / "bin" / ("claude.exe" if os.name == "nt" else "claude")
+        self.executable.write_bytes(b"stand-in path; never executed" if os.name == "nt" else b"\x7fELF")
+        self.executable.chmod(0o755)
         return ClaudePrintAdapter(self.manager, command=str(self.executable))
 
     def schema_of(self, argv):
@@ -185,8 +289,9 @@ class ClaudeArgumentTests(WorkerFixture, unittest.TestCase):
     model = "sonnet"
 
     def make_adapter(self):
-        self.executable = self.root / "bin" / "claude.exe"
-        self.executable.write_bytes(b"stand-in path; never executed")
+        self.executable = self.root / "bin" / ("claude.exe" if os.name == "nt" else "claude")
+        self.executable.write_bytes(b"stand-in path; never executed" if os.name == "nt" else b"\x7fELF")
+        self.executable.chmod(0o755)
         return ClaudePrintAdapter(self.manager, command=str(self.executable))
 
     def plan(self, bundle):
@@ -291,8 +396,9 @@ class ClaudeFixtureTests(WorkerFixture, unittest.TestCase):
     model = "sonnet"
 
     def make_adapter(self):
-        self.executable = self.root / "bin" / "claude.exe"
-        self.executable.write_bytes(b"stand-in path; never executed")
+        self.executable = self.root / "bin" / ("claude.exe" if os.name == "nt" else "claude")
+        self.executable.write_bytes(b"stand-in path; never executed" if os.name == "nt" else b"\x7fELF")
+        self.executable.chmod(0o755)
         return ClaudePrintAdapter(self.manager, command=str(self.executable))
 
     def test_receipts_keep_the_phase_3a_byte_layout(self):

@@ -67,7 +67,9 @@ class ExecutableLookupTests(Scratch):
     def plant(self, directory, *names):
         directory.mkdir(parents=True, exist_ok=True)
         for name in names:
-            (directory / name).write_bytes(b"planted; never executed")
+            target = directory / name
+            target.write_bytes(b"planted; never executed")
+            target.chmod(0o755)
         return directory
 
     def test_planted_exe_in_current_directory_is_ignored(self):
@@ -671,9 +673,10 @@ class LoginStatusTests(Scratch):
 
     def test_preflight_report_carries_login_reason_without_new_fields(self):
         repo = git_repo(self.root / "repo", {"a.txt": "a\n"})
-        native = self.root / "bin" / "claude.exe"
+        native = self.root / "bin" / ("claude.exe" if os.name == "nt" else "claude")
         native.parent.mkdir()
-        native.write_bytes(b"stand-in; the status call is patched")
+        native.write_bytes(b"stand-in; the status call is patched" if os.name == "nt" else b"\x7fELF")
+        native.chmod(0o755)
         config = self.root / "harness.local.toml"
         config.write_text(f'[adapters]\nenabled = ["claude-print"]\nclaude_command = {json.dumps(str(native))}\n',
                           encoding="utf-8")

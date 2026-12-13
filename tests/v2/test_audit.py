@@ -201,7 +201,7 @@ class AuditTests(unittest.TestCase):
         fixture = test_claude_write.ClaudeWriteTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
-        self.timeout_worker = str(fixture.exe)
+        self.timeout_worker = str(fixture.script)
         fixture.prepare(scenario="timeout", timeout=1)
         self.assertEqual(fixture.dispatch()["state"], "TIMED_OUT")
         self.run_id, self.database = fixture.run_id, fixture.ledger.database

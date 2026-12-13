@@ -150,7 +150,7 @@ class AgyExecutableTests(unittest.TestCase):
 class AgyProcessTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        scratch = TemporaryDirectory(prefix="agy-offline-", dir=ROOT.parent)
+        scratch = TemporaryDirectory(prefix="agy-offline-", dir=ROOT.parent if os.name == "nt" else None)
         cls.addClassCleanup(scratch.cleanup)
         cls.scratch = Path(scratch.name)
         cls.repo = cls.scratch / "clone"
@@ -377,7 +377,7 @@ class AgyProcessTests(unittest.TestCase):
         self.smoke_task = self.state / "bundle" / "task.md"
         prepare_bundle(self.workspace, [file_name], self.smoke_instructions, self.smoke_task.parent, max_bytes=32768)
         task = self.smoke_task.read_bytes()
-        scratch = TemporaryDirectory(prefix="mah-bundle-worker-", dir=ROOT.parent)
+        scratch = TemporaryDirectory(prefix="mah-bundle-worker-", dir=ROOT.parent if os.name == "nt" else None)
         self.addCleanup(scratch.cleanup)
         self.bundle_root = Path(scratch.name)
         self.workspace = self.bundle_root / f"中文 Bundle-{uuid4().hex}"

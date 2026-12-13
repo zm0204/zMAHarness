@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from io import StringIO
 import json
+import os
 from pathlib import Path
 from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
@@ -23,8 +24,8 @@ class DelegateRouteTests(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory(prefix="mah-delegate-route-"))).resolve()
         self.repo = self.root / "source"
         self.repo.mkdir()
-        self.claude = self.root / "claude.exe"
-        self.claude.write_bytes(b"test only")
+        self.claude = self.root / ("claude.exe" if os.name == "nt" else "claude")
+        self._write_claude()
         self.config = self.root / "harness.local.toml"
         self.configure()
         self.catalog = load_repo_catalog()
@@ -53,6 +54,10 @@ class DelegateRouteTests(unittest.TestCase):
         self.enterContext(patch("mah.adapters.claude_print.claude_environment", return_value={}))
         self.enterContext(patch("mah.adapters.claude_print.run_contained", side_effect=self.version_status))
         self.enterContext(patch("mah.login_status._status", side_effect=self.auth_status))
+
+    def _write_claude(self):
+        self.claude.write_bytes(b"test only" if os.name == "nt" else b"\x7fELF")
+        self.claude.chmod(0o755)
 
     def configure(self, enabled=("claude-print", "agy-print", "codex-exec", "gui-terra"), defaults=""):
         self.config.write_text(
@@ -253,7 +258,7 @@ class DelegateRouteTests(unittest.TestCase):
         self.claude.unlink()
         self.refused(self.run_route(), "找不到 claude 的原生執行檔")
         self.assertEqual(self.probes, [])
-        self.claude.write_bytes(b"test only")
+        self._write_claude()
         self.version = self.wrong_minor
         self.refused(self.run_route(), "需重新驗證寫入設定")
         self.refused(self.run_route(override="sonnet"), "需重新驗證寫入設定")

@@ -177,9 +177,10 @@ class ClaudeUsageQuotaTests(unittest.TestCase):
     def test_claude_argv_env_cwd_lock_and_anti_billing_circuit_breaker(self):
         with TemporaryDirectory(prefix="mah-quota-claude-") as tmp:
             root = Path(tmp)
-            claude_exe = root / "bin" / "claude.exe"
+            claude_exe = root / "bin" / ("claude.exe" if os.name == "nt" else "claude")
             claude_exe.parent.mkdir()
-            claude_exe.write_bytes(b"fake-claude-v1")
+            claude_exe.write_bytes(b"fake-claude-v1" if os.name == "nt" else b"\x7fELF")
+            claude_exe.chmod(0o755)
             cfg_path = root / "harness.local.toml"
             cfg_path.write_text(
                 f'[paths]\nstate_dir = "state"\n[adapters]\nenabled = ["claude-print"]\n'
@@ -230,7 +231,7 @@ class ClaudeUsageQuotaTests(unittest.TestCase):
             self.assertEqual(warnings, [])
 
             # Executable upgrade (mtime/size change) clears breaker and resumes querying.
-            claude_exe.write_bytes(b"fake-claude-v2-upgraded")
+            claude_exe.write_bytes(b"fake-claude-v2-upgraded" if os.name == "nt" else b"\x7fELF-v2-upgraded")
             with patch("mah.quota.subprocess.Popen", return_value=_fake_popen(CLAUDE_USAGE_FIXTURE)):
                 states, warnings = get_quota_states(config, catalog, ["claude"], refresh=True,
                                                     now=datetime(2026, 11, 19, 6, 5, 0, tzinfo=UTC))
@@ -315,9 +316,10 @@ class AppendixCD13StaleAndDispatchRefreshTests(unittest.TestCase):
         self.tools.mkdir()
         self.agy = self.tools / "agy.exe"
         self.codex = self.tools / "codex.exe"
-        self.claude = self.tools / "claude.exe"
+        self.claude = self.tools / ("claude.exe" if os.name == "nt" else "claude")
         for exe in (self.agy, self.codex, self.claude):
-            exe.write_bytes(b"fake")
+            exe.write_bytes(b"fake" if os.name == "nt" else b"\x7fELF")
+            exe.chmod(0o755)
         self.cfg_path = self.root / "harness.local.toml"
         self.cfg_path.write_text(
             '[paths]\nstate_dir = "state"\n[adapters]\n'

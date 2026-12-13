@@ -304,7 +304,7 @@ class RunManager:
         # Before prepare_invocation, whose --version/--help probe already runs the executable.
         find_executable = getattr(adapter, "find_executable", None)
         if find_executable is not None:
-            refuse_inside_roots(find_executable(), (repo_root, workspace, worktree_root))
+            refuse_inside_roots(find_executable(), (repo_root, workspace, worktree_root, self.root))
         plan = adapter.prepare_invocation(
             run_id=run_id, repo_root=repo_root, template=template, model=model, effort=effort,
             task=task, workspace=workspace, worktree_root=worktree_root,
