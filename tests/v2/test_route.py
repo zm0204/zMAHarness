@@ -378,6 +378,17 @@ routes = [{adapter = "openai-api", provider_kind = "lmstudio", prefix = "blocked
         self.assertEqual(POOL_LABELS["local:lmstudio"], "本機 LM Studio")
         self.assertEqual(POOL_LABELS["local:ollama"], "本機 Ollama")
 
+    def test_local_api_cooldown_skips_only_affected_pool_without_live_quota(self):
+        pool = "local:lmstudio"
+        reset = self.env.now + timedelta(minutes=2)
+        cooling = QuotaState(pool, "cooling", until=reset.isoformat())
+        with patch("mah.quota.derive_worker_cooldowns", return_value={pool: cooling}):
+            result = self.run_route()
+            self.assertEqual(result["recommended"]["model"], "ollama:other")
+            self.assertIsNone(result["alternate"])
+            self.env.now = reset
+            self.assertEqual(self.run_route()["recommended"]["model"], "astudio:qwen:7b")
+
     def test_api_runtime_billing_notice_and_mismatch_for_both_options(self):
         real_common = common_checks
 

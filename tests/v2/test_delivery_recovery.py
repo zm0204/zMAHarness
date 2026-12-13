@@ -217,6 +217,21 @@ class DeliveryRecoveryTests(unittest.TestCase):
         denied({}, 'pending')
         denied(restart | dict(previous_check_id='wrong'), 'pending')
         denied(restart | dict(interrupted_launch_sha256='0' * 64), 'hash mismatch')
+        record = json.loads(marker)
+        binding = record['binding']
+        for bad in (b'1', b'\x01', b'{', json.dumps(record | {'version': True}).encode(),
+                    json.dumps(record | {'version': 2}).encode(), *(
+                        json.dumps(record | {'binding': binding | {key: 'wrong'}}).encode() for key in binding)):
+            with self.subTest(marker=bad):
+                (folder / 'LAUNCHED').write_bytes(bad)
+                denied(restart | dict(interrupted_launch_sha256=sha256(bad).hexdigest()), 'launch record')
+                self.assertEqual((folder / 'LAUNCHED').read_bytes(), bad)
+        # Even a matching replacement payload and record cannot change the original policy.
+        changed = dict(policy_sha256='0' * 64)
+        bad = json.dumps(record | {'binding': binding | changed}).encode()
+        (folder / 'LAUNCHED').write_bytes(bad)
+        denied(restart | changed | dict(interrupted_launch_sha256=sha256(bad).hexdigest()), 'pending')
+        (folder / 'LAUNCHED').write_bytes(marker)
         self.recovered(old, self.service.resolve(self.run_id))
         denied(restart, 'pending')
 

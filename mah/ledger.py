@@ -35,8 +35,7 @@ REFUND_STATES = {"CANCELLED", "FAILED_PRE_SUBMIT"}
 PRE_SUBMIT_REASONS = {"auth_missing", "unknown_flag", "model_not_found", "config_parse_error", "process_not_started"}
 AGY_OUTPUT_CONFLICT = "structured_output_conflict"
 DELEGATE_TEMPLATE = "delegate-implement"
-DELEGATE_DEFERRED = ("delegate-implement 屬於延後階段的功能，目前所有 Worker 只做唯讀分析"
-                     "（review、second-opinion、research）")
+DELEGATE_DEFERRED = "目前只有 claude-print 支援委派實作（delegate-implement）"
 TRANSITIONS = {
     "RESERVED": {"PREPARED", "CANCELLED"},
     "PREPARED": {"LAUNCHING", "CANCELLED"},

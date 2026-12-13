@@ -16,6 +16,7 @@ from mah.catalog import PickSpec, load_repo_catalog
 from mah.config import load_config
 from mah.ledger import GrantLedger
 from mah.model_detect import cache_path, write_routing_cache
+from mah.quota import QuotaState
 from mah.route import route
 
 
@@ -200,6 +201,7 @@ class DelegateRouteTests(unittest.TestCase):
         self.assertTrue(signal["snapshot"]["stale"])
 
     def test_t4_requires_enabled_setting_and_heterogeneous_worker_pool(self):
+        self.configure(defaults="[triggers]\nt4_delegate_enabled = false\n")
         self.t4_cache(100)
         signal = self.run_route()["t4"]
         self.assertFalse(signal["eligible"])
@@ -303,6 +305,49 @@ class DelegateRouteTests(unittest.TestCase):
         self.refused(result, "此 Worker 無法寫入：codex-exec")
         self.assertEqual(result["fallback"], "defaults")
         self.assertEqual(self.config.read_bytes(), old_config)
+
+    def test_legacy_settings_preserve_bytes_and_never_recommend_read_only_defaults(self):
+        broken = self.root / "broken.toml"
+        broken.write_text("[invalid", encoding="utf-8")
+        for defaults in ("", '[defaults]\ndelegate_implement = { adapter = "codex-exec", effort = "low" }\n'):
+            self.configure(defaults=defaults)
+            before = self.config.read_bytes()
+            self.recommended(self.run_route())
+            for path in (self.root / "missing.toml", broken):
+                with self.subTest(defaults=defaults, path=path.name):
+                    result = self.run_route(repo_catalog_path=path)
+                    if defaults:
+                        self.refused(result, "此 Worker 無法寫入：codex-exec")
+                    else:
+                        self.recommended(result)
+                    self.logged_in = False
+                    self.refused(self.run_route(repo_catalog_path=path),
+                                 "此 Worker 無法寫入" if defaults else "尚未登入")
+                    self.logged_in = True
+                    self.assertEqual(self.config.read_bytes(), before)
+
+    def test_worker_cooldown_blocks_all_delegate_routes_until_reset(self):
+        self.configure(defaults="[triggers]\nt4_delegate_enabled = true\n")
+        self.t4_cache(80)
+        reset = self.now + timedelta(minutes=1)
+        cooling = QuotaState("claude", "cooling", until=reset.isoformat())
+        with patch("mah.quota.derive_worker_cooldowns", return_value={"claude": cooling}):
+            for options in ({}, {"override": "sonnet", "effort": "low"},
+                            {"repo_catalog_path": self.root / "missing.toml"}):
+                with self.subTest(options=options):
+                    denied = self.run_route(**options)
+                    self.refused(denied, "冷卻中")
+                    self.assertFalse(denied["t4"]["eligible"])
+                    restored = self.run_route(now=reset, **options)
+                    self.recommended(restored)
+                    self.assertTrue(restored["t4"]["eligible"])
+
+    def test_unreadable_ledger_does_not_block_delegation(self):
+        with patch("mah.quota.connect_read_only", side_effect=PermissionError) as read:
+            result = self.run_route(verbose=True)
+            read.assert_called()
+        self.recommended(result)
+        self.assertEqual(result["quota"]["claude"]["state"], "unknown")
 
     def test_override_rejects_non_writable_routes_and_unknown_models(self):
         for model, adapter in (

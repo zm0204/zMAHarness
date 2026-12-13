@@ -231,8 +231,20 @@ def read_delegate_scope(path):
     return scope, limits, modules, roots
 
 
+def check_t5_cooldown(config):
+    from .catalog import load_catalog, local_catalog_path
+    from .quota import worker_snapshots
+
+    catalog, _ = load_catalog(local_path=local_catalog_path(config))
+    now = utc_now()
+    worker = worker_snapshots(config, catalog, ["claude"], now=now)["claude"]
+    if worker.evaluate(now=now)[0] == "cooling":
+        raise LedgerError(2, "Worker（Claude）額度池冷卻中")
+
+
 def delegate_trigger_fields(args, config):
     if args.trigger == "T5":
+        check_t5_cooldown(config)
         fields = dict(trigger_ids=["T5"], prepare_mode="explicit")
         if args.controller == "claude":
             fields["controller"] = args.controller
@@ -267,6 +279,10 @@ def recheck_t4_card(card, config):
     model = card["allowed_targets"][0]["model"]
     if not valid_id(TARGET_ID, model):
         raise LedgerError(2, "委派實作的 Worker 模型格式錯誤")
+    # A card cannot redirect the cooldown check to a different pool.
+    route = catalog.classify_adapter_id("claude-print", model)[3] if catalog is not None else None
+    if evidence["worker_pool"] != (route.quota if route else "claude"):
+        raise LedgerError(2, "Worker 額度池不符，請重新執行 mah delegate prepare")
     result = evaluate_t4(config, catalog, "codex", evidence["worker_pool"], now=now, worker_model=model)
     if datetime.fromisoformat(evidence["snapshot"]["resets_at"]) <= now:
         result["reasons"].append("卡片綁定的額度視窗已重設")
@@ -523,9 +539,12 @@ def main(argv=None):
                                   max_bytes=max_bytes))
             return 0
         card_content = read_card(args.file, config) if args.group == "card" and args.action == "create" else None
-        if (card_content and card_content["trigger_ids"] == ["T4"] and card_content.get("delivery_scope") is not None
+        if (card_content and card_content.get("delivery_scope") is not None
                 and DELEGATE_TEMPLATE in card_content["allowed_templates"]):
-            recheck_t4_card(card_content, config)
+            if card_content["trigger_ids"] == ["T4"]:
+                recheck_t4_card(card_content, config)
+            elif any(target["adapter"] == "claude-print" for target in card_content["allowed_targets"]):
+                check_t5_cooldown(config)
         if args.group == "dispatch":
             # Before the ledger is opened, so no Run is created and no Grant is consumed.
             require_unsandboxed_dispatch(config.database.parent)
