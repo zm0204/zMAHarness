@@ -585,6 +585,8 @@ def main(argv=None):
         manager.scan()
         if args.group == "dispatch":
             run = dispatch_run(manager, config, args)
+            if args.template == DELEGATE_TEMPLATE and run["state"] == "FAILED" and run["state_reason"] == "timeout":
+                print("Worker 逾時，程序已全部結束；沒有交付，這次核准已用掉。", file=sys.stderr)
             if args.template != DELEGATE_TEMPLATE:
                 try:
                     from .quota import refresh_routing_cache_best_effort

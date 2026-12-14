@@ -505,7 +505,7 @@ class ClaudeWriteTests(unittest.TestCase):
     def test_approved_timeout_stops_process(self):
         self.prepare(scenario="timeout", timeout=1)
         report = self.dispatch()
-        self.assertEqual((report["state"], report["delivery"]), ("TIMED_OUT", None))
+        self.assertEqual((report["state"], report["state_reason"], report["delivery"]), ("FAILED", "timeout", None))
         self.assertEqual(self.evidence("invocation.json")["timeout_s"], 1)
         self.assertTrue(self.evidence("capture.json")["timed_out"])
         self.assertFalse((self.directory / "DONE").exists())
@@ -513,6 +513,86 @@ class ClaudeWriteTests(unittest.TestCase):
         self.assertEqual(self.manager.status(), [])
         self.assertIsNotNone(report["finished_at"])
         self.assertEqual(self.ledger.get_grant(self.grant)["status"], "EXHAUSTED")
+
+    def test_timeout_cli_and_cleanup_retention(self):
+        self.prepare(scenario="timeout", timeout=1)
+        code, stdout, stderr = self.cli_dispatch()
+        self.assertEqual(code, 20, stderr)
+        self.assertEqual(json.loads(stdout)["state_reason"], "timeout")
+        self.assertEqual(stderr.splitlines(), ["Worker 逾時，程序已全部結束；沒有交付，這次核准已用掉。"])
+        self.assertEqual(self.cli("collect", self.run_id)[0], 20)
+        self.assertEqual(self.cli("delivery", "export", self.run_id, "--output", self.root / "out.patch")[0], 20)
+        self.assertFalse((self.root / "out.patch").exists())
+        for days, action in ((30, "keep"), (0, "delete")):
+            code, stdout, stderr = self.cli("cleanup", "--older-than-days", days)
+            self.assertEqual(code, 0, stderr)
+            entry, = json.loads(stdout)["runs"]
+            self.assertEqual(entry["action"], action, entry)
+            if days:
+                self.assertEqual(entry["reason"], "not_expired")
+
+    def legacy_timeout(self):
+        self.prepare(scenario="timeout", timeout=1)
+
+        def record(run_id, exit_code, termination, failure):
+            self.assertEqual(termination, "timeout")
+            with transaction(self.manager.database) as db:
+                self.manager._change(db, self.manager._run(db, run_id), "TIMED_OUT",
+                                     reason=termination, exit_code=exit_code)
+
+        with patch.object(self.manager, "record_write_exit", side_effect=record):
+            self.assertEqual(self.dispatch()["state"], "TIMED_OUT")
+        return ("resolve", self.run_id, "--mark-failed", "--reason", "舊逾時結案")
+
+    def test_resolve_legacy_timeout(self):
+        command = self.legacy_timeout()
+        self.assertEqual(self.cli(*command[:-2])[0], 20)
+        code, stdout, stderr = self.cli(*command)
+        self.assertEqual(code, 0, stderr)
+        report = json.loads(stdout)
+        self.assertEqual((report["state"], report["state_reason"], report["delivery"]), ("FAILED", "舊逾時結案", None))
+        self.assertEqual(self.ledger.get_grant(self.grant)["status"], "EXHAUSTED")
+
+    def test_legacy_timeout_requires_bound_tree_and_capture(self):
+        command = self.legacy_timeout()
+        receipt = self.directory / "process.receipt.json"
+        original = self.evidence(receipt.name)
+        receipt.unlink()
+        for changes, message in ((None, "缺少 process.receipt.json"), (dict(run_id="other"), "與本 Run 不符"),
+                                 (dict(tree_empty=False), "程序樹"), (dict(tree_empty=1), "程序樹"),
+                                 (dict(invocation_sha256="0" * 64), "派工雜湊不符"),
+                                 (dict(capture_sha256="0" * 64), "雜湊不符")):
+            with self.subTest(changes=changes):
+                if changes:
+                    receipt.write_bytes(dw.canonical(original | changes))
+                code, _, stderr = self.cli(*command)
+                self.assertEqual(code, 20)
+                self.assertIn(message, stderr)
+                self.assertEqual(self.ledger.get_run(self.run_id)["state"], "TIMED_OUT")
+
+        receipt.write_bytes(dw.canonical(original))
+        (self.directory / "capture.json").unlink()
+        code, _, stderr = self.cli(*command)
+        self.assertEqual(code, 20)
+        self.assertIn("缺少 capture.json", stderr)
+        self.assertEqual(self.ledger.get_run(self.run_id)["state"], "TIMED_OUT")
+
+    def test_legacy_timeout_refuses_sealed_delivery(self):
+        command = self.legacy_timeout()
+        for path in (self.directory / ".pending" / ("delivery-" + self.run_id), self.directory / "delivery" / self.run_id):
+            path.mkdir(parents=True, exist_ok=True)
+            (path / "SEALED").touch()
+            code, _, stderr = self.cli(*command)
+            self.assertEqual(code, 20)
+            self.assertIn("已有封存交付", stderr)
+            (path / "SEALED").unlink()
+            path.rmdir()
+        with transaction(self.manager.database) as db:
+            db.execute("INSERT INTO deliveries VALUES (?,?,?,?)", ("sealed", self.run_id, "2026-01-01", "a" * 64))
+        code, _, stderr = self.cli(*command)
+        self.assertEqual(code, 20)
+        self.assertIn("已有封存交付", stderr)
+        self.assertEqual(self.ledger.get_run(self.run_id)["state"], "TIMED_OUT")
 
     def test_confirmed_interrupt_fails_without_refund_or_delivery(self):
         self.prepare(scenario="interrupted")
