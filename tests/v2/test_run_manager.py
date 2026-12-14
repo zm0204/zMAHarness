@@ -213,6 +213,17 @@ class RunManagerTests(unittest.TestCase):
         self.assertEqual(manager.scan()[0]["state"], "SUBMISSION_UNKNOWN")
         self.assertEqual(self.debit(), 1)
 
+    def test_read_only_timeout_cannot_use_delegate_closeout(self):
+        from mah.delivery_service import DeliveryService
+
+        run = self.running()
+        self.manager.timeout(run)
+        with self.assertRaisesRegex(LedgerError, "需要實作交付 Run"):
+            DeliveryService(self.manager).resolve(run, action="mark_failed", reason="逾時")
+        self.assertEqual(self.state_of(run), "TIMED_OUT")
+        # This fixture uses the live test process, so read-only resolution restores RUNNING.
+        self.assertEqual(self.restart().resolve(run)["state"], "RUNNING")
+
     def test_timeout_recovers_from_existing_result_without_another_dispatch(self):
         run = self.running()
         self.manager.timeout(run)

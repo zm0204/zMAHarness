@@ -374,7 +374,7 @@ class RunManager:
             if run["template"] != "delegate-implement" or run["state"] != "RUNNING":
                 raise LedgerError(20, "Recording a Claude exit requires a running delegate")
             if termination != "exited":
-                state = {"timeout": "TIMED_OUT", "interrupted": "FAILED"}.get(termination, "SUBMISSION_UNKNOWN")
+                state = "FAILED" if termination in {"timeout", "interrupted"} else "SUBMISSION_UNKNOWN"
                 self._change(db, run, state, reason=termination, exit_code=exit_code)
             elif failure is not None:
                 self._change(db, run, "FAILED", reason=failure, exit_code=exit_code)

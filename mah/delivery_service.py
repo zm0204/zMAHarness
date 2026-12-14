@@ -23,6 +23,29 @@ def digest(value):
     return sha256(dw.canonical(value)).hexdigest()
 
 
+def _timeout_evidence(folder, run):
+    def read(name):
+        raw = dw._read(folder, name)
+        _require(raw is not None, f'缺少 {name}，無法確認逾時紀錄')
+        try:
+            doc = artifact._json(raw)
+        except (ValueError, RecursionError, LedgerError) as exc:
+            raise LedgerError(20, f'{name} 格式無效') from exc
+        _require(isinstance(doc, dict) and doc.get('run_id') == run['run_id']
+                 and doc.get('task_sha256') == run['task_sha256'], f'{name} 與本 Run 不符')
+        return doc, sha256(raw).hexdigest()
+
+    process, receipt_hash = read('process.receipt.json')
+    _require(process.get('tree_empty') is True, '程序收據未確認程序樹清空')
+    capture, capture_hash = read('capture.json')
+    _require(process.get('capture_sha256') == capture_hash, '程序收據與 capture.json 雜湊不符')
+    _require(valid_id(SHA256, process.get('invocation_sha256'))
+             and process['invocation_sha256'] == capture.get('invocation_sha256'), '程序收據與 capture.json 的派工雜湊不符')
+    _require(capture.get('termination') == 'timeout' and capture.get('timed_out') is True,
+             'capture.json 不是逾時紀錄')
+    return dict(process_receipt_sha256=receipt_hash, capture_sha256=capture_hash)
+
+
 _UNCERTAIN_CHECK = '舊 checker 的程序樹尚未確認結束'
 
 
@@ -543,12 +566,13 @@ class DeliveryService:
             state = run['state']
             _require(state != 'FAILED', 'Run 已結案')
             delivery = db.execute('SELECT delivery_id FROM deliveries WHERE run_id=?', (run_id,)).fetchone()
-            if state in {'SUBMISSION_UNKNOWN', 'LAUNCHING', 'LAUNCHED', 'RUNNING'}:
+            if state in {'SUBMISSION_UNKNOWN', 'LAUNCHING', 'LAUNCHED', 'RUNNING', 'TIMED_OUT'}:
                 folder = self.manager._directory(run_id)
                 _require(delivery is None and not lexists(folder / 'delivery' / run_id)
                          and not lexists(folder / '.pending' / ('delivery-' + run_id) / 'SEALED'),
-                         '已有封存交付，不能以啟動中斷標記失敗')
-                evidence = self.manager.write_launch_end_evidence(db, run)
+                         '已有封存交付，不能以啟動中斷或逾時標記失敗')
+                evidence = (_timeout_evidence(folder, run) if state == 'TIMED_OUT'
+                            else self.manager.write_launch_end_evidence(db, run))
                 failure = 'process_not_started' if 'termination_receipt_sha256' in evidence else reason
                 self.manager._change(db, run, 'FAILED', reason=failure, evidence=evidence | {'user_reason': reason})
             else:
