@@ -203,13 +203,14 @@ class AuditTests(unittest.TestCase):
         fixture.setUp()
         self.timeout_worker = str(fixture.script)
         fixture.prepare(scenario="timeout", timeout=1)
-        self.assertEqual(fixture.dispatch()["state"], "TIMED_OUT")
+        report = fixture.dispatch()
+        self.assertEqual((report["state"], report["state_reason"]), ("FAILED", "timeout"))
         self.run_id, self.database = fixture.run_id, fixture.ledger.database
         self.state = self.database.parent
         self.config.write_text(f"[paths]\nstate_dir = {json.dumps(str(self.state))}\n", encoding="utf-8")
         data = self.audit()
         self.assertIsNone(data["delivery"])
-        self.assertEqual(data["run"]["state"], "TIMED_OUT")
+        self.assertEqual((data["run"]["state"], data["run"]["state_reason"]), ("FAILED", "timeout"))
         capture = fixture.evidence("capture.json")
         self.assertEqual(data["capture_counts"], {key: capture[key] for key in
                          ("boundary_attempts", "permission_denials", "tool_errors")})
