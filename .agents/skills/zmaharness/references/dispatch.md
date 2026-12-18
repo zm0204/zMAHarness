@@ -22,14 +22,14 @@ zMAHarness 安裝目錄用於載入引擎。所有 `--repo <repo_root>` 和 Card
 收到卡片的同意回覆後，用**單一 PowerShell 工具呼叫**執行步驟 1～3。收到派工結果並完成
 獨立查核後，再用**單一 PowerShell 工具呼叫**寫入證據、驗收與採納。兩段腳本開頭都設
 `$ErrorActionPreference = 'Stop'`，每次執行 `python -B -m mah` 後立即檢查 `$LASTEXITCODE`。
-`dispatch` 回傳 `30` 時先讀輸出的狀態及原因，只有 `COLLECTING` 且已有可核對的結果才交給主控 Agent 查核。
+唯讀分析的 `dispatch` 回傳 `30` 時先讀輸出的狀態及原因，只有 `COLLECTING` 且已有可核對的結果才交給主控 Agent 查核。
 其他非零結果停止後續命令並保留收據。
 
 兩段 PowerShell 腳本都會寫入 zMAHarness 帳本並啟動 Worker，必須在沙盒外執行。依主控平台的機制請求核准：
 Codex 請求沙盒外或提權執行，Claude Code 使用一般的權限確認，Antigravity 在 `run_command` 設定 `BypassSandbox: true` 由使用者單次核准。
 **不要對 `python` 選 always allow**，這會放行所有 Python 指令。被拒絕時回報原因，由主控 Agent 自己繼續原任務。
 Card 的 `allowed_targets` 與 `dispatch` 的 `--adapter`、`--model`、`--effort` 一律照抄 `mah route` 輸出的 `adapter`、`model`、`effort`（不得自行改寫模型 ID 或補尾綴）。
-所有 Worker 目前只支援唯讀分析模板（`review`、`second-opinion`、`research`）；`delegate-implement` 對所有 Worker 都是延後階段的功能，`card create` 會以結束碼 2 拒絕，不要提議。
+所有 Worker 都支援唯讀分析模板（`review`、`second-opinion`、`research`）。只有 `claude-print` 開放 `delegate-implement`，必須用 `mah delegate prepare` 出卡，其他 Adapter 會拒絕。委派請依下節操作。
 `agy-print` 只支援 Context-Bundle，因 2026-12-03 確認無法限制工作區外讀取，Disposable Worktree 會在出卡及預留 Grant 前以結束碼 17 拒絕。
 `codex-exec` 只支援 Context-Bundle，Disposable Worktree 會在預留 Grant 之前以結束碼 17 拒絕；Worker 輸出出現任何工具呼叫時，結果以 `codex_tool_item_observed` 判為失敗。
 `openai-api` 本機 provider 的 `billing` 為 `local`，`billing_notice` 為 `null`，卡片不顯示計費行。
@@ -44,6 +44,34 @@ Card 的 `allowed_targets` 與 `dispatch` 的 `--adapter`、`--model`、`--effor
 `verify` 停在 `pending` 且無法補齊（例如 Worker 回傳 `partial`、缺少 `-o` 結果檔或結果無效）時，Run 會停在 `COLLECTING`，
 之後的派工都會以結束碼 13 擋住。查核後用 `python -B -m mah resolve <run_id> --mark-failed --reason "<原因>"` 收尾，
 `--reason` 必填並寫入帳本；已驗收通過的結果不能這樣標記（結束碼 30），請重跑 `verify`。
+
+### 委派實作派工
+
+先檢查路線。T4 僅在 `t4.eligible: true` 時提議，主控須為 GPT 或 Codex。T5 僅在使用者明確要求委派具名修改時提議。模型與 effort 採用路由結果。委派逾時上限為 2700 秒。
+
+```text
+python -B -m mah route --repo <repo> --task delegate_implement --level standard --mode worktree --controller <主控>
+python -B -m mah delegate prepare --repo <repo> --trigger <T4或T5> --controller <主控> --task-key <任務識別碼> --model <模型> --effort <effort> --task-file <原始任務檔> --scope-file <範圍與驗收計畫.json> --output <卡片.json>
+```
+
+**把輸出的卡片文字完整給使用者看，停下來等回覆。** 不同意就由主控繼續，不建 Grant、不啟動 Worker。只有明確同意這張卡後才建立卡片，從 `card show` 取完整的 `content_sha256`。下列核准命令限對話核准模式，手動模式依上方規則由使用者核准。
+
+```text
+python -B -m mah card create --file <卡片.json>
+python -B -m mah card show <card_id> --json
+python -B -m mah grant approve <card_id> --sha <content_sha256> --via codex_prompt
+python -B -m mah dispatch --grant <grant_id> --template delegate-implement --adapter claude-print --model <模型> --effort <effort> --task-file <原始任務檔> --workspace <卡片的 workspace_path>
+```
+
+省略 `--run-id` 會自動使用卡片的 `delivery_scope.snapshot.run_id`，若指定只能填同一個值。Claude Code 和 Antigravity 主控須在背景執行派工，Codex 阻塞等待。
+結束碼 10 若因 Run ID、工作目錄或任務與卡片不符，核准沒有用掉，修正後可用原 Grant。11 表示 Grant 已用完，須重新出卡。30 且狀態為 `DELIVERED` 表示待驗收，先確認交付通過閘門再匯出及審查 patch。
+
+1. 執行 `python -B -m mah delivery export <run_id> --output <patch>`。依 [交付協定](../../../../docs/DELIVERY_PROTOCOL.md) 將封存的 `base` 複製到全新的獨立驗收目錄，用 `git -C <驗收目錄> -c core.autocrlf=false apply --check -- <patch>` 檢查，再移除 `--check` 套用。依卡片計畫測試，日誌保存在目錄外。
+2. 執行 `python -B -m mah verify <run_id> --evidence-file <驗收證據.json>`。向使用者呈報結果，等候本次交付的採納或拒絕決定。
+3. 決定檔 JSON 恰有七欄。`approved_via` 填實際核准管道（對話為 `codex_prompt`），`decision` 填 `accept` 或 `reject`，`decision_ref` 指向本次決定（不得以 `card:` 或 `grant:` 開頭），`delivery_id` 填交付 ID，`operation_id` 填本次操作的唯一識別碼，`reason` 說明理由，`verification_receipt_sha256` 填驗收收據雜湊（拒絕時為 `null`）。
+4. 採納執行 `python -B -m mah accept <run_id> --decision-file <決定.json>`，拒絕執行 `python -B -m mah reject-result <run_id> --decision-file <決定.json>`。拒絕後停止。
+
+**先在獨立目錄 verify，再採納，最後才把 patch 套用到正式專案。** 若要重跑 verify，務必在正式套用前完成。套用會改動來源，verify 會判定交付已過期而拒絕。
 
 ### 實際操作注意事項
 
