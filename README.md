@@ -23,7 +23,7 @@ zMAHarness 採用 **Single-Agent First** 工作流。主控 Agent（日常預設
 | --- | --- |
 | Gemini | **歷史驗收紀錄**：T5 觸發 作者的實際 Python 專案（表格比對工具）跨專案 Second Opinion，以 Context-Bundle 模式經 `agy-print` 請求 `gemini-3.8-flash-high · high`。主控獨立查核後採納建議，帳本記錄為 `SUCCEEDED`／`ACCEPTED`。**離線測試**：以 Flash Low Review 的去識別化真實收據驗證重收集與 Verifier。當時其他模型與思考程度、Research 模板的真實端到端流程尚未驗收；當時 Disposable Worktree 已由 Claude（`agy-print`）驗收，現已停用於該 Adapter。Flash 已從 agy 帳號下架，由 Hydrogen 接替。Hydrogen low 已真實派工驗收（2026-12-03，`agy` 1.5.16）。 |
 | Claude（`agy-print`） | **真實派工已驗收**：`claude-sonnet-5-5-medium`，Disposable Worktree，Review，`SUCCEEDED`／`ACCEPTED`（2026-11-18），審查對象是 zMAHarness 本身。**Disposable Worktree 已停用（2026-12-03 安全實測）**。agy 搭配 Claude 時會在 JSON 前面加上說明文字，自 `28d8a9a` 起允許這種輸出。 |
-| Claude（`claude-print`） | **真實派工已驗收**：作者的實際 Python 專案（表格比對工具），`sonnet · medium` 與 `opus · medium`。兩筆皆為 Context-Bundle Review，`SUCCEEDED`／`ACCEPTED`。Opus 於 2026-11-15 驗收，Worker 回報的模型為 `claude-opus-5-5`。委派實作已在 Windows 以 Claude Code CLI `2.1.336`（`sonnet`、effort `low`）完成實機驗收。實機驗收過的負例涵蓋工作區外路徑（含 UNC、裝置路徑、8.3 短名、junction／symlink）的讀寫、存取來源 repo 的 `.git`、替代資料流（ADS）、提示注入、父程序 API 金鑰不外流、中斷、高風險 finding 被安全閘門擋下，以及主控拒絕交付。Windows 的逾時只有自動化測試覆蓋。Linux 已在 WSL2 Ubuntu 26.04（ext4、Linux 原生 Claude Code `2.1.336`、`sonnet`、effort `low`）實機驗收：具名檔案編輯、工作區外的讀取與新建檔案被拒、單次核准、封存交付與獨立驗收、高風險 finding 被安全閘門擋下，以及中斷與逾時後程序樹清空。其他 Linux 發行版尚未驗證。 |
+| Claude（`claude-print`） | **真實派工已驗收**：作者的實際 Python 專案（表格比對工具），`sonnet · medium` 與 `opus · medium`。兩筆皆為 Context-Bundle Review，`SUCCEEDED`／`ACCEPTED`。Opus 於 2026-11-15 驗收，Worker 回報的模型為 `claude-opus-5-5`。<br>Windows 上的 T4、T5 委派實作各完成一次實機驗收與採納。主控為 Codex，Worker 為 Claude Code CLI `2.1.336`（`sonnet`、effort `low`）。T4 依 ChatGPT `app_server` 快取快照判斷資格，主控提議後由使用者採納。實驗時在本機調低了 `t4_codex_used_percent`，正式預設的 70% 尚未在實機觸發。被拒的卡與同家族卡均未建立 Grant，也未啟動 Worker。單次 Grant 用完後，即使換新 Run ID 仍被拒絕。採納前已在獨立目錄驗收，T4 不成立時 T5 仍可完成。來源未變時重跑 `collect` 與 `verify`，結果不變。全檔使用 CRLF 時保留 CRLF，混用換行時可能整檔轉成 LF，這些差異會計入變更行數，超過上限就會被閘門拒絕。建議出卡前先統一換行。<br>實機驗收過的負例涵蓋工作區外路徑（含 UNC、裝置路徑、8.3 短名、junction／symlink）的讀寫、存取來源 repo 的 `.git`、替代資料流（ADS）、提示注入、父程序 API 金鑰不外流、中斷、高風險 finding 被安全閘門擋下，以及主控拒絕交付。Windows 的逾時只有自動化測試覆蓋。Linux 已在 WSL2 Ubuntu 26.04（ext4、Linux 原生 Claude Code `2.1.336`、`sonnet`、effort `low`）實機驗收：具名檔案編輯、工作區外的讀取與新建檔案被拒、單次核准、封存交付與獨立驗收、高風險 finding 被安全閘門擋下，以及中斷與逾時後程序樹清空。其他 Linux 發行版尚未驗證。 |
 | GPT（`codex-exec`） | **真實派工已驗收**：作者的實際 Python 專案（表格比對工具），主控 Claude Code，`gpt-5.6-terra · medium`，Context-Bundle，`SUCCEEDED`／`ACCEPTED`；`gpt-6.2-sol · low` 與 `gpt-6.2-sol · medium`，Context-Bundle，`SUCCEEDED`／`ACCEPTED`（2026-11-19）。GPT 預設建議為 `gpt-6.2-sol`；`gpt-6.1-terra` 改為可指定，它唯一一次真實派工在 900 秒內沒有任何輸出而逾時。只支援 Context-Bundle。 |
 | Terra GUI | 曾以隔離環境實測 V1 檔案交接，V2 正式 GUI 派工尚未驗收。 |
 | API Worker（`openai-api`） | LM Studio 已真實驗收（2026-12-02）。雲端 provider 尚未支援。 [驗收紀錄](docs/v2/API_SMOKE_TEST.md) |
@@ -98,7 +98,7 @@ Skill 舊名為 `harness`。重跑安裝時，若 `.agents/skills` 或 `.claude/
 
 ### 委派實作
 
-只有 `claude-print` 支援 `delegate-implement`。只有在使用者明確要求委派實作（T5）時，主控才會用 `mah delegate prepare` 出卡。每次派工都需要使用者同意。
+只有 `claude-print` 支援 `delegate-implement`。當 `mah route` 回傳 `t4.eligible: true`（T4），或使用者明確要求委派具名修改（T5）時，主控可用 `mah delegate prepare` 出卡。每次派工都需要使用者同意。
 `mah route --task delegate_implement --mode worktree` 以唯讀方式檢查無 Git 的 `directory-v1` 快照路線，預設建議 `claude-print / sonnet / low`，以既有額度快照排序。主控為 Claude 時會拒絕同家族推薦，委派實作也不接受 `--mode bundle`。
 
 Worker 只有 `Read` 與 `Edit` 工具，不能執行指令，只能在可拋棄的工作區修改。交付須通過安全閘門與主控驗收，絕不自動合併。寫入派工允許同一 minor 版本（`2.1.x`）內的更新，minor 或 major 版本一旦變更即拒絕。
