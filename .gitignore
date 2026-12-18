@@ -122,11 +122,14 @@
 !/mah/model_detect.py
 !/mah/quota.py
 !/mah/route.py
+!/mah/service/
+!/mah/service/api.py
 !/models.local.example.toml
 !/tests/v2/test_model_catalog.py
 !/tests/v2/test_model_detect.py
 !/tests/v2/test_quota.py
 !/tests/v2/test_route.py
+!/tests/v2/test_service_queries.py
 !/tests/v2/test_query_timeout.py
 !/tests/v2/test_cli_version_drift.py
 !/tests/v2/fixtures/model_catalog/
