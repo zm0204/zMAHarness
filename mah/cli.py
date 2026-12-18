@@ -29,6 +29,15 @@ CARD_KEYS = {
 }
 
 
+def controller_argument(value):
+    from .catalog import resolve_controller
+
+    try:
+        return resolve_controller(value).raw
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid choice: {exc}") from exc
+
+
 def parser():
     root = argparse.ArgumentParser(prog="mah", description=f"{BRAND_NAME} 派工與授權")
     root.add_argument("--config", type=Path, help="本機 TOML 設定檔")
@@ -56,7 +65,7 @@ def parser():
     prepare.add_argument("--effort", required=True)
     prepare.add_argument("--task-key", required=True)
     prepare.add_argument("--trigger", choices=("T4", "T5"), default="T5")
-    prepare.add_argument("--controller", choices=("gpt", "codex", "claude", "gemini", "other"))
+    prepare.add_argument("--controller", type=controller_argument)
     prepare.add_argument("--run-id")
     prepare.add_argument("--timeout", type=int, default=TEMPLATE_TIMEOUTS[DELEGATE_TEMPLATE])
     prepare.add_argument("--ttl-minutes", type=int)
@@ -144,7 +153,7 @@ def parser():
                            required=True)
     route_cmd.add_argument("--level", choices=("light", "standard", "deep"), required=True)
     route_cmd.add_argument("--mode", choices=("bundle", "worktree"), required=True)
-    route_cmd.add_argument("--controller", choices=("gpt", "codex", "claude", "gemini", "other"), required=True)
+    route_cmd.add_argument("--controller", type=controller_argument, required=True)
     route_cmd.add_argument("--override", help="使用者手打指定的模型 ID、key、別名或 effort")
     route_cmd.add_argument("--effort", help="手打覆寫時指定的思考程度")
     route_cmd.add_argument("--card-effort", help="卡片原本的思考程度（alias_effort=card 時沿用）")
@@ -232,11 +241,13 @@ def read_delegate_scope(path):
     return scope, limits, modules, roots
 
 
-def check_t5_cooldown(config):
+def check_t5_cooldown(config, catalog=None):
     from .catalog import load_catalog, local_catalog_path
     from .quota import worker_snapshots
 
-    catalog, _ = load_catalog(local_path=local_catalog_path(config))
+    if catalog is None:
+        catalog, _ = load_catalog(local_path=local_catalog_path(config))
+
     now = utc_now()
     worker = worker_snapshots(config, catalog, ["claude"], now=now)["claude"]
     if worker.evaluate(now=now)[0] == "cooling":
@@ -244,20 +255,29 @@ def check_t5_cooldown(config):
 
 
 def delegate_trigger_fields(args, config):
+    from .catalog import UNKNOWN_CONTROLLER, load_catalog, local_catalog_path, resolve_controller
+
+    catalog, _ = load_catalog(local_path=local_catalog_path(config))
+    identity = resolve_controller(args.controller, catalog) if args.controller is not None else None
+    family = identity.family if identity else None
+    if identity and identity.source == "unknown":
+        if args.trigger == "T4":
+            raise LedgerError(2, UNKNOWN_CONTROLLER)
+        print(f"警告：{UNKNOWN_CONTROLLER}", file=sys.stderr)
     if args.trigger == "T5":
-        check_t5_cooldown(config)
+        check_t5_cooldown(config, catalog)
         fields = dict(trigger_ids=["T5"], prepare_mode="explicit")
-        if args.controller == "claude":
-            fields["controller"] = args.controller
+        if family == "claude":
+            fields["controller"] = "claude"
         return fields
 
     from .route import route
 
-    if args.controller not in ("gpt", "codex"):
+    if family != "gpt":
         raise LedgerError(2, "T4 委派實作須指定 --controller gpt 或 codex")
     now = utc_now()
     result = route(args.repo, task="delegate_implement", level="standard", mode="worktree",
-                   controller=args.controller, config_path=config.path, now=now)
+                   controller=family, config_path=config.path, now=now)
     eligibility = result["t4"]
     if not eligibility["eligible"]:
         raise LedgerError(2, "T4 委派實作未達條件：" + "；".join(eligibility["reasons"]))
@@ -284,7 +304,7 @@ def recheck_t4_card(card, config):
     route = catalog.classify_adapter_id("claude-print", model)[3] if catalog is not None else None
     if evidence["worker_pool"] != (route.quota if route else "claude"):
         raise LedgerError(2, "Worker 額度池不符，請重新執行 mah delegate prepare")
-    result = evaluate_t4(config, catalog, "codex", evidence["worker_pool"], now=now, worker_model=model)
+    result = evaluate_t4(config, catalog, "gpt", evidence["worker_pool"], now=now, worker_model=model)
     if datetime.fromisoformat(evidence["snapshot"]["resets_at"]) <= now:
         result["reasons"].append("卡片綁定的額度視窗已重設")
     if result["reasons"]:

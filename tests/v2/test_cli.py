@@ -102,10 +102,40 @@ class CliTests(unittest.TestCase):
             with self.subTest(controller=value):
                 self.assertEqual(route_parser.parse_args([*args, value]).controller, value)
 
-    def test_route_rejects_unknown_controller_with_usage_error(self):
+    def test_route_rejects_malformed_controller_with_usage_error(self):
         result = self.check(2, "route", "--repo", str(REPO), "--task", "review",
-                            "--level", "standard", "--mode", "bundle", "--controller", "unknown")
+                            "--level", "standard", "--mode", "bundle", "--controller", "Claude Code")
         self.assertIn("argument --controller: invalid choice", result.stderr)
+
+    def test_unknown_and_conflicting_controller(self):
+        route = ["route", "--repo", str(REPO), "--task", "review", "--level", "standard",
+                 "--mode", "bundle", "--controller"]
+        prepare = ["delegate", "prepare", "--repo", str(REPO), "--model", "sonnet", "--effort", "low",
+                   "--task-key", "test", "--task-file", "task", "--scope-file", "scope", "--output", "card",
+                   "--trigger", "T4", "--controller"]
+        message = "無法判斷主控家族，請改用 gpt、claude、gemini 或 other"
+        report = json.loads(self.check(30, *route, "unknown").stdout)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["reasons"], [message])
+        self.assertEqual(self.check(2, *prepare, "unknown").stderr.strip(), "錯誤：" + message)
+        self.assertIn("須指定 --controller gpt 或 codex", self.check(2, *prepare, "sonnet").stderr)
+        (self.root / "models.local.toml").write_text("""
+schema_version = 1
+[[models]]
+key = "qwen-test"
+display = "Qwen test"
+family = "qwen"
+status = "recommended"
+cost = "economy"
+billing = "subscription"
+efforts = ["medium"]
+routes = [{ adapter = "agy-print", id = "gpt-6.2-sol", quota = "agy:qwen" }]
+""", encoding="utf-8")
+        self.assertIn("須指定 --controller gpt 或 codex", self.check(2, *prepare, "qwen").stderr)
+        for args in (route, prepare, [*prepare[:-2], "T5", "--controller"]):
+            result = self.check(2, *args, "gpt-6.2-sol")
+            self.assertIn("對應多個家族（gpt、qwen），請更正模型目錄", result.stderr)
+            self.assertEqual(result.stdout, "")
 
     def test_scoped_cards_default_to_the_template_timeout(self):
         for template, timeout in (("review", 900), ("second-opinion", 900), ("research", 1200)):

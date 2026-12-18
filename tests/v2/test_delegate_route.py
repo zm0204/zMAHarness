@@ -1,4 +1,4 @@
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -8,12 +8,14 @@ import os
 from pathlib import Path
 from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from mah import cli
 from mah.catalog import PickSpec, load_repo_catalog
 from mah.config import load_config
+from mah.delegate_card import LIMITS
 from mah.ledger import GrantLedger
 from mah.model_detect import cache_path, write_routing_cache
 from mah.quota import QuotaState
@@ -159,6 +161,36 @@ class DelegateRouteTests(unittest.TestCase):
                     result = self.run_route(**options)
                     self.recommended(result)
                     self.assertEqual(result["t4"]["eligible"], eligible)
+
+    def test_controller_id_t4_and_explicit_t5(self):
+        self.t4_cache(90)
+        for family, value in (("gpt", "gpt-6.2-sol"), ("gemini", "gemini-4-neon-medium"),
+                              ("claude", "claude-sonnet-5-5-medium")):
+            with self.subTest(value=value):
+                self.assertEqual(self.run_route(controller=value), self.run_route(controller=family))
+        result = self.run_route(controller="gpt-missing")
+        self.refused(result, "無法判斷主控家族")
+        self.assertFalse(result["t4"]["eligible"])
+        config = load_config(self.config)
+        args = SimpleNamespace(controller="gpt-6.2-sol", trigger="T4", repo=self.repo, model="sonnet", effort="low")
+        with patch("mah.cli.utc_now", return_value=self.now):
+            self.assertEqual(cli.delegate_trigger_fields(args, config)["trigger_ids"], ["T4"])
+        args.trigger = "T5"
+        for value in ("claude", "sonnet", "claude-sonnet-5-5-medium"):
+            args.controller = value
+            fields = cli.delegate_trigger_fields(args, config)
+            self.assertEqual(fields["controller"], "claude")
+            card = dict(fields, allowed_targets=[dict(model="sonnet")], delivery_scope=dict(
+                write_scope={}, read_scope=[], limits=dict.fromkeys(LIMITS, 1), policy=dict(modules=[])))
+            self.assertIn("同家族、同額度池", cli.delegate_card_text(card))
+        for value in (None, "other", "gpt-6.2-sol"):
+            args.controller = value
+            self.assertNotIn("controller", cli.delegate_trigger_fields(args, config))
+
+        args.controller = "claude-typo"
+        with redirect_stderr(StringIO()) as warnings:
+            self.assertNotIn("controller", cli.delegate_trigger_fields(args, config))
+        self.assertIn("無法判斷主控家族", warnings.getvalue())
 
     def test_t4_boundary_and_highest_unreset_window(self):
         self.configure(defaults="[triggers]\nt4_delegate_enabled = true\n")

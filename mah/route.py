@@ -10,6 +10,7 @@ from .adapters.api_providers import (
 )
 from .catalog import (
     EFFORT_RANK,
+    UNKNOWN_CONTROLLER,
     Catalog,
     CatalogError,
     PickSpec,
@@ -18,6 +19,7 @@ from .catalog import (
     effort_within_limit,
     load_catalog,
     local_catalog_path,
+    resolve_controller,
 )
 from .config import DEFAULTS, adapter_enabled
 from .executable_path import refuse_inside_roots
@@ -34,7 +36,6 @@ from .model_detect import (
 from .preflight import INVALID_MODEL_ID, AdapterCheckReport, adapter_checks, common_checks
 from .quota import QuotaState, _active_windows, cached_quota_fallback, get_quota_states, worker_snapshots
 
-CONTROLLER_FAMILIES = {"gpt": "gpt", "codex": "gpt", "claude": "claude", "gemini": "gemini", "other": None}
 DELEGATE_TASK = "delegate_implement"
 DELEGATE_SAME_FAMILY = (
     "主控與 Worker 同家族、同額度池，不省主控額度，也沒有異質視角。"
@@ -50,13 +51,13 @@ POOL_LABELS = {
 }
 
 
-def evaluate_t4(config, catalog, controller, worker_pool, *, now, worker_model=None):
+def evaluate_t4(config, catalog, controller_family, worker_pool, *, now, worker_model=None):
     """Evaluate delegation against cached controller and Worker quotas."""
     triggers = config.values["triggers"] if config is not None else DEFAULTS["triggers"]
     threshold = triggers["t4_codex_used_percent"]
     reasons, snapshot = [], None
-    if controller not in ("gpt", "codex"):
-        reasons.append(f"T4 僅支援 GPT／Codex 主控（目前為 {controller}）")
+    if controller_family != "gpt":
+        reasons.append(f"T4 僅支援 GPT／Codex 主控（目前為 {controller_family or 'other'}）")
     if not worker_pool:
         reasons.append("沒有推薦的委派實作 Worker")
     elif worker_pool == "chatgpt":
@@ -861,7 +862,7 @@ def _route_override(common, catalog, *, task, level, mode, controller, override,
         if delegate:
             skipped = []
             selected = next(_delegate_candidates(
-                common, candidates, excluded_family=CONTROLLER_FAMILIES[controller],
+                common, candidates, excluded_family=controller.family,
                 max_effort=max_effort, skipped=skipped,
             ), None)
             if selected is None:
@@ -1111,7 +1112,7 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
     config = common.config
     max_effort = config.values["limits"]["max_effort"]
     tight_percent = catalog.routing.tight_percent
-    excluded_family = CONTROLLER_FAMILIES[controller]
+    excluded_family = controller.family
     delegate = task == DELEGATE_TASK
     base_meta = {
         "needs_unsandboxed_dispatch": common.needs_unsandboxed_dispatch,
@@ -1351,25 +1352,48 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
     return out
 
 
+def route_inputs(repo, config_path, controller, repo_catalog_path=None):
+    """Use one catalog snapshot for controller resolution and Worker selection."""
+    identity = resolve_controller(controller)
+    common = common_checks(repo, config_path)
+    catalog, warnings = None, []
+    if identity.source == "unknown":
+        local = local_catalog_path(common.config) if common.config else None
+        try:
+            catalog, warnings = load_catalog(local_path=local, repo_path=repo_catalog_path)
+        except Exception as exc:
+            warnings = [f"模型目錄無法載入：{type(exc).__name__}: {exc}"]
+        identity = resolve_controller(controller, catalog)
+    return identity, common, catalog, warnings
+
+
 def route(repo, *, task, level, mode, controller, config_path=None, override=None, effort=None,
           card_effort=None, adapter=None, refresh=False, verbose=False, now=None, repo_catalog_path=None,
-          overall_timeout=OVERALL_TIMEOUT_SECONDS):
+          overall_timeout=OVERALL_TIMEOUT_SECONDS, _inputs=None):
     """Run pre-card feasibility checks, model detection, quota lookup, and option 2/3 selection (spec §5-6)."""
-    if controller not in CONTROLLER_FAMILIES:
-        raise ValueError(f"無效的 controller：{controller}")
-    excluded_family = CONTROLLER_FAMILIES[controller]
     moment = now or datetime.now(UTC)
-    common = common_checks(repo, config_path)
+    controller, common, catalog, warnings = _inputs or route_inputs(repo, config_path, controller, repo_catalog_path)
+    excluded_family = controller.family
     delegate = task == DELEGATE_TASK
-    catalog = None
 
     def add_t4(result):
         if delegate:
             worker = result["recommended"]
-            result["t4"] = evaluate_t4(common.config, catalog, controller, result.pop("worker_pool", None),
+            result["t4"] = evaluate_t4(common.config, catalog, excluded_family, result.pop("worker_pool", None),
                                        now=moment, worker_model=worker["model"] if worker else None)
             if worker is None:
                 result["t4"]["reasons"].extend(result["reasons"])
+        return result
+
+    if controller.source == "unknown":
+        result = _delegate_result({
+            "needs_unsandboxed_dispatch": common.needs_unsandboxed_dispatch,
+            "fallback": None, "catalog": {"updated": catalog.updated if catalog else None,
+                                           "local_overrides": bool(catalog and catalog.local_overrides)},
+        }, warnings, [UNKNOWN_CONTROLLER])
+        if delegate:
+            result.update(template=DELEGATE_TEMPLATE, workspace_format="directory-v1")
+            result["t4"] = dict(eligible=False, reasons=[UNKNOWN_CONTROLLER])
         return result
 
     if delegate and mode != "worktree":
@@ -1405,7 +1429,8 @@ def route(repo, *, task, level, mode, controller, config_path=None, override=Non
         }, warnings, [reason]))
 
     try:
-        catalog, warnings = load_catalog(local_path=local_catalog_path(common.config), repo_path=repo_catalog_path)
+        if controller.source == "legacy":
+            catalog, warnings = load_catalog(local_path=local_catalog_path(common.config), repo_path=repo_catalog_path)
         if catalog is None:
             if delegate and override is not None:
                 return reject_without_catalog(warnings, "此 Worker 無法寫入：目錄無法載入，無法確認手打模型")

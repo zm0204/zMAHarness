@@ -519,6 +519,27 @@ class RouteTests(unittest.TestCase):
             self.assertTrue(any("RuntimeError: boom after catalog load" in w for w in result["warnings"]))
         return result
 
+    def test_controller_models_match_family_routes(self):
+        for family, value in (("gemini", "gemini-4-neon-medium"), ("claude", "sonnet"),
+                              ("claude", "claude-sonnet-5-5-medium"), ("gpt", "gpt-6.2-sol")):
+            for override in (None, "sonnet"):
+                with self.subTest(value=value, override=override):
+                    options = dict(task="review", level="standard", mode="worktree", override=override)
+                    expected = self._run_route(controller=family, **options)
+                    self.assertEqual(self._run_route(controller=value, **options), expected)
+
+    def test_unknown_controller_never_falls_back_or_probes(self):
+        with (patch("mah.route._legacy_defaults") as defaults, patch("mah.route._parallel_probe") as probe):
+            for path in (None, self.root / "missing.toml"):
+                for value in ("invalid", "gpt-typo") if path is None else ("gpt-6.2-sol",):
+                    result = self._run_route(task="review", level="standard", mode="bundle",
+                                             controller=value, repo_catalog_path=path)
+                    self.assertFalse(result["ok"])
+                    self.assertIsNone(result["recommended"])
+                    self.assertIn("無法判斷主控家族", result["reasons"][0])
+            defaults.assert_not_called()
+            probe.assert_not_called()
+
     def test_golden_table_every_row(self):
         # Spec §2.5 golden table (all controller × task × level × mode rows).
         cases = [
@@ -1005,7 +1026,7 @@ picks = [
     def test_invalid_controller_raises_before_checks_or_defaults_fallback(self):
         with (patch("mah.route.common_checks") as checks,
               patch("mah.route._legacy_defaults") as defaults):
-            for controller in ("invalid", "", None):
+            for controller in ("invalid id", "", None, "gpt\t"):
                 with self.subTest(controller=controller), self.assertRaisesRegex(ValueError, "controller"):
                     route(self.repo, task="review", level="standard", mode="bundle", controller=controller)
             checks.assert_not_called()

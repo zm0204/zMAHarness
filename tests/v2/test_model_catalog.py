@@ -9,6 +9,7 @@ from mah.catalog import (
     effective_efforts,
     load_catalog,
     load_repo_catalog,
+    resolve_controller,
 )
 
 
@@ -91,6 +92,45 @@ class CatalogSchemaAndLocalOverrideTests(unittest.TestCase):
         path = self.root / name
         path.write_text(text, encoding="utf-8")
         return path
+
+    def test_controller_sources_and_catalog_failure(self):
+        catalog = load_repo_catalog()
+        for value, family in (("gpt", "gpt"), ("codex", "gpt"), ("claude", "claude"),
+                              ("gemini", "gemini"), ("other", None)):
+            for data in (catalog, None):
+                identity = resolve_controller(value, data)
+                self.assertEqual((identity.raw, identity.family, identity.source), (value, family, "legacy"))
+        for value, family in (("claude-sonnet", "claude"), ("SONNET", "claude"),
+                              ("claude-sonnet-5-5-medium", "claude"), ("gemini-4-neon-high", "gemini"),
+                              ("terra", "gpt"), ("gpt-6.2-sol", "gpt")):
+            identity = resolve_controller(value, catalog)
+            self.assertEqual((identity.raw, identity.family, identity.source), (value, family, "model_id"))
+            self.assertEqual(resolve_controller(value, None).source, "unknown")
+        for value in ("Claude Code", "Codex CLI", "", "gpt\n", "a\x00", "x" * 129):
+            with self.assertRaises(ValueError):
+                resolve_controller(value, catalog)
+        for value in ("claude-print", "codex-exec", "gpt-typo", "gemini-4-neon-impossible"):
+            self.assertEqual(resolve_controller(value, catalog).source, "unknown")
+
+    def test_controller_local_family_and_cross_adapter_conflict(self):
+        local = self.write("models.local.toml", """
+schema_version = 1
+[[models]]
+key = "qwen-test"
+display = "Qwen test"
+family = "qwen"
+status = "recommended"
+cost = "economy"
+billing = "subscription"
+efforts = ["medium"]
+routes = [{ adapter = "agy-print", id = "gpt-6.2-sol", quota = "agy:qwen" }]
+""")
+        catalog, warnings = load_catalog(local_path=local)
+        self.assertFalse(warnings)
+        self.assertEqual(resolve_controller("qwen", catalog).source, "catalog_family")
+        self.assertEqual(resolve_controller("qwen-test", catalog).family, "qwen")
+        with self.assertRaisesRegex(ValueError, "gpt、qwen.*更正"):
+            resolve_controller("gpt-6.2-sol", catalog)
 
     def test_unsupported_schema_version_returns_none_with_warning(self):
         bad_repo = self.write("bad_repo.toml", 'schema_version = 99\nupdated = "2026-11-19"\n')

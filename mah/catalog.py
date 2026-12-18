@@ -180,6 +180,41 @@ class Catalog:
         return "unclassified", None, None, None
 
 
+CONTROLLER_FAMILIES = {"gpt": "gpt", "codex": "gpt", "claude": "claude", "gemini": "gemini", "other": None}
+UNKNOWN_CONTROLLER = "無法判斷主控家族，請改用 gpt、claude、gemini 或 other"
+
+
+@dataclass(frozen=True)
+class ControllerIdentity:
+    raw: str
+    family: str | None
+    source: str
+
+
+def resolve_controller(value, catalog=None):
+    """Resolve exact IDs across adapters. Only explicit other disables family exclusion."""
+    if not valid_id(TARGET_ID, value):
+        raise ValueError("無效的 controller：請輸入家族或完整模型 ID")
+    if value in CONTROLLER_FAMILIES:
+        return ControllerIdentity(value, CONTROLLER_FAMILIES[value], "legacy")
+    models = catalog.models if catalog else ()
+    if any(model.family == value for model in models):
+        return ControllerIdentity(value, value, "catalog_family")
+
+    families = set()
+    for model in models:
+        if (value == model.key or any(value.casefold() == alias.casefold() for alias in model.aliases)
+                or any(value == route.expand_id(effort)
+                       for route in model.routes if route.id_template is not None
+                       for effort in (model.efforts if route.uses_effort_in_id else (None,)))):
+            families.add(model.family)
+    if len(families) > 1:
+        raise ValueError(f"主控模型 ID {value} 對應多個家族（{'、'.join(sorted(families))}），請更正模型目錄")
+    if families:
+        return ControllerIdentity(value, families.pop(), "model_id")
+    return ControllerIdentity(value, "unknown", "unknown")
+
+
 def adapter_efforts(adapter):
     """Efforts supported by the given Adapter (lazy-imported to avoid loading worker modules early)."""
     if adapter == "openai-api":
