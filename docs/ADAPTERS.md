@@ -132,7 +132,9 @@ Worker 只有 `Read` 與 `Edit` 工具，不能執行指令，只能在可拋棄
 
 委派實作逾時且確認程序樹清空後，Run 直接以 `FAILED`（原因 `timeout`）結案，不收集半成品，也不退回 Grant。舊的委派 `TIMED_OUT` 紀錄可用 `mah resolve <run_id> --mark-failed --reason <原因>` 收尾。必須沒有封存交付，且程序收據須屬於該 Run、確認程序樹清空並與 `capture.json` 的雜湊一致。
 
-實機驗收使用 Windows 上的 Claude Code CLI `2.1.336`（`sonnet`、effort `low`）。寫入派工允許同一 minor 版本（`2.1.x`）內的更新，minor 或 major 版本一旦變更即拒絕。實機驗收過的負例涵蓋工作區外路徑（含 UNC、裝置路徑、8.3 短名、junction／symlink）的讀寫、存取來源 repo 的 `.git`、替代資料流（ADS）、提示注入、父程序 API 金鑰不外流、中斷、高風險 finding 被安全閘門擋下，以及主控拒絕交付。Windows 的逾時只有自動化測試覆蓋。Linux 已在 WSL2 Ubuntu 26.04（ext4、Linux 原生 Claude Code `2.1.336`、`sonnet`、effort `low`）實機驗收：具名檔案編輯、工作區外的讀取與新建檔案被拒、單次核准、封存交付與獨立驗收、高風險 finding 被安全閘門擋下，以及中斷與逾時後程序樹清空。其他 Linux 發行版尚未驗證。
+Windows 上的 T4、T5 委派實作各完成一次實機驗收與採納。主控為 Codex，Worker 為 Claude Code CLI `2.1.336`（`sonnet`、effort `low`）。T4 依 ChatGPT `app_server` 快取快照判斷資格，主控提議後由使用者採納。實驗時在本機調低了 `t4_codex_used_percent`，正式預設的 70% 尚未在實機觸發。被拒的卡與同家族卡均未建立 Grant，也未啟動 Worker。單次 Grant 用完後，即使換新 Run ID 仍被拒絕。採納前已在獨立目錄驗收，T4 不成立時 T5 仍可完成。來源未變時重跑 `collect` 與 `verify`，結果不變。全檔使用 CRLF 時保留 CRLF，混用換行時可能整檔轉成 LF，這些差異會計入變更行數，超過上限就會被閘門拒絕。建議出卡前先統一換行。
+
+寫入派工允許同一 minor 版本（`2.1.x`）內的更新，minor 或 major 版本一旦變更即拒絕。實機驗收過的負例涵蓋工作區外路徑（含 UNC、裝置路徑、8.3 短名、junction／symlink）的讀寫、存取來源 repo 的 `.git`、替代資料流（ADS）、提示注入、父程序 API 金鑰不外流、中斷、高風險 finding 被安全閘門擋下，以及主控拒絕交付。Windows 的逾時只有自動化測試覆蓋。Linux 已在 WSL2 Ubuntu 26.04（ext4、Linux 原生 Claude Code `2.1.336`、`sonnet`、effort `low`）實機驗收：具名檔案編輯、工作區外的讀取與新建檔案被拒、單次核准、封存交付與獨立驗收、高風險 finding 被安全閘門擋下，以及中斷與逾時後程序樹清空。其他 Linux 發行版尚未驗證。
 
 ### 派工稽核
 
