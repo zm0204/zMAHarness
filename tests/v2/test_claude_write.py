@@ -744,6 +744,34 @@ class ClaudeWriteTests(unittest.TestCase):
         with patch.object(self.adapter, "_audit_write_output", side_effect=resolve_while_running):
             self.assertEqual(self.dispatch()["state"], "FAILED")
 
+    def test_prepare_warns_only_for_mixed_write_files_without_changing_card(self):
+        _, card, command = self.t4_worker_quota_fixture(trigger="T5")
+        for name, data in (("answer.txt", b"a\r\nb\n"), ("windows.txt", b"a\r\nb\r\n"),
+                           ("unix.txt", b"a\nb\n"), ("notes.txt", b"a\nb\r\n")):
+            (self.repo / name).write_bytes(data)
+        self.git("add", ".")
+        self.git("commit", "-qm", "line endings")
+        writes = [dict(path=name, action="modify") for name in ("answer.txt", "windows.txt", "unix.txt")]
+        writes.append(dict(path="new.txt", action="create"))
+        (self.root / "scope.json").write_bytes(dw.canonical(dict(
+            read_scope=["notes.txt"], write_scope=writes, acceptance_plan=[])))
+        run_id = "claude-" + uuid4().hex
+        snapshot = dw.prepare_snapshot(self.repo, run_id, ["notes.txt"], writes,
+            worktree_root=self.worktrees, runs_root=self.manager.root)
+        command += ("--model", "sonnet", "--effort", "low", "--run-id", run_id)
+        with patch.object(dw, "prepare_snapshot", return_value=snapshot), patch.object(cli, "uuid4", return_value=uuid4()):
+            code, rendered, warning = self.cli(*command)
+            self.assertEqual(code, 0, warning)
+            self.assertEqual(len(warning.splitlines()), 1)
+            self.assertIn("answer.txt", warning)
+            self.assertIn("先統一換行", warning)
+            self.assertIn("max_changed_lines", warning)
+            original = card.read_bytes()
+            card.unlink()
+            with patch.object(cli, "warn_mixed_line_endings"):
+                self.assertEqual(self.cli(*command), (0, rendered, ""))
+            self.assertEqual(card.read_bytes(), original)
+
     def test_delegate_prepare_binds_snapshot_and_creates_no_grant_or_model(self):
         version = ".".join(self.tested[:2] + [str(int(self.tested[2]) + 1)])
         self.exe.with_suffix(".json").write_bytes(dw.canonical({"version": version}))

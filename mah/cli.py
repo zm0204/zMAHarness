@@ -290,6 +290,20 @@ def recheck_t4_card(card, config):
         raise LedgerError(2, "請重新執行 mah delegate prepare：" + "；".join(result["reasons"]))
 
 
+def warn_mixed_line_endings(snapshot, writes):
+    for path, action in writes.items():
+        if action == "create":
+            continue
+        try:
+            data = (snapshot.control / "base" / path).read_bytes()
+        except OSError:
+            continue  # Advisory only. Snapshot validation handles integrity failures.
+        crlf = data.count(b"\r\n")
+        if crlf and data.count(b"\n") > crlf:
+            print(f"警告：{path} 混用 CRLF 與 LF，整檔換行轉換會計入變更行數。"
+                  "建議先統一換行，或調高 max_changed_lines。", file=sys.stderr)
+
+
 def prepare_delegate(args, config):
     from dataclasses import asdict
 
@@ -341,6 +355,7 @@ def prepare_delegate(args, config):
             destination.close()
             args.output.unlink()
             raise
+    warn_mixed_line_endings(snapshot, binding["write_scope"])
     print(card_text)
 
 
