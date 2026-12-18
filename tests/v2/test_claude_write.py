@@ -246,12 +246,72 @@ class ClaudeWriteTests(unittest.TestCase):
         self.assertEqual(self.ledger.get_grant(self.grant)["used_dispatches"], used)
         self.assertEqual([run["run_id"] for run in self.manager.status()], [self.run_id] if active else [])
 
-    def cli_dispatch(self, run_id=None):
+    def cli_dispatch(self, run_id=None, *, automatic=False, template="delegate-implement"):
         with (patch.object(cli, "create_adapter", return_value=self.adapter),
               patch.object(cli, "RunManager", return_value=self.manager)):
-            return self.cli("dispatch", "--grant", self.grant, "--run-id", run_id or self.run_id,
-                "--template", "delegate-implement", "--adapter", "claude-print", "--model", "sonnet",
+            return self.cli("dispatch", "--grant", self.grant,
+                *([] if automatic else ["--run-id", run_id or self.run_id]),
+                "--template", template, "--adapter", "claude-print", "--model", "sonnet",
                 "--effort", "low", "--task-file", self.directory / "task.md", "--workspace", self.snapshot.workspace)
+
+    def assert_unreserved(self):
+        grant = self.ledger.get_grant(self.grant)
+        self.assertEqual((grant["status"], grant["used_dispatches"]), ("ACTIVE", 0))
+        with transaction(self.ledger.database) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM runs").fetchone()[0], 0)
+        self.spawn_mock.assert_not_called()
+
+    def test_dispatch_uses_snapshot_run_id(self):
+        self.prepare()
+        code, output, error = self.cli_dispatch(automatic=True)
+        self.assertEqual(code, 30, error)
+        self.assertEqual(json.loads(output)["run_id"], self.run_id, error)
+        self.assertEqual(self.ledger.get_run(self.run_id)["state"], "DELIVERED")
+
+    def test_wrong_run_id_leaves_grant_available(self):
+        self.prepare()
+        with patch.object(self.adapter, "resolve_executable") as resolve:
+            code, _, error = self.cli_dispatch("claude-" + uuid4().hex)
+            self.assertEqual(code, 10)
+            self.assertIn("核准沒有用掉", error)
+            self.assertIn("--run-id", error)
+            resolve.assert_not_called()
+        self.assert_unreserved()
+        self.cli_dispatch(self.run_id)
+        self.assertEqual(self.ledger.get_run(self.run_id)["state"], "DELIVERED")
+
+    def test_snapshot_directories_checked_before_probe(self):
+        self.prepare()
+        scope = json.loads(self.ledger.get_grant(self.grant)["dispatch_scope_json"])
+        for field in ("runs_root", "worktree_root"):
+            with self.subTest(field=field):
+                binding = scope["delivery_scope"]["snapshot"]
+                original = binding[field]
+                binding[field] = str(self.root / "other")
+                with transaction(self.ledger.database) as db:
+                    db.execute("UPDATE grants SET dispatch_scope_json=? WHERE grant_id=?", (dump(scope), self.grant))
+                self.assertEqual(self.cli_dispatch()[0], 10)
+                self.assert_unreserved()
+                binding[field] = original
+
+    def test_missing_snapshot_refused_before_reservation(self):
+        self.prepare()
+        scope = json.loads(self.ledger.get_grant(self.grant)["dispatch_scope_json"])
+        del scope["delivery_scope"]["snapshot"]
+        with transaction(self.ledger.database) as db:
+            db.execute("UPDATE grants SET dispatch_scope_json=? WHERE grant_id=?", (dump(scope), self.grant))
+        for automatic in (True, False):
+            self.assertEqual(self.cli_dispatch(automatic=automatic)[0], 10)
+            self.assert_unreserved()
+
+    def test_read_only_dispatch_generates_fresh_id(self):
+        self.prepare()
+        with (patch.object(self.manager, "dispatch", return_value={"state": "SUCCEEDED"}) as dispatch,
+              patch("mah.quota.refresh_routing_cache_best_effort")):
+            self.assertEqual(self.cli_dispatch(automatic=True, template="review")[0], 0)
+        generated = dispatch.call_args.kwargs["run_id"]
+        self.assertRegex(generated, r"^claude-[0-9a-f]{32}$")
+        self.assertNotEqual(generated, self.run_id)
 
     def fail_launcher_spawn(self, error):
         def spawn(argv, **options):
