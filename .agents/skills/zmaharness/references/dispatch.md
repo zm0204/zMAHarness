@@ -64,7 +64,7 @@ python -B -m mah dispatch --grant <grant_id> --template delegate-implement --ada
 ```
 
 省略 `--run-id` 會自動使用卡片的 `delivery_scope.snapshot.run_id`，若指定只能填同一個值。Claude Code 和 Antigravity 主控須在背景執行派工，Codex 阻塞等待。
-結束碼 10 若因 Run ID、工作目錄或任務與卡片不符，核准沒有用掉，修正後可用原 Grant。11 表示 Grant 已用完，須重新出卡。30 且狀態為 `DELIVERED` 表示待驗收，先確認交付通過閘門再匯出及審查 patch。
+結束碼 10 若因 Run ID、工作目錄或任務與卡片不符，核准沒有用掉，修正後可用原 Grant。11 表示 Grant 已用完，須重新出卡。12 表示 Grant 已過期或已關閉，須重新出卡。30 且狀態為 `DELIVERED` 表示待驗收，先確認交付通過閘門再匯出及審查 patch。
 
 1. 執行 `python -B -m mah delivery export <run_id> --output <patch>`。依 [交付協定](../../../../docs/DELIVERY_PROTOCOL.md) 將封存的 `base` 複製到全新的獨立驗收目錄，用 `git -C <驗收目錄> -c core.autocrlf=false apply --check -- <patch>` 檢查，再移除 `--check` 套用。依卡片計畫測試，日誌保存在目錄外。
 2. 執行 `python -B -m mah verify <run_id> --evidence-file <驗收證據.json>`。向使用者呈報結果，等候本次交付的採納或拒絕決定。
