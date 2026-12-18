@@ -19,7 +19,7 @@ from .db import connect, transaction
 from .executable_path import refuse_inside_roots
 from .ledger import (READ_ONLY_TEMPLATES, BUSY_QUERY, RUN_ID, SHA256, SNAPSHOT_HEAD_FIELD, TARGET_ID, TEMPLATE_TIMEOUTS,
                      EXECUTION_TERMINAL_STATES as TERMINAL_STATES,
-                     LedgerError, dump, event, path_identity, require_dispatch_scope, timestamp, valid_id)
+                     LedgerError, dump, event, grant_failure, path_identity, require_dispatch_scope, timestamp, valid_id)
 from .process_identity import probe_process
 
 RESULT_STATES = {"RUNNING", "TIMED_OUT", "SUBMISSION_UNKNOWN", "COLLECTING"}
@@ -340,9 +340,10 @@ class RunManager:
         from .delivery_service import DeliveryService, checked_snapshot
 
         grant = self.ledger.get_grant(grant_id)
-        if grant is not None and grant["status"] == "EXHAUSTED":
-            raise LedgerError(11, "Grant 已用完，請重新出卡")
-        scope = json.loads(grant["dispatch_scope_json"] or "{}") if grant is not None else {}
+        failure = grant_failure(grant, timestamp(self.ledger.clock()), path_identity(repo_root))
+        if failure is not None:
+            raise failure
+        scope = json.loads(grant["dispatch_scope_json"] or "{}")
         delivery_scope = scope.get("delivery_scope", {})
         if delivery_scope.get("workspace_format") != "directory-v1":
             raise LedgerError(10, "缺少 directory-v1 實作快照授權")

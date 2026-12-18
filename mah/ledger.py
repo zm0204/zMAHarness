@@ -63,6 +63,16 @@ class LedgerError(ValueError):
         self.code = code
 
 
+def grant_failure(grant, now, repo):
+    if grant is None or grant["repo_root"] != repo or grant["status"] == "SUPERSEDED":
+        return LedgerError(10, "An active grant for this repository is required")
+    if grant["status"] in ("CLOSED", "EXPIRED") or grant["expires_at"] <= now:
+        return LedgerError(12, "Grant has expired or closed")
+    if grant["status"] == "EXHAUSTED" or grant["used_dispatches"] >= grant["max_dispatches"]:
+        return LedgerError(11, "Grant has no remaining dispatches")
+    return None
+
+
 @dataclass(frozen=True)
 class Limits:
     max_dispatches: int = 5
@@ -505,10 +515,10 @@ class GrantLedger:
 
     @staticmethod
     def _reservation_failure(db, grant, now, run_id, repo, template, adapter, model, effort):
-        if grant is None or grant["repo_root"] != repo or grant["status"] == "SUPERSEDED":
-            return LedgerError(10, "An active grant for this repository is required")
-        if grant["status"] in ("CLOSED", "EXPIRED") or grant["expires_at"] <= now:
-            return LedgerError(12, "Grant has expired or closed")
+        failure = grant_failure(grant, now, repo)
+        # Scope and duplicate Run ID errors take precedence over exhaustion.
+        if failure is not None and failure.code != 11:
+            return failure
         templates = json.loads(grant["allowed_templates"])
         targets = json.loads(grant["allowed_targets"])
         # A Grant approved before delegate-implement was deferred cannot reserve it.
@@ -522,8 +532,8 @@ class GrantLedger:
             return LedgerError(10, "Request is outside the grant scope")
         if db.execute("SELECT 1 FROM runs WHERE run_id = ?", (run_id,)).fetchone():
             return LedgerError(2, "Run ID has already been reserved")
-        if grant["status"] == "EXHAUSTED" or grant["used_dispatches"] >= grant["max_dispatches"]:
-            return LedgerError(11, "Grant has no remaining dispatches")
+        if failure is not None:
+            return failure
         if db.execute(BUSY_QUERY + " LIMIT 1", EXECUTION_TERMINAL_STATES).fetchone():
             return LedgerError(13, "Another run is still active")
         return None

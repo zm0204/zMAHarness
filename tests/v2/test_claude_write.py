@@ -254,9 +254,9 @@ class ClaudeWriteTests(unittest.TestCase):
                 "--template", template, "--adapter", "claude-print", "--model", "sonnet",
                 "--effort", "low", "--task-file", self.directory / "task.md", "--workspace", self.snapshot.workspace)
 
-    def assert_unreserved(self):
+    def assert_unreserved(self, status="ACTIVE", used=0):
         grant = self.ledger.get_grant(self.grant)
-        self.assertEqual((grant["status"], grant["used_dispatches"]), ("ACTIVE", 0))
+        self.assertEqual((grant["status"], grant["used_dispatches"]), (status, used))
         with transaction(self.ledger.database) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM runs").fetchone()[0], 0)
         self.spawn_mock.assert_not_called()
@@ -279,6 +279,29 @@ class ClaudeWriteTests(unittest.TestCase):
         self.assert_unreserved()
         self.cli_dispatch(self.run_id)
         self.assertEqual(self.ledger.get_run(self.run_id)["state"], "DELIVERED")
+
+    def test_wrong_run_id_reports_grant_failure_first(self):
+        self.prepare()
+        expires_at = self.ledger.get_grant(self.grant)["expires_at"]
+        past = "2000-01-01T00:00:00+00:00"
+        for status, used, expiry, code, reason in (
+            ("CLOSED", 0, expires_at, 12, "Grant has expired or closed"),
+            ("ACTIVE", 0, past, 12, "Grant has expired or closed"),
+            ("SUPERSEDED", 0, expires_at, 10, "An active grant for this repository is required"),
+            ("EXHAUSTED", 1, expires_at, 11, "Grant has no remaining dispatches"),
+            ("ACTIVE", 1, expires_at, 11, "Grant has no remaining dispatches"),
+        ):
+            with self.subTest(status=status, used=used, expiry=expiry):
+                with transaction(self.ledger.database) as db:
+                    db.execute("UPDATE grants SET status=?, used_dispatches=?, expires_at=? WHERE grant_id=?",
+                               (status, used, expiry, self.grant))
+                with patch.object(self.adapter, "resolve_executable") as resolve:
+                    actual, _, error = self.cli_dispatch("claude-" + uuid4().hex)
+                    self.assertEqual(actual, code, error)
+                    self.assertIn(reason, error)
+                    self.assertNotIn("核准沒有用掉", error)
+                    resolve.assert_not_called()
+                self.assert_unreserved("EXPIRED" if expiry == past else status, used)
 
     def test_snapshot_directories_checked_before_probe(self):
         self.prepare()
