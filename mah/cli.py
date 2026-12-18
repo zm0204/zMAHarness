@@ -18,8 +18,9 @@ from .ledger import (BRAND_NAME, DELEGATE_TEMPLATE, DISPATCH_SCOPE_FIELDS, EFFOR
                      READ_ONLY_TEMPLATES, RUN_ID, SHA256, SNAPSHOT_HEAD_FIELD, SUGGESTION_CARD_TITLE, TARGET_ID,
                      GrantLedger, LedgerError, TEMPLATE_TIMEOUTS, TEMPLATES, timestamp, utc_now, valid_id,
                      validate_trigger_evidence)
-from .preflight import preflight, require_unsandboxed_dispatch
+from .preflight import require_unsandboxed_dispatch
 from .run_manager import RECOVERABLE_STATES, RunManager, check_write_task
+from .service import api
 from .verifier import VerificationEvidence, Verifier
 
 CARD_KEYS = {
@@ -506,13 +507,11 @@ def main(argv=None):
     args = parser().parse_args(argv)
     try:
         if args.group == "preflight":
-            report = preflight(args.repo, args.adapter, args.config, args.model)
+            report = api.preflight(args.repo, args.adapter, args.config, args.model)
             output(report)
             return 0 if report["ok"] else 30
         if args.group == "route":
-            from .route import route
-
-            report = route(
+            report = api.route(
                 args.repo, task=args.task, level=args.level, mode=args.mode, controller=args.controller,
                 config_path=args.config, override=args.override, effort=args.effort,
                 card_effort=args.card_effort, adapter=args.adapter, refresh=args.refresh, verbose=args.verbose,
@@ -556,9 +555,7 @@ def main(argv=None):
                            apply=args.apply))
             return 0
         if args.group == "models":
-            from .model_detect import models_report
-
-            output(models_report(config, refresh=args.refresh, include_all=args.include_all))
+            output(api.models(config, refresh=args.refresh, include_all=args.include_all))
             return 0
         if args.group == "audit":
             from .audit import audit_run, format_audit
