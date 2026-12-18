@@ -131,6 +131,8 @@ T4 與 T5 可用 `mah route --task delegate_implement --mode worktree` 檢查具
 
 每張實作卡都須取得該卡的使用者同意才可發出單一 Grant。T5 指定模型、呼叫 Skill、沉默或上次同意，都不算這次的核准。使用者不同意時，零 Grant、零啟動，由主控繼續同一項工作，不再詢問。
 
+派工與驗收步驟見 [委派實作派工](references/dispatch.md#委派實作派工)。
+
 ## 輕量主控
 
 只有自然觸發 T1、T2 或 T5 時，才直接讀取 `%LOCALAPPDATA%\zMAHarness\harness.local.toml` 的

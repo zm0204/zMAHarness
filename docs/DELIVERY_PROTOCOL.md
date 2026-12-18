@@ -156,9 +156,10 @@ mah card show $cardId --json
 寫入動作接受 `create`、`modify`、`delete`。未指定的交付上限使用預設值。
 可另用 `snapshot_limits` 調低快照的 `max_files`、`max_bytes`、
 `max_file_bytes`，檢查模組格式與部署根沿用上節。若任務文字需要預先填入 Run ID，
-用 `--run-id` 指定，否則讀取輸入檔的 `delivery_scope.snapshot.run_id`。
-取得使用者同意後，主控用 `card show --json` 的 `content_sha256` 走
-`mah grant approve`，再用卡片的 Run ID、工作目錄及原始任務檔執行 `mah dispatch`。
+出卡時用 `mah delegate prepare --run-id` 指定。取得使用者同意後，主控用
+`card show --json` 的 `content_sha256` 走 `mah grant approve`，再用卡片的工作目錄及
+原始任務檔執行 `mah dispatch`。省略 `--run-id` 會自動帶入卡片綁定的
+`delivery_scope.snapshot.run_id`。若指定不同的 ID，派工會在預留前拒絕，核准仍可使用。
 
 審查並匯出已通過閘門的 patch 後，把封存的 `base` 逐位元組複製到一個全新的
 獨立驗收目錄。檢查與套用都指定 `-c core.autocrlf=false`，避免 Git 轉換換行。
