@@ -436,7 +436,16 @@ def dispatch_run(manager, config, args):
     # Historical smoke commands still require a bundle; ordinary bundles need no switch.
     if args.bundle_smoke and bundle_manifest(task) is None:
         raise LedgerError(17, "--bundle-smoke 需要 Context-Bundle")
-    run_id = args.run_id or f"{policy_for(args.adapter).run_id_prefix}-{uuid4().hex}"
+    run_id = args.run_id
+    if run_id is None and args.template == DELEGATE_TEMPLATE:
+        try:
+            run_id = json.loads(grant["dispatch_scope_json"])["delivery_scope"]["snapshot"]["run_id"]
+        except (KeyError, TypeError, ValueError):
+            run_id = None
+        if not valid_id(RUN_ID, run_id):
+            raise LedgerError(10, "核准缺少有效的快照 Run ID，這次核准沒有用掉，請重新出卡")
+    elif not run_id:
+        run_id = f"{policy_for(args.adapter).run_id_prefix}-{uuid4().hex}"
     return manager.dispatch(
         adapter, grant_id=args.grant, run_id=run_id, repo_root=grant["repo_root"],
         template=args.template, model=args.model, effort=args.effort, task=task,

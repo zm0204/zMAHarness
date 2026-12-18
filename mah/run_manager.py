@@ -337,15 +337,18 @@ class RunManager:
 
     def _dispatch_write(self, adapter, grant_id, run_id, repo_root, model, effort, task,
                         workspace, worktree_root, timeout_s):
-        from .delivery_service import DeliveryService
+        from .delivery_service import DeliveryService, checked_snapshot
 
         grant = self.ledger.get_grant(grant_id)
+        if grant is not None and grant["status"] == "EXHAUSTED":
+            raise LedgerError(11, "Grant 已用完，請重新出卡")
         scope = json.loads(grant["dispatch_scope_json"] or "{}") if grant is not None else {}
         delivery_scope = scope.get("delivery_scope", {})
         if delivery_scope.get("workspace_format") != "directory-v1":
             raise LedgerError(10, "缺少 directory-v1 實作快照授權")
         if delivery_scope.get("profile") != "claude-write-v1":
             raise LedgerError(10, "授權必須使用 claude-write-v1 設定，請重新出卡")
+        checked_snapshot(delivery_scope, run_id, self.root, path_identity(workspace), before_dispatch=True)
         timeout_s = scope["timeout_seconds"] if timeout_s is None else timeout_s
         if type(timeout_s) is not int or not 1 <= timeout_s <= TEMPLATE_TIMEOUTS["delegate-implement"]:
             raise LedgerError(2, "Worker timeout exceeds template limits")

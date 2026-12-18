@@ -144,6 +144,24 @@ def _launch_observer(staging, binding):
     return observe, record['launchers']
 
 
+def checked_snapshot(scope, run_id, runs_root, workspace_path, *, before_dispatch=False):
+    code = 10 if before_dispatch else 20
+    try:
+        snapshot = dw.SnapshotBinding(**{
+            k: Path(v) if k in {'repo', 'worktree_root', 'runs_root'} else v
+            for k, v in scope['snapshot'].items()
+        })
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise LedgerError(code, '缺少有效的快照綁定，請重新出卡') from exc
+    if snapshot.run_id != run_id:
+        reason = 'Run ID 和卡片綁定的不同，這次核准沒有用掉。請改用卡片的 Run ID 或不要帶 --run-id。'
+    elif snapshot.runs_root != runs_root or path_identity(snapshot.workspace) != workspace_path:
+        reason = 'Run 儲存目錄或工作目錄與卡片不符，這次核准沒有用掉。請使用出卡時的目錄。'
+    else:
+        return snapshot
+    raise LedgerError(code, reason if before_dispatch else '快照與 Run 不符')
+
+
 def snapshot_scope(snapshot, policy, acceptance_plan, *, profile='offline-fake-v1', cli_version=None,
                    limits=None):
     receipt = dw.check_snapshot(snapshot)
@@ -207,11 +225,7 @@ class DeliveryService:
         _require(sha256(card['content_json'].encode()).hexdigest() == card['content_sha256']
                  and validator.decode_json(grant['dispatch_scope_json'].encode())['delivery_scope'] == scope,
                  '卡片或交付政策已變動，必須重新出卡')
-        binding = scope['snapshot']
-        snapshot = dw.SnapshotBinding(**{k: Path(v) if k in {'repo', 'worktree_root', 'runs_root'} else v
-                                         for k, v in binding.items()})
-        _require(snapshot.run_id == run_id and snapshot.runs_root == self.manager.root
-                 and path_identity(snapshot.workspace) == run['workspace_path'], '快照與 Run 不符')
+        snapshot = checked_snapshot(scope, run_id, self.manager.root, run['workspace_path'])
         return dict(run), scope, snapshot, card['content_sha256']
 
     def history(self, delivery_id):
