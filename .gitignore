@@ -27,6 +27,8 @@
 !/mah/
 !/mah/db.py
 !/mah/delivery_ledger.py
+!/mah/joint_ledger.py
+!/tests/v2/test_joint_ledger.py
 !/tests/v2/test_delivery_ledger.py
 !/mah/ledger.py
 !/tests/
