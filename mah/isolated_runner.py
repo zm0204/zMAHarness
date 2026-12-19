@@ -1,0 +1,366 @@
+"""Controller-only development tests for a directory-v1 snapshot.
+
+Construct IsolatedRunner before dispatch from the approved SnapshotBinding,
+acceptance_plan, all independent spec paths (kept outside the snapshot), and
+explicit development inputs. Call probe() before dispatch. If scope_safe is
+false, exclude the conflicting paths before allowing even restricted edits.
+Expose only run(id) for an isolated session, never Docker or an acceptance API.
+Each run creates and verifies a fresh container, regardless of prior probes.
+
+Trust the local Docker installation/daemon and a controller-pinned local Linux
+image ID with /usr/local/bin/python3, the standard library and no extra ENV,
+volumes or hooks. Require cgroup v2. The controller owns the run directory
+and must serialize snapshot edits with staging. No source checkout, control
+files, Docker configuration or acceptance plan is mounted. Development exit
+codes are untrusted observations and never satisfy delivery verification.
+"""
+from dataclasses import dataclass
+from hashlib import sha256
+import os
+from pathlib import Path, PurePosixPath
+import re
+import subprocess
+from tempfile import TemporaryDirectory
+import unicodedata
+from uuid import uuid4
+
+from . import delegate_workspace as dw
+from .delivery_protocol.validator import decode_json
+
+
+RESTRICTED = "僅受限實作與討論"
+ISOLATED = "已核驗隔離自測"
+_DOCKER = Path("C:/Program Files/Docker/Docker/resources/bin/docker.exe" if os.name == "nt" else "/usr/bin/docker")
+_ENDPOINT = "npipe:////./pipe/docker_engine" if os.name == "nt" else "unix:///var/run/docker.sock"
+_PYTHON = "/usr/local/bin/python3"
+_ENV = ("PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp", "LANG=C.UTF-8")
+_TMPFS = "rw,noexec,nosuid,nodev,size=32m,mode=1777"
+_USER = "65534:65534"
+_TIMEOUT = 60
+_LIFETIME = 90
+# PID 1 also ends the container if the controller or Docker client disappears.
+_WATCHDOG = ("-I", "-S", "-B", "-c", f"import time; time.sleep({_LIFETIME})")
+
+
+@dataclass(frozen=True)
+class DevelopmentTest:
+    test_id: str
+    path: str
+    platform: str = "linux"
+
+
+class _Blocked(ValueError):
+    pass
+
+
+def _require(condition, reason):
+    if not condition:
+        raise _Blocked(reason)
+
+
+def _digest(value):
+    return sha256(dw.canonical(value)).hexdigest()
+
+
+def _overlap(left, right):
+    def key(path):
+        return PurePosixPath(unicodedata.normalize("NFC", path).casefold())
+    a, b = key(left), key(right)
+    return a.is_relative_to(b) or b.is_relative_to(a)
+
+
+def _scope(snapshot, protected):
+    receipt, _, base = dw._load(snapshot)
+    allowed = set(receipt["read_scope"]) | receipt["write_scope"].keys()
+    for path in protected:
+        dw._path(path)
+        _require(not any(_overlap(path, name) for name in allowed), "acceptance_in_scope")
+    return receipt, base, allowed
+
+
+def _stage(snapshot, receipt, base, inputs, work):
+    # Materialize regular files afresh. Never bind a mutable Worker directory,
+    # its parents, unlisted siblings or metadata (including named streams).
+    limits = dw._limits(receipt["limits"])
+    work.mkdir()
+    hashes = {}
+    size = 0
+    for path in inputs:
+        _require(not dw._denied(path) and not set(path.casefold().split("/")).intersection(
+            {".docker", ".kube", ".azure", ".config", ".gitconfig", ".curlrc"}), "private_input")
+        raw = dw._read(snapshot.workspace, path, limits.max_file_bytes, check_streams=True)
+        _require(raw is not None, "input_missing")
+        size += len(raw)
+        _require(size <= limits.max_bytes and len(hashes) < limits.max_files, "input_budget")
+        if dw._entry(raw) != base["files"].get(path):
+            _require(receipt["write_scope"].get(path) in ("create", "modify"), "input_changed_outside_scope")
+        target = work / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        for parent in target.relative_to(work).parents:
+            (work / parent).chmod(0o755)
+        target.write_bytes(raw)
+        target.chmod(0o644)
+        hashes[path] = sha256(raw).hexdigest()
+    return _digest(hashes)
+
+
+def _create(name, work, image):
+    _require(not any(c in str(work) for c in ',\"\r\n\0'), "unsafe_mount_path")
+    return [
+        "create", "--name", name, "--pull=never", "--network=none", "--ipc=none",
+        "--cgroupns=private", "--read-only", "--user", _USER, "--cap-drop=ALL",
+        "--security-opt=no-new-privileges=true", "--no-healthcheck", "--log-driver=none", "--restart=no",
+        "--cpus=1", "--memory=256m", "--memory-swap=256m", "--pids-limit=64",
+        "--hostname=self-test", "--workdir=/", "--tmpfs=/tmp:" + _TMPFS,
+        "--mount", f"type=bind,src={work},dst=/work,readonly,bind-recursive=disabled",
+        *("--env=" + value for value in _ENV), "--entrypoint", _PYTHON, image, *_WATCHDOG,
+    ]
+
+
+def _inspect(raw, container, image, work):
+    """Validate the daemon's response independently of the requested flags."""
+    item, = decode_json(raw)
+    config, host = item["Config"], item["HostConfig"]
+    _require(item["Id"] == container and item["Image"] == image and item["Platform"] == "linux"
+             and item["State"]["Status"] == "created", "container_mismatch")
+    _require(config["Entrypoint"] == [_PYTHON] and config["Cmd"] == list(_WATCHDOG)
+             and config["WorkingDir"] == "/" and config["Hostname"] == "self-test"
+             and config["Healthcheck"]["Test"] == ["NONE"] and config["Volumes"] in (None, {}), "image_config")
+    _require(sorted(config["Env"]) == sorted(_ENV), "container_environment")
+    _require(host["NetworkMode"] == "none" and host["PortBindings"] in (None, {})
+             and host["PublishAllPorts"] is False, "network")
+    _require(config["User"] == _USER and host["Privileged"] is False
+             and host["CapDrop"] == ["ALL"] and host["SecurityOpt"] == ["no-new-privileges=true"]
+             and all(host[k] in (None, []) for k in ("Devices", "DeviceRequests", "GroupAdd", "CapAdd"))
+             and host["PidMode"] in ("", "private") and host["IpcMode"] == "none"
+             and host["CgroupnsMode"] == "private" and host["UsernsMode"] in ("", "private")
+             and host["UTSMode"] in ("", "private"), "privileges")
+    _require(host["ReadonlyRootfs"] is True and host["Tmpfs"] == {"/tmp": _TMPFS}
+             and host["Binds"] in (None, []) and host["VolumesFrom"] in (None, []), "filesystem")
+    binding, = host["Mounts"]
+    _require(binding["Type"] == "bind" and binding["Source"] == str(work)
+             and binding["Target"] == "/work" and binding["ReadOnly"] is True
+             and binding["BindOptions"]["NonRecursive"] is True, "mount_policy")
+    mount, = item["Mounts"]
+    _require(mount["Type"] == "bind" and mount["Source"] == str(work)
+             and mount["Destination"] == "/work" and mount["RW"] is False
+             and mount["Propagation"] == "rprivate", "mount")
+    _require(host["Memory"] == host["MemorySwap"] == 268435456 and host["NanoCpus"] == 1000000000
+             and host["PidsLimit"] == 64 and host["LogConfig"]["Type"] == "none"
+             and host["RestartPolicy"]["Name"] == "no", "limits")
+
+
+# Only trusted stdlib code runs before the gate. Isolated Python, no site,
+# cwd /, no project imports. Observe effective limits, not just CLI options.
+_PROBE = r"""
+import hashlib, json, os, pathlib, socket, sys
+def read(path):
+    return pathlib.Path(path).read_text().strip()
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+def readonly(path):
+    return bool(os.statvfs(path).f_flag & os.ST_RDONLY)
+status = dict(line.split(":", 1) for line in read("/proc/self/status").splitlines())
+cg = "/sys/fs/cgroup/"
+files = {str(p.relative_to("/work")): digest(p.read_bytes())
+         for p in pathlib.Path("/work").rglob("*") if p.is_file()}
+mounts = [line.split()[4] for line in read("/proc/self/mountinfo").splitlines()]
+print(json.dumps(dict(
+    challenge=sys.argv[1], platform=sys.platform,
+    inputs_sha256=digest(json.dumps(files, ensure_ascii=False, sort_keys=True,
+                                   separators=(",", ":")).encode()),
+    environment=os.environ == {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp",
+                               "LANG": "C.UTF-8", "HOSTNAME": "self-test"},
+    interfaces=sorted(name for _, name in socket.if_nameindex()),
+    uid=os.geteuid(), gid=os.getegid(), groups=sorted(set(os.getgroups()) - {65534}),
+    no_new_privs=int(status["NoNewPrivs"]), seccomp=int(status["Seccomp"]),
+    no_caps=all(int(status[k], 16) == 0 for k in ("CapEff","CapPrm","CapInh","CapBnd","CapAmb")),
+    root_ro=readonly("/"), work_ro=readonly("/work"),
+    work_mounts=[p for p in mounts if p == "/work" or p.startswith("/work/")],
+    memory=int(read(cg+"memory.max")), swap=int(read(cg+"memory.swap.max")),
+    pids=int(read(cg+"pids.max")), cpu=read(cg+"cpu.max").split(),
+)))
+"""
+
+
+def _verify_probe(raw, challenge, inputs):
+    expected = dict(challenge=challenge, platform="linux", inputs_sha256=inputs,
+                    environment=True, interfaces=["lo"], uid=65534, gid=65534, groups=[],
+                    no_new_privs=1, seccomp=2, no_caps=True, root_ro=True, work_ro=True,
+                    work_mounts=["/work"], memory=268435456, swap=0, pids=64, cpu=["100000", "100000"])
+    observed = decode_json(raw)
+    _require(dw.canonical(observed) == dw.canonical(expected), "runtime_mismatch")
+    return observed
+
+
+# A single development test file. No Worker-supplied interpreter or options.
+_TEST = r"""
+import os, sys, unittest
+sys.path.insert(0, "/work")
+folder, filename = os.path.split(sys.argv[1])
+suite = unittest.defaultTestLoader.discover(folder, pattern=filename)
+result = unittest.TextTestRunner().run(suite)
+# Keep a normal assertion failure distinct from a Docker CLI error.
+if not result.wasSuccessful():
+    sys.exit(10)
+if not result.testsRun or result.skipped:
+    sys.exit(5)
+"""
+
+
+class _Docker:
+    """A local-only CLI with a fresh empty config and no inherited environment."""
+
+    def __init__(self, root, snapshot):
+        executable = _DOCKER.resolve()
+        _require(not any(executable.is_relative_to(p.resolve())
+                         for p in (snapshot.repo, snapshot.worktree_root, snapshot.runs_root)),
+                 "unsafe_backend")
+        self.root = root
+        self.prefix = [str(executable), "--host", _ENDPOINT, "--config", str(root / "config")]
+        (root / "config").mkdir()
+        self.env = {"HOME": str(root)}
+        if os.name == "nt":
+            self.env.update(SystemRoot=os.environ["SystemRoot"], USERPROFILE=str(root))
+
+    def call(self, args, *, test=False):
+        try:
+            result = subprocess.run(
+                self.prefix + args, cwd=self.root, env=self.env, shell=False,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL if test else subprocess.PIPE,
+                stderr=subprocess.DEVNULL, timeout=_TIMEOUT if test else 10,
+            )
+        except FileNotFoundError:
+            raise _Blocked("backend_missing") from None
+        except subprocess.TimeoutExpired:
+            raise _Blocked("test_timeout" if test else "backend_timeout") from None
+        except OSError:
+            raise _Blocked("backend_unavailable") from None
+        if test:
+            return result.returncode
+        reason = {"version": "backend_unavailable", "exec": "probe_failed"}.get(args[0], args[0] + "_failed")
+        _require(result.returncode == 0, reason)
+        _require(len(result.stdout) <= 128 * 1024, "oversize_evidence")
+        return result.stdout
+
+    def execute(self, image, inputs, test, report):
+        _require(self.call(["version", "--format", "{{.Server.Os}}"]).strip() == b"linux", "backend_platform")
+        work = self.root / "work"
+        name = "mah-test-" + uuid4().hex
+        create = _create(name, work, image)
+        container = None
+        try:
+            identity = self.call(create).strip().decode("ascii")
+            _require(re.fullmatch("[0-9a-f]{64}", identity), "invalid_container_id")
+            container = identity
+            inspected = self.call(["inspect", "--type=container", container])
+            _inspect(inspected, container, image, work)
+            self.call(["start", container])
+            challenge = uuid4().hex
+            live = self.call(["exec", container, _PYTHON, "-I", "-S", "-B", "-c", _PROBE, challenge])
+            observed = _verify_probe(live, challenge, inputs)
+            report["evidence"] = dict(
+                backend="docker", container_id=container, image_id=image, runtime=observed,
+                create_sha256=_digest(create), inspect_sha256=sha256(inspected).hexdigest(),
+                probe_sha256=sha256(_PROBE.encode()).hexdigest(), mount="single_readonly_copy",
+                network="none", timeout_seconds=_TIMEOUT, watchdog_seconds=_LIFETIME,
+            )
+            if test is None:
+                report["status"] = "ready"
+                return
+            args = ["exec", "--workdir=/work", container, _PYTHON, "-I", "-S", "-B",
+                    "-c", _TEST, "/work/" + test.path]
+            report["evidence"]["test_argv_sha256"] = _digest(args)
+            report["status"] = "unknown"
+            code = self.call(args, test=True)
+            _require(code in (0, 10, 5), "test_execution_unknown")
+            report.update(status={0: "passed", 10: "failed", 5: "incomplete"}[code],
+                          exit_code=code, platform="linux")
+        finally:
+            # A lost create response can leave a container behind. Never interpolate
+            # malformed daemon output into a cleanup command.
+            try:
+                self.call(["rm", "--force", "--volumes", container or name])
+                report["cleanup"] = "removed"
+            except _Blocked:
+                report["cleanup"] = "unconfirmed"
+
+
+class IsolatedRunner:
+    """Controller-held policy. Pass shared dependencies in inputs.
+
+    Keep all independent specifications out of read/write scope. Supply their
+    repo-relative paths in acceptance_paths, including any planned creations.
+    Only the selected development test is staged alongside its dependencies.
+    """
+
+    def __init__(self, snapshot, *, acceptance_plan, acceptance_paths, inputs, tests, image_id=None):
+        self._snapshot = snapshot
+        if isinstance(acceptance_paths, str) or isinstance(inputs, str):
+            raise ValueError("Expected sequences of file paths")
+        self._inputs = tuple(inputs)
+        self._protected = tuple(acceptance_paths)
+        self._tests = tuple(tests)
+        self._image = image_id
+        self._acceptance = acceptance_plan
+        self._frozen = _digest(acceptance_plan)
+
+    def probe(self):
+        return self._attempt(None)
+
+    def run(self, test_id):
+        return self._attempt(test_id, requested=True)
+
+    def _attempt(self, test_id, requested=False):
+        report = dict(purpose="development", mode=RESTRICTED, status="not_run", reason=None, scope_safe=False,
+                      acceptance="not_run", acceptance_plan_sha256=self._frozen,
+                      platform=None, uncovered_platforms=["linux", "windows"],
+                      cleanup="not_needed", evidence=None)
+        try:
+            _require(_digest(self._acceptance) == self._frozen, "acceptance_changed")
+            reserved = {entry["test_id"] for entry in self._acceptance}
+            receipt, base, allowed = _scope(self._snapshot, self._protected)
+            report["scope_safe"] = True
+            report["snapshot_sha256"] = self._snapshot.receipt_sha256
+            by_id = {}
+            for item in self._tests:
+                _require(isinstance(item, DevelopmentTest)
+                         and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", item.test_id)
+                         and item.test_id not in reserved and item.test_id not in by_id
+                         and item.platform in ("linux", "windows")
+                         and item.path not in self._inputs and dw._path(item.path).endswith(".py"),
+                         "invalid_test_policy")
+                by_id[item.test_id] = item
+            _require(by_id, "no_development_tests")
+            report["not_run"] = {key: "unsupported_platform" if item.platform != "linux" else "not_requested"
+                                 for key, item in by_id.items()}
+            test = None
+            if requested:
+                _require(type(test_id) is str and test_id in by_id, "unknown_development_test")
+                test = by_id[test_id]
+                report["test_id"] = test_id
+                _require(test.platform == "linux", "unsupported_platform")
+                report["not_run"][test_id] = "blocked"
+            _require(self._image and re.fullmatch("sha256:[0-9a-f]{64}", self._image), "pinned_image_required")
+            selected = (test.path,) if test else tuple(t.path for t in self._tests if t.platform == "linux")
+            _require(selected, "unsupported_platform")
+            paths = dw._paths(self._inputs + selected)
+            _require(set(paths) <= allowed, "input_outside_scope")
+            with TemporaryDirectory(dir=self._snapshot.control.parent) as folder:
+                root = dw._directory(folder)
+                inputs = _stage(self._snapshot, receipt, base, paths, root / "work")
+                _Docker(root, self._snapshot).execute(self._image, inputs, test, report)
+                _require(report["cleanup"] == "removed", "cleanup_unconfirmed")
+            report["mode"] = ISOLATED
+        except _Blocked as exc:
+            report["reason"] = str(exc)
+        except (ValueError, OSError, TypeError, KeyError, AttributeError, RuntimeError):
+            report["reason"] = "invalid_snapshot_or_evidence"
+        if report["mode"] == RESTRICTED and report["status"] == "ready":
+            report["status"] = "not_run"
+        if report["status"] == "unknown":
+            report["not_run"][test_id] = "execution_unconfirmed"
+        elif report["platform"] == "linux":
+            report["uncovered_platforms"] = ["windows"]
+            del report["not_run"][test_id]
+        return report

@@ -1,0 +1,386 @@
+"""Offline Docker transcript. Candidate bytes are inert and never imported."""
+from dataclasses import replace
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+from mah import delegate_workspace as dw
+from mah import isolated_runner as ir
+
+
+IMAGE = "sha256:" + "a" * 64
+CID = "b" * 64
+DEV = ir.DevelopmentTest("unit", "tests/test_dev.py")
+WIN = ir.DevelopmentTest("native", "tests/test_windows.py", "windows")
+ENV = ["PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8", "HOME=/tmp"]
+
+
+class Engine:
+    """Simulate a pinned local Linux image, independent of the CLI flags."""
+
+    def __init__(self):
+        self.calls = []
+        self.work = None
+        self.inspect = {
+            "Id": CID, "Image": IMAGE, "Platform": "linux", "State": {"Status": "created"},
+            "Config": dict(User="65534:65534", Hostname="self-test", WorkingDir="/",
+                           Entrypoint=["/usr/local/bin/python3"], Cmd=list(ir._WATCHDOG),
+                           Env=ENV.copy(), Healthcheck={"Test": ["NONE"]}, Volumes=None),
+            "HostConfig": dict(NetworkMode="none", PortBindings={}, PublishAllPorts=False,
+                               Privileged=False, CapAdd=None, CapDrop=["ALL"], Devices=[],
+                               DeviceRequests=None, GroupAdd=None, PidMode="", IpcMode="none",
+                               CgroupnsMode="private", UsernsMode="", UTSMode="",
+                               SecurityOpt=["no-new-privileges=true"], ReadonlyRootfs=True,
+                               Binds=None, VolumesFrom=None, Tmpfs={"/tmp": ir._TMPFS},
+                               Mounts=[dict(Type="bind", Target="/work", ReadOnly=True,
+                                            BindOptions={"NonRecursive": True})],
+                               Memory=268435456, MemorySwap=268435456, NanoCpus=1000000000,
+                               PidsLimit=64, LogConfig={"Type": "none"}, RestartPolicy={"Name": "no"}),
+            "Mounts": [dict(Type="bind", Destination="/work", RW=False, Propagation="rprivate")],
+        }
+        self.live = dict(platform="linux", environment=True, interfaces=["lo"], uid=65534, gid=65534,
+                         groups=[], no_new_privs=1, seccomp=2, no_caps=True, root_ro=True, work_ro=True,
+                         work_mounts=["/work"], memory=268435456, swap=0, pids=64, cpu=["100000", "100000"])
+        self.overrides = {}
+        self.faults = {}
+
+    @property
+    def steps(self):
+        return [step for step, _, _ in self.calls]
+
+    def __call__(self, argv, **kwargs):
+        args = argv[5:]
+        step = args[0]
+        if step == "exec":
+            step = "probe" if ir._PROBE in args else "test"
+        self.calls.append((step, argv, kwargs))
+        result = self.faults.get(step, 0)
+        if isinstance(result, Exception):
+            raise result
+        if step == "version":
+            raw = b"linux\n"
+        elif step == "create":
+            self.work = kwargs["cwd"] / "work"
+            self.files = {p.relative_to(self.work).as_posix(): p.read_bytes()
+                          for p in self.work.rglob("*") if p.is_file()}
+            self.inspect["Mounts"][0].setdefault("Source", str(self.work))
+            for mount in self.inspect["HostConfig"]["Mounts"]:
+                mount.setdefault("Source", str(self.work))
+            raw = CID.encode() + b"\n"
+        elif step == "inspect":
+            raw = json.dumps([self.inspect]).encode()
+        elif step == "probe":
+            compile(args[-2], "<probe>", "exec")
+            hashes = {path: sha256(data).hexdigest() for path, data in self.files.items()}
+            live = dict(challenge=args[-1], inputs_sha256=sha256(dw.canonical(hashes)).hexdigest())
+            raw = dw.canonical(live | self.live)
+        elif step == "test":
+            compile(args[-2], "<test driver>", "exec")
+            raw = b""
+        elif step in ("start", "rm"):
+            raw = b""
+        else:
+            raise AssertionError(f"Unexpected command {step}")
+        return subprocess.CompletedProcess(argv, result, self.overrides.get(step, raw), b"private diagnostic")
+
+
+class IsolatedRunnerTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.repo = self.root / "source"
+        self.repo.mkdir()
+        self.workers = self.root / "worker"
+        self.runs = self.root / "control with spaces"
+        self.blobs = {"src.py": b"base", DEV.path: b"development", WIN.path: b"windows", "other": b"more"}
+        source = ({"excluded": []}, self.blobs, {path: "100644" for path in self.blobs})
+        writes = [{"path": "src.py", "action": "modify"}, {"path": "new.py", "action": "create"}]
+        with patch.object(dw, "_git", return_value=str(self.repo).encode()), patch.object(dw, "_source", return_value=source):
+            self.snapshot = dw.prepare_snapshot(self.repo, "run-" + uuid4().hex, list(self.blobs), writes,
+                                                worktree_root=self.workers, runs_root=self.runs)
+        self.acceptance = [dict(test_id="independent", argv=["private-check"], cwd_relative=".",
+                                environment_policy_sha256="d" * 64)]
+        self.policy = dict(acceptance_plan=self.acceptance, acceptance_paths=["checks/spec.py"],
+                           inputs=["src.py"], tests=[DEV, WIN], image_id=IMAGE)
+        self.engine = Engine()
+        self.call = self.enterContext(patch("subprocess.run", side_effect=self.engine))
+        self.enterContext(patch("subprocess.Popen", side_effect=AssertionError("unexpected host process")))
+
+    def runner(self, **changes):
+        return ir.IsolatedRunner(self.snapshot, **(self.policy | changes))
+
+    def blocked(self, report, reason=None):
+        self.assertEqual(report["mode"], "僅受限實作與討論")
+        self.assertTrue(report["reason"])
+        if reason:
+            self.assertEqual(report["reason"], reason)
+        self.assertEqual(report["acceptance"], "not_run")
+        self.assertNotIn("test", self.engine.steps)
+        self.assertNotIn("private", json.dumps(report))
+
+    def reset_engine(self):
+        self.engine = Engine()
+        self.call.side_effect = self.engine
+
+    def test_only_staged_copy_exact_flags_clean_process_and_no_acceptance(self):
+        (self.snapshot.workspace / "src.py").write_bytes(b"candidate")
+        (self.snapshot.workspace / ".env").write_bytes(b"not-an-input")
+        with patch.dict(os.environ, {"DOCKER_HOST": "tcp://invalid", "DOCKER_CONFIG": "private",
+                                    "HTTP_PROXY": "private", "OPENAI_API_KEY": "private", "OTHER": "private"}):
+            report = self.runner().run("unit")
+        self.assertEqual(report["mode"], ir.ISOLATED)
+        self.assertIs(report["scope_safe"], True)
+        self.assertEqual(report["snapshot_sha256"], self.snapshot.receipt_sha256)
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["acceptance"], "not_run")
+        self.assertEqual(report["acceptance_plan_sha256"], sha256(dw.canonical(self.acceptance)).hexdigest())
+        self.assertEqual(report["not_run"], {"native": "unsupported_platform"})
+        self.assertEqual(report["uncovered_platforms"], ["windows"])
+        self.assertEqual(report["evidence"]["runtime"]["interfaces"], ["lo"])
+        self.assertEqual(report["evidence"]["image_id"], IMAGE)
+        self.assertEqual(report["cleanup"], "removed")
+        self.assertEqual(self.engine.steps, ["version", "create", "inspect", "start", "probe", "test", "rm"])
+        self.assertEqual(self.engine.files, {"src.py": b"candidate", DEV.path: b"development"})
+        self.assertFalse(self.engine.work.exists())
+        for step, argv, kw in self.engine.calls:
+            self.assertTrue(Path(argv[0]).is_absolute())
+            self.assertEqual(Path(argv[0]).name, "docker.exe" if os.name == "nt" else "docker")
+            self.assertEqual(argv[1:5], ["--host", ir._ENDPOINT, "--config", str(kw["cwd"] / "config")])
+            self.assertFalse(kw["shell"])
+            self.assertEqual(kw["stdin"], subprocess.DEVNULL)
+            self.assertEqual(kw["stderr"], subprocess.DEVNULL)
+            self.assertEqual(kw["timeout"], 60 if step == "test" else 10)
+            self.assertEqual(set(kw["env"]), {"HOME", "USERPROFILE", "SystemRoot"} if os.name == "nt" else {"HOME"})
+            self.assertNotIn("private-check", argv)
+            self.assertNotIn("tcp://", str(argv))
+            self.assertNotIn(str(self.snapshot.workspace), str(argv))
+            self.assertNotIn(str(self.repo), str(argv))
+        create = self.engine.calls[1][1][5:]
+        for flag in ("--pull=never", "--read-only", "--network=none", "--no-healthcheck", "--cap-drop=ALL",
+                     "--security-opt=no-new-privileges=true", "--cpus=1", "--memory=256m", "--memory-swap=256m",
+                     "--pids-limit=64", "--log-driver=none", "--ipc=none", "--cgroupns=private"):
+            self.assertIn(flag, create)
+        self.assertEqual(create[create.index("--user") + 1], "65534:65534")
+        self.assertEqual(create.count("--mount"), 1)
+        self.assertEqual(create[create.index("--mount") + 1],
+                         f"type=bind,src={self.engine.work},dst=/work,readonly,bind-recursive=disabled")
+        self.assertCountEqual([a[6:] for a in create if a.startswith("--env=")], ENV)
+        self.assertEqual(create[create.index(IMAGE) + 1:], list(ir._WATCHDOG))
+        self.assertNotIn(DEV.path, str(create))
+        self.assertEqual(self.engine.calls[2][1][5:], ["inspect", "--type=container", CID])
+        self.assertEqual(self.engine.calls[3][1][5:], ["start", CID])
+        self.assertEqual(self.engine.calls[4][1][5:], ["exec", CID, "/usr/local/bin/python3",
+                         "-I", "-S", "-B", "-c", ir._PROBE, report["evidence"]["runtime"]["challenge"]])
+        _, test, kw = self.engine.calls[-2]
+        self.assertEqual(test[5:], ["exec", "--workdir=/work", CID, "/usr/local/bin/python3",
+                                    "-I", "-S", "-B", "-c", ir._TEST, "/work/" + DEV.path])
+        self.assertEqual(kw["stdout"], subprocess.DEVNULL)
+        self.assertEqual(self.engine.calls[-1][1][5:], ["rm", "--force", "--volumes", CID])
+        self.assertNotIn("private", json.dumps(report))
+
+    def test_explicit_degradation_without_backend_does_not_relax_scope(self):
+        report = self.runner(image_id=None).probe()
+        self.blocked(report, "pinned_image_required")
+        self.assertIs(report["scope_safe"], True)
+        conflict = self.runner(image_id=None, acceptance_paths=["new.py"]).probe()
+        self.blocked(conflict, "acceptance_in_scope")
+        self.assertIs(conflict["scope_safe"], False)
+        self.call.assert_not_called()
+
+    def test_untrusted_backend_and_mount_option_injection_are_rejected(self):
+        with patch.object(ir, "_DOCKER", self.snapshot.workspace / "docker"):
+            self.blocked(self.runner().run("unit"), "unsafe_backend")
+        self.call.assert_not_called()
+        for path in ('work",dst=/', "work,readonly", "work\nextra"):
+            with self.assertRaisesRegex(ValueError, "unsafe_mount_path"):
+                ir._create("name", self.root / path, IMAGE)
+
+    def test_only_windows_tests_do_not_advertise_linux_readiness(self):
+        self.blocked(self.runner(tests=[WIN]).probe(), "unsupported_platform")
+        self.call.assert_not_called()
+
+    def test_named_creation_staged_without_touching_original(self):
+        (self.snapshot.workspace / "new.py").write_bytes(b"new")
+        report = self.runner(inputs=["src.py", "new.py"]).run("unit")
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(self.engine.files["new.py"], b"new")
+        self.assertEqual((self.snapshot.workspace / "new.py").read_bytes(), b"new")
+        self.assertFalse((self.repo / "new.py").exists())
+
+    def test_probe_does_not_cache_or_authorize_and_replay_is_rejected(self):
+        runner = self.runner()
+        capability = runner.probe()
+        self.assertEqual(capability["status"], "ready")
+        self.assertNotIn("test", self.engine.steps)
+        self.assertEqual(capability["uncovered_platforms"], ["linux", "windows"])
+        self.reset_engine()
+        self.engine.overrides["probe"] = dw.canonical(capability["evidence"]["runtime"])
+        self.blocked(runner.run("unit"), "runtime_mismatch")
+        self.assertEqual(self.engine.steps[-1], "rm")
+        self.reset_engine()
+        self.engine.faults["version"] = FileNotFoundError()
+        self.blocked(runner.run("unit"), "backend_missing")
+        self.assertEqual(self.engine.steps, ["version"])
+
+    def test_unavailable_or_wrong_backend_never_runs_a_host_test(self):
+        for failure, reason in [(1, "backend_unavailable"), (PermissionError(), "backend_unavailable"),
+                                (subprocess.TimeoutExpired("private", 1), "backend_timeout")]:
+            with self.subTest(reason=reason):
+                self.reset_engine()
+                self.engine.faults["version"] = failure
+                self.blocked(self.runner().run("unit"), reason)
+                self.assertEqual(self.engine.steps, ["version"])
+        self.reset_engine()
+        self.engine.overrides["version"] = b"windows"
+        self.blocked(self.runner().run("unit"), "backend_platform")
+        self.assertEqual(self.engine.steps, ["version"])
+
+    def test_only_pinned_images_and_named_development_tests(self):
+        for image in (None, "latest", "image:tag", "-v", "sha256:" + "A" * 64):
+            self.blocked(self.runner(image_id=image).run("unit"), "pinned_image_required")
+        for value in (None, [], "independent", "--privileged", "unit; whoami", "../src.py"):
+            self.blocked(self.runner().run(value), "unknown_development_test")
+        for cases in ([DEV, DEV], [replace(DEV, test_id="independent")], [replace(DEV, path="src.py")]):
+            self.blocked(self.runner(tests=cases).probe(), "invalid_test_policy")
+        self.blocked(self.runner(tests=[replace(DEV, path="../test.py")]).probe())
+        self.call.assert_not_called()
+
+    def test_windows_only_request_is_explicitly_uncovered(self):
+        result = self.runner().run("native")
+        self.blocked(result, "unsupported_platform")
+        self.assertEqual(result["not_run"]["native"], "unsupported_platform")
+        self.assertIn("windows", result["uncovered_platforms"])
+        self.call.assert_not_called()
+
+    def test_frozen_criteria_and_reserved_paths(self):
+        runner = self.runner()
+        self.acceptance[0]["argv"].append("changed")
+        self.blocked(runner.run("unit"), "acceptance_changed")
+        for path in ("SRC.py", "tests", "tests/TEST_DEV.py", "new.py"):
+            self.blocked(self.runner(acceptance_paths=[path]).probe(), "acceptance_in_scope")
+        self.call.assert_not_called()
+
+    def test_snapshot_receipt_drift_blocks_before_docker(self):
+        runner = self.runner()
+        (self.snapshot.control / "snapshot.receipt.json").write_bytes(b"{}")
+        self.blocked(runner.run("unit"))
+        self.call.assert_not_called()
+
+    def test_untrusted_or_unapproved_files_block_before_create(self):
+        for path in ("../secret", ".git/config", "other/new", "C:/data", "/tmp/data", "unknown"):
+            self.blocked(self.runner(inputs=[path]).run("unit"))
+        (self.snapshot.workspace / DEV.path).write_bytes(b"changed")
+        self.blocked(self.runner().run("unit"), "input_changed_outside_scope")
+        (self.snapshot.workspace / DEV.path).write_bytes(self.blobs[DEV.path])
+        (self.snapshot.workspace / "src.py").write_bytes(b'password = "synthetic-sample-value"')
+        self.blocked(self.runner().run("unit"))
+        (self.snapshot.workspace / "src.py").unlink()
+        self.blocked(self.runner().run("unit"), "input_missing")
+        self.call.assert_not_called()
+
+    def test_linked_file_rejected(self):
+        linked = self.snapshot.workspace / "src.py"
+        linked.unlink()
+        os.link(self.snapshot.workspace / "other", linked)
+        self.blocked(self.runner().run("unit"))
+        self.call.assert_not_called()
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlink")
+    def test_symlink_ancestor_rejected(self):
+        folder = self.snapshot.workspace / "tests"
+        folder.rename(self.root / "outside")
+        folder.symlink_to(self.root / "outside", target_is_directory=True)
+        self.blocked(self.runner().run("unit"))
+        self.call.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows named streams")
+    def test_windows_stream_rejected(self):
+        Path(str(self.snapshot.workspace / "src.py") + ":data").write_bytes(b"synthetic")
+        self.blocked(self.runner().run("unit"))
+        self.call.assert_not_called()
+
+    def test_static_mismatches_prevent_start(self):
+        changes = {
+            "HostConfig": dict(NetworkMode="host", PortBindings={"1": []}, PidMode="host", IpcMode="host",
+                               Privileged=True, CapAdd=["ALL"], CapDrop=[], SecurityOpt=[], Devices=[{}],
+                               DeviceRequests=[{}], ReadonlyRootfs=False, Binds=["/tmp:/tmp"], PidsLimit=0,
+                               Memory=0, MemorySwap=-1, NanoCpus=0, Tmpfs={}, Mounts=[{}, {}],
+                               RestartPolicy={"Name": "always"}),
+            "Config": dict(Env=ENV + ["TOKEN=private"], User="0", Entrypoint=["sh"], Cmd=["other"],
+                           Healthcheck={"Test": ["CMD", "sh"]}, Volumes={"/data": {}}),
+            "mount": dict(Source="/", Destination="/home", RW=True, Type="volume", Propagation="shared"),
+            "container": dict(Id="wrong", Image="tag", Mounts=[{}, {}], Platform="windows"),
+        }
+        for section, entries in changes.items():
+            for key, value in entries.items():
+                with self.subTest(section=section, key=key):
+                    self.reset_engine()
+                    item = self.engine.inspect
+                    target = item if section == "container" else item["Mounts"][0] if section == "mount" else item[section]
+                    target[key] = value
+                    self.blocked(self.runner().run("unit"))
+                    self.assertEqual(self.engine.steps, ["version", "create", "inspect", "rm"])
+
+    def test_live_mismatches_block_even_after_clean_inspect(self):
+        for key, value in dict(platform="win32", environment=1, uid=0, gid=0, groups=[0],
+                               no_new_privs=0, seccomp=0, no_caps=False, work_ro=False, root_ro=False,
+                               interfaces=["lo", "eth0"], work_mounts=["/work", "/work/extra"],
+                               inputs_sha256="wrong", challenge="stale", cpu=["max", "100000"],
+                               pids=128, memory=0, swap=1, extra="private").items():
+            with self.subTest(key=key):
+                self.reset_engine()
+                self.engine.live[key] = value
+                self.blocked(self.runner().run("unit"), "runtime_mismatch")
+                self.assertEqual(self.engine.steps[-2:], ["probe", "rm"])
+
+    def test_malformed_evidence_and_partial_failure_cleanup(self):
+        for step, raw in [("create", b"--privileged"), ("inspect", b"[{}]"), ("inspect", b"invalid"),
+                          ("probe", b'{"uid":0,"uid":65534}'), ("probe", b"\xff"), ("probe", b"x" * 131073)]:
+            with self.subTest(step=step):
+                self.reset_engine()
+                self.engine.overrides[step] = raw
+                self.blocked(self.runner().run("unit"))
+                self.assertEqual(self.engine.steps[-1], "rm")
+                self.assertNotIn("--privileged", self.engine.calls[-1][1])
+        for step in ("create", "inspect", "start", "probe"):
+            with self.subTest(step=step):
+                self.reset_engine()
+                self.engine.faults[step] = 1
+                self.blocked(self.runner().run("unit"), step + "_failed")
+                self.assertEqual(self.engine.steps[-1], "rm")
+
+    def test_fail_incomplete_timeout_and_cleanup_failure_never_retry(self):
+        for failure, status, reason in [
+            (10, "failed", None), (5, "incomplete", None), (1, "unknown", "test_execution_unknown"),
+            (subprocess.TimeoutExpired("private", 60), "unknown", "test_timeout"),
+        ]:
+            with self.subTest(status=status):
+                self.reset_engine()
+                self.engine.faults["test"] = failure
+                report = self.runner().run("unit")
+                self.assertEqual(report["status"], status)
+                self.assertEqual(report["reason"], reason)
+                self.assertEqual(report["mode"], ir.RESTRICTED if reason else ir.ISOLATED)
+                self.assertEqual(report["acceptance"], "not_run")
+                self.assertEqual(self.engine.steps[-2:], ["test", "rm"])
+                self.assertEqual(self.engine.steps.count("test"), 1)
+        self.reset_engine()
+        self.engine.faults["rm"] = 1
+        report = self.runner().run("unit")
+        self.assertEqual(report["mode"], ir.RESTRICTED)
+        self.assertEqual(report["cleanup"], "unconfirmed")
+        self.assertEqual(report["reason"], "cleanup_unconfirmed")
+        self.assertEqual(self.engine.steps.count("test"), 1)
+
+    def test_lost_create_response_preserves_primary_fault_and_cleanup_uncertainty(self):
+        self.engine.faults.update(create=subprocess.TimeoutExpired("private", 10), rm=1)
+        report = self.runner().probe()
+        self.blocked(report, "backend_timeout")
+        self.assertEqual(report["cleanup"], "unconfirmed")
+        self.assertEqual(self.engine.steps, ["version", "create", "rm"])
+        self.assertEqual(self.engine.calls[-1][1][-1], self.engine.calls[1][1][7])
