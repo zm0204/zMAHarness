@@ -1,0 +1,243 @@
+"""Portable, summary-only controller handoffs. All inputs are plain JSON values.
+
+build_handoff_packet returns (canonical UTF-8 bytes, SHA-256 hex). Persist the
+digest separately in a trusted journal. Never take the expected digest from
+the same untrusted transport as the bytes. Array order is significant.
+
+Use public aliases, exact repository-relative file names and short, curated
+summaries. The allowlist and leak checks reject suspect material, but cannot
+establish that arbitrary prose has been cleared for sharing. Never pass raw
+logs, conversations, environment data or provider responses to this API.
+
+Times are UTC Unix seconds except metrics ending in _ms. Money is integer
+millionths of USD. Null means unknown, [] means known empty. All keys are
+required. Each worker's evidence is an index of external receipt hashes.
+A meter receipt attests the reported counters, a separate cost receipt
+attests the amount (including an explicitly measured zero).
+"""
+from hashlib import sha256
+import json
+import re
+import unicodedata
+
+
+class HandoffError(ValueError):
+    """Invalid handoff data. Messages must never quote input values."""
+
+
+MAX_BYTES = 1_048_576
+MAX_ITEMS = 256
+RUN_STATES = frozenset({
+    "RESERVED", "PREPARED", "LAUNCHING", "RUNNING", "COLLECTING",
+    "SUBMISSION_UNKNOWN", "TIMED_OUT", "DELIVERED", "SUCCEEDED",
+    "FAILED", "FAILED_PRE_SUBMIT", "CANCELLED", "ABANDONED",
+})
+DELIVERY_STATES = frozenset({
+    "none", "pending", "blocked", "ready", "verified", "accepted",
+    "integrated", "rejected", "stale", "discarded", "invalid",
+})
+GRANT_STATES = frozenset({"ACTIVE", "EXPIRED", "CLOSED", "REVOKED", "SUPERSEDED", "EXHAUSTED"})
+IDENTITY = ("participant", "run_id", "model", "grant_id", "template")
+OBSERVATION = (*IDENTITY, "run", "process", "delivery", "delivery_id", "changed_files", "metrics", "evidence")
+GRANT_FIELDS = ("grant_id", "scope", "status", "used_dispatches", "remaining_micros")
+EVIDENCE = ("exit_sha256", "receipt_sha256", "verification_sha256", "decision_sha256",
+            "apply_sha256", "result_sha256", "tests_sha256", "meter_sha256", "cost_sha256")
+METRICS = ("wait_ms", "execution_ms", "input_tokens", "output_tokens", "cost_micros")
+
+# All open strings, including aliases and file components, pass this filter.
+# Scan compatibility-normalized text too. Reject encoded/opaque blobs rather
+# than trying to redact a string and accidentally changing the signed scope.
+_SENSITIVE = re.compile(
+    r"bearer|authorization|cookie|password|passwd|secret|credential|accesskey|apikey|"
+    r"privatekey|sshkey|token|clientkey|sessionid|authkey|passphrase|"
+    r"chainofthought|(?:internal|hidden|private|model)(?:reason|thought)|scratchpad|"
+    r"privatechat|privatedialog|privateconversation|transcript|chatlog|chathistory|"
+    r"systemprompt|rawprompt|assistantmessage|user(?:said|says)|assistant(?:said|replied)|"
+    r"私[人密]?[對对][話话]|私聊|[對对][話话](?:全文|[紀記记][錄录])|聊天[紀記记][錄录]|思維鏈|思维链|"
+    r"內部推理|内部推理|模型推理|密碼|密码|憑證|凭证|金鑰|密钥|令牌|權杖"
+)
+_MARKER = re.compile(
+    r"\b(?:basic|pwd|auth)\s+\S|"
+    r"(?<![a-z0-9])(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|ya29\.|eyJ[\w-]+\.|"
+    r"AKIA|ASIA|AIza|glpat-|npm_|pypi-|hf_|SG\.)[a-z0-9_-]{3,}",
+    re.IGNORECASE,
+)
+_ALIAS = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
+_COMPONENT = re.compile(r"[\w.-]+")
+_OPAQUE = re.compile(r"[a-zA-Z0-9]{28,}")
+
+
+def require(ok, message):
+    if not ok:
+        raise HandoffError(message)
+
+
+def fields(record, names):
+    require(type(record) is dict and all(type(k) is str for k in record)
+            and record.keys() == set(names), "Unexpected or missing fields")
+
+
+def uint(value):
+    # bool, integral floats and NaN are never counters or epochs.
+    return type(value) is int and 0 <= value <= 2**53 - 1
+
+
+def digest(value):
+    return type(value) is str and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
+def _clean(value, *, alias=False):
+    normalized = unicodedata.normalize("NFKC", value)
+    folded = normalized.casefold()
+    compact = re.sub(r"[\W_]", "", folded)
+    if _SENSITIVE.search(compact) or _MARKER.search(normalized):
+        return False
+    # Ledger identifiers often have a UUID suffix.
+    visible = re.sub(r"(?:^|-)[0-9a-f]{32}$", "", value) if alias else normalized
+    return not _OPAQUE.search(visible)
+
+
+def identifier(value):
+    return type(value) is str and bool(_ALIAS.fullmatch(value)) and _clean(value, alias=True)
+
+
+def _summary(value):
+    if type(value) is not str or not 0 < len(value) <= 320 or value != value.strip():
+        return False
+    # Single-line prose only. No separators for paths, markup, URIs, encoded
+    # strings or assignments. File names have a separate, stricter grammar.
+    normalized = unicodedata.normalize("NFKC", value)
+    return (value.isprintable() and all(c.isalnum() or c in " .,_-;!?()'、。—" for c in normalized)
+            and any(c.isalnum() for c in normalized) and _clean(value))
+
+
+def _file(value):
+    if type(value) is not str or len(value) > 240 or value != unicodedata.normalize("NFKC", value):
+        return False
+    parts = value.split("/")
+    return (all(_COMPONENT.fullmatch(p) and not p.endswith(".")
+                and p.casefold() not in {".git", ".ssh", ".aws", ".config", ".netrc"}
+                and not p.casefold().startswith(".env") and _clean(p) for p in parts)
+            and _clean(value))
+
+
+def sequence(items, *, nonempty=False):
+    require(type(items) is list and len(items) <= MAX_ITEMS and (items or not nonempty),
+            "Expected a bounded list")
+
+
+def _list(items, check, *, nonempty=False):
+    sequence(items, nonempty=nonempty)
+    require(all(check(item) for item in items) and len(set(items)) == len(items),
+            "Invalid, sensitive or repeated list entry")
+
+
+def _choice(value, choices):
+    return value is None or type(value) is str and value in choices
+
+
+def validate_grant(grant, *, live=False):
+    fields(grant, (*GRANT_FIELDS, "observed_at") if live else GRANT_FIELDS)
+    require(identifier(grant["grant_id"]) and _choice(grant["status"], GRANT_STATES),
+            "Invalid grant identity or status")
+    scope = grant["scope"]
+    fields(scope, ("participants", "models", "files", "recipients", "tools",
+                   "expires_at", "max_dispatches", "budget_micros"))
+    for key in ("participants", "models", "recipients", "tools"):
+        _list(scope[key], identifier, nonempty=key in ("participants", "models"))
+    _list(scope["files"], _file)
+    for key in ("expires_at", "max_dispatches", "budget_micros"):
+        require(scope[key] is None or uint(scope[key]), "Invalid grant limit")
+    for key in ("used_dispatches", "remaining_micros"):
+        require(grant[key] is None or uint(grant[key]), "Invalid grant balance")
+
+
+def validate_worker(worker, *, live=False):
+    extra = ("observed_at", "integrity") if live else ("assignment", "tests", "failure")
+    fields(worker, (*OBSERVATION, *extra))
+    require(all(identifier(worker[k]) for k in IDENTITY)
+            and worker["template"] in {"review", "second-opinion", "research", "delegate-implement"},
+            "Invalid worker identity")
+    require(_choice(worker["run"], RUN_STATES)
+            and _choice(worker["process"], {"alive", "exited", "not_started"})
+            and _choice(worker["delivery"], DELIVERY_STATES)
+            and (worker["delivery_id"] is None or identifier(worker["delivery_id"])),
+            "Invalid worker state")
+    if worker["changed_files"] is not None:
+        _list(worker["changed_files"], _file)
+    evidence = worker["evidence"]
+    fields(evidence, EVIDENCE)
+    require(all(v is None or digest(v) for v in evidence.values()), "Invalid evidence reference")
+    if not live:
+        require(_summary(worker["assignment"]), "Invalid assignment")
+        for name in ("tests", "failure"):
+            require(worker[name] is None or _summary(worker[name]), "Invalid worker summary")
+    metrics = worker["metrics"]
+    fields(metrics, METRICS)
+    for name, value in metrics.items():
+        if value is not None:
+            require(uint(value), "Invalid measurement")
+            proof = "cost_sha256" if name == "cost_micros" else "meter_sha256"
+            require(evidence[proof] is not None, "Measurement requires evidence")
+
+
+def _validate(packet):
+    fields(packet, ("schema_version", "task_id", "operation_id", "handoff_epoch",
+                    "previous_packet_sha256", "from_controller", "to_controller", "created_at",
+                    "goal", "constraints", "acceptance", "baseline_sha256", "grants", "workers",
+                    "decisions", "open_objections", "next_steps"))
+    require(type(packet["schema_version"]) is int and packet["schema_version"] == 1,
+            "Unsupported packet version")
+    require(all(identifier(packet[k]) for k in ("task_id", "operation_id", "from_controller", "to_controller"))
+            and packet["from_controller"] != packet["to_controller"], "Invalid handoff identity")
+    epoch, previous = packet["handoff_epoch"], packet["previous_packet_sha256"]
+    require(uint(epoch) and epoch > 0 and (previous is None if epoch == 1 else digest(previous)),
+            "Invalid handoff predecessor")
+    require(uint(packet["created_at"]) and digest(packet["baseline_sha256"]) and _summary(packet["goal"]),
+            "Invalid task or baseline")
+    for key in ("constraints", "acceptance", "next_steps"):
+        _list(packet[key], _summary, nonempty=key != "constraints")
+    for key in ("decisions", "open_objections"):
+        if packet[key] is not None:
+            _list(packet[key], _summary)
+
+    sequence(packet["grants"], nonempty=True)
+    grants = {}
+    for grant in packet["grants"]:
+        validate_grant(grant)
+        key = grant["grant_id"]
+        require(key not in grants, "Duplicate grant")
+        grants[key] = grant["scope"]
+    workers = packet["workers"]
+    sequence(workers, nonempty=True)
+    for worker in workers:
+        validate_worker(worker)
+        scope = grants.get(worker["grant_id"])
+        require(scope and worker["participant"] in scope["participants"]
+                and worker["model"] in scope["models"], "Worker outside grant")
+    for key in ("participant", "run_id", "delivery_id"):
+        values = [w[key] for w in workers if w[key] is not None]
+        require(len(set(values)) == len(values), "Ambiguous worker binding")
+    require({w["grant_id"] for w in workers} == grants.keys(), "Unbound grant")
+
+
+def build_handoff_packet(record: dict) -> tuple[bytes, str]:
+    """Validate the closed schema and return deterministic bytes and a detached anchor."""
+    _validate(record)
+    raw = json.dumps(record, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+                     allow_nan=False).encode("utf-8")
+    require(len(raw) <= MAX_BYTES, "Packet too large")
+    return raw, sha256(raw).hexdigest()
+
+
+def verify_handoff_packet(raw: bytes, *, expected_sha256: str) -> dict:
+    """Revalidate at ingress. Re-encoding also rejects duplicate keys and alternate wire forms."""
+    require(type(raw) is bytes and len(raw) <= MAX_BYTES and digest(expected_sha256)
+            and sha256(raw).hexdigest() == expected_sha256, "Packet anchor mismatch")
+    try:
+        record = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise HandoffError("Invalid packet JSON") from None
+    canonical, _ = build_handoff_packet(record)
+    require(raw == canonical, "Non-canonical packet")
+    return record

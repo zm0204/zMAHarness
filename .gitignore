@@ -277,3 +277,6 @@
 !/tests/v2/test_team_graph.py
 !/tests/v2/test_team_schedule.py
 !/tests/v2/test_team_route.py
+!/mah/handoff_packet.py
+!/mah/controller_handoff.py
+!/tests/v2/test_controller_handoff.py
