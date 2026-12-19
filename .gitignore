@@ -271,3 +271,9 @@
 !/tests/v2/test_shared_discussion.py
 !/mah/isolated_runner.py
 !/tests/v2/test_isolated_runner.py
+!/mah/team_graph.py
+!/mah/team_schedule.py
+!/mah/team_route.py
+!/tests/v2/test_team_graph.py
+!/tests/v2/test_team_schedule.py
+!/tests/v2/test_team_route.py
