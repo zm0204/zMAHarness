@@ -1,22 +1,49 @@
-"""Local paired development with a deterministic contributor. No models or network."""
+"""Local paired development, Ledger authorization, and joint workflow integration tests.
+
+All tests run offline with deterministic local Python test doubles. No models or network.
+"""
+from contextlib import contextmanager
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+import json
+import os
 from pathlib import Path
-from uuid import uuid4
+import shutil
+import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
-from mah.collaboration import open_pair, prepare_pair, stage_pair
-from mah.ledger import LedgerError
-from mah import delegate_workspace as dw
+from mah import candidate_review, delegate_workspace as dw, joint_ledger
+from mah.collaboration import (
+    dispatch_joint_worker,
+    inspect_joint_task,
+    load_joint_record,
+    observe_joint_worker,
+    open_joint_pair,
+    open_pair,
+    prepare_pair,
+    propose_joint_task,
+    reconcile_joint_task,
+    seal_joint_review,
+    stage_joint_candidate,
+    stage_pair,
+)
+from mah.delegate_card import delegate_card_text
+from mah.delivery_service import DeliveryService, digest as service_digest
+from mah.ledger import GrantLedger, LedgerError, timestamp
+from mah.run_manager import RunManager
 
 
 class CollaborationTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         self.repo = self.root / "source"
         self.repo.mkdir()
         self.git("init", "-q")
@@ -34,19 +61,33 @@ class CollaborationTests(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(["git", "-C", self.repo, *args], timeout=20)
 
+    @contextmanager
+    def forbid_worker_launch(self):
+        real_popen = subprocess.Popen
+        git_path = Path(dw.TRUSTED_GIT).resolve()
+
+        def guarded(argv, *args, **kwargs):
+            executable = Path(argv[0]).resolve()
+            if executable != git_path:
+                raise AssertionError(f"Unexpected worker process launch: {argv!r}")
+            return real_popen(argv, *args, **kwargs)
+
+        with patch("subprocess.Popen", side_effect=guarded):
+            yield
+
     def pair(self, **kwargs):
         options = dict(task_id=uuid4().hex, controller_files=["src/api.py"], worker_files=["ui.py"], shared=["contract.txt"])
         return prepare_pair(self.repo, self.root / "sessions", **(options | kwargs))
 
-    def edited(self):
-        pair = self.pair()
+    def edited(self, **kwargs):
+        pair = self.pair(**kwargs)
         (pair.controller.workspace / "src/api.py").write_bytes(b"api = 2\n")
         (pair.worker.workspace / "ui.py").write_bytes(b"ui = 2\n")
         return pair
 
-    def rejects(self, pair):
+    def rejects(self, pair, **kwargs):
         with self.assertRaises(LedgerError):
-            with stage_pair(pair):
+            with stage_pair(pair, **kwargs):
                 self.fail("Unverified candidate was exposed")
 
     def test_separate_copies_stage_and_leave_original_intact(self):
@@ -64,10 +105,62 @@ class CollaborationTests(unittest.TestCase):
             self.assertEqual((result.directory / "contract.txt").read_bytes(), b"v1\n")
             self.assertFalse((result.directory / "unselected.txt").exists())
             self.assertEqual(len(result.manifest_sha256), 64)
+            self.assertFalse(result.directory.is_relative_to(pair.controller.runs_root))
+            self.assertFalse(result.directory.is_relative_to(pair.controller.worktree_root))
+            self.assertFalse(any(p.name.startswith("candidate-") for p in pair.controller.runs_root.iterdir()))
         self.assertFalse(result.directory.exists())
         for path, raw in self.original.items():
             self.assertEqual((self.repo / path).read_bytes(), raw)
         self.assertEqual(self.git("status", "--porcelain"), b"")
+
+    def test_staging_rejects_overlapping_control_work_or_repo_roots(self):
+        pair = self.edited()
+        for bad_root in (pair.controller.runs_root, pair.controller.runs_root / "sub",
+                         pair.controller.worktree_root, self.repo, self.repo / "sub"):
+            with self.subTest(bad_root=bad_root):
+                self.rejects(pair, staging_root=bad_root)
+        custom = self.root / "external-staging"
+        with stage_pair(pair, staging_root=custom) as result:
+            self.assertTrue(result.directory.is_relative_to(custom))
+        self.assertFalse(result.directory.exists())
+
+    @unittest.skipIf(os.name == "nt", "POSIX mode bits and symlink O_NOFOLLOW")
+    def test_posix_mode_check_rejects_mode_change_and_symlink_swap_without_following(self):
+        pair = self.edited()
+        target = pair.worker.workspace / "ui.py"
+        target.chmod(0o755)
+        self.rejects(pair)
+        target.chmod(0o644)
+
+        decoy = self.root / "decoy.py"
+        decoy.write_bytes(b"ui = 2\n")
+        decoy.chmod(0o644)
+        real_inventory = dw.inventory
+        swapped = {"done": False}
+
+        def swap_after_inventory(root, *args, **kwargs):
+            manifest = real_inventory(root, *args, **kwargs)
+            if not swapped["done"] and Path(root).resolve() == pair.worker.workspace.resolve():
+                swapped["done"] = True
+                target.unlink()
+                target.symlink_to(decoy)
+            return manifest
+
+        with patch.object(dw, "inventory", side_effect=swap_after_inventory):
+            self.rejects(pair)
+        self.assertTrue(swapped["done"])
+
+    def test_shared_visibility_pair_preserves_disjoint_writes_and_merges_by_owner(self):
+        pair = self.edited(shared_visibility=True)
+        self.assertEqual((pair.controller.workspace / "ui.py").read_bytes(), b"ui = 1\n")
+        self.assertEqual((pair.worker.workspace / "src/api.py").read_bytes(), b"api = 1\n")
+        with stage_pair(pair) as candidate:
+            self.assertEqual((candidate.directory / "src/api.py").read_bytes(), b"api = 2\n")
+            self.assertEqual((candidate.directory / "ui.py").read_bytes(), b"ui = 2\n")
+            self.assertEqual((candidate.directory / "contract.txt").read_bytes(), b"v1\n")
+        # Modifying the other participant's read-only visible file is rejected.
+        (pair.worker.workspace / "src/api.py").write_bytes(b"tampered\n")
+        self.rejects(pair)
 
     def test_rejects_overlap_before_writing(self):
         for path in ["src/api.py", "src/API.py", "contract.txt", "../ui.py", ".env"]:
@@ -111,6 +204,7 @@ class CollaborationTests(unittest.TestCase):
 
     def test_source_changes_between_copies(self):
         original = dw.prepare_snapshot
+
         def between(*args, **kwargs):
             result = original(*args, **kwargs)
             if result.run_id.startswith("controller-"):
@@ -124,7 +218,6 @@ class CollaborationTests(unittest.TestCase):
     def test_changes_cannot_mix_separate_groups(self):
         pair, other = self.edited(), self.edited()
         self.rejects(replace(pair, worker=other.worker))
-
 
     def resume(self, pair, **kwargs):
         options = dict(task_id=pair.task_id, receipt_sha256=pair.receipt_sha256)
@@ -180,3 +273,494 @@ class CollaborationTests(unittest.TestCase):
                 prepare_pair(self.repo / "src", self.root / "sessions", task_id="nested",
                              controller_files=["api.py"], worker_files=["ui.py"])
         self.assertFalse((self.root / "sessions").exists())
+
+
+class JointLedgerAuthorizationTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.repo = self.root / "source"
+        self.repo.mkdir()
+        self.git("init", "-q")
+        self.git("config", "core.autocrlf", "false")
+        self.git("config", "core.hooksPath", str(self.root / "no-hooks"))
+        (self.repo / "src").mkdir()
+        self.original = {
+            "src/api.py": b"api = 1\n",
+            "ui.py": b"ui = 1\n",
+            "contract.txt": b"v1\n",
+            "unselected.txt": b"local\n",
+        }
+        for name, raw in self.original.items():
+            (self.repo / name).write_bytes(raw)
+        self.git("add", ".")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=test@example.com",
+                 "-c", "commit.gpgSign=false", "commit", "-qm", "base")
+
+        self.now = datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc)
+        self.state = self.root / "state"
+        self.state.mkdir()
+        self.storage = self.root / "pairs"
+        self.ledger = GrantLedger(self.state / "ledger.sqlite3", clock=lambda: self.now)
+        self.manager = RunManager(self.ledger)
+        self.task = "更新 ui.py 以配合新介面".encode("utf-8")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", self.repo, *args], timeout=20)
+
+    @contextmanager
+    def forbid_worker_launch(self):
+        real_popen = subprocess.Popen
+        git_path = Path(dw.TRUSTED_GIT).resolve()
+
+        def guarded(argv, *args, **kwargs):
+            executable = Path(argv[0]).resolve()
+            if executable != git_path:
+                raise AssertionError(f"Unexpected worker process launch: {argv!r}")
+            return real_popen(argv, *args, **kwargs)
+
+        with patch("subprocess.Popen", side_effect=guarded):
+            yield
+
+    def prepare_and_propose(self, *, task_id=None, shared_visibility=False, approve=False):
+        tid = task_id or ("joint-" + uuid4().hex[:12])
+        pair = prepare_pair(
+            self.repo, self.storage,
+            task_id=tid,
+            controller_files=["src/api.py"],
+            worker_files=["ui.py"],
+            shared=["contract.txt"],
+            worker_runs_root=self.manager.root,
+            shared_visibility=shared_visibility,
+        )
+        proposal = propose_joint_task(self.manager, pair, task=self.task)
+        grant_id = None
+        if approve:
+            grant_id = self.ledger.approve(proposal.card_id, proposal.card_sha256, via="codex_prompt")
+        return pair, proposal, grant_id
+
+    def test_recoverable_pair_and_proposed_card_are_not_authorization(self):
+        pair, proposal, _ = self.prepare_and_propose(approve=False)
+        status = inspect_joint_task(self.manager, self.storage, card_id=proposal.card_id)
+        self.assertEqual(status.action, "await_approval")
+        self.assertFalse(status.authorized)
+        self.assertFalse(status.can_dispatch)
+        self.assertFalse(status.can_stage)
+
+        # Card renders with existing Traditional Chinese delegate card formatter.
+        card = self.ledger.get_card(proposal.card_id)
+        text = delegate_card_text(json.loads(card["content_json"]))
+        self.assertIn("ui.py", text)
+
+        # Rejecting leaves zero grants and zero runs.
+        self.ledger.reject_card(proposal.card_id)
+        rejected = inspect_joint_task(self.manager, self.storage, card_id=proposal.card_id)
+        self.assertEqual(rejected.action, "blocked")
+        self.assertFalse(rejected.authorized)
+        self.assertIsNone(self.ledger.get_run(pair.worker.run_id))
+
+        # Real model adapters are refused in offline phase.
+        pair2 = prepare_pair(
+            self.repo, self.storage,
+            task_id="real-refused",
+            controller_files=["src/api.py"],
+            worker_files=["ui.py"],
+            shared=["contract.txt"],
+            worker_runs_root=self.manager.root,
+        )
+        with self.assertRaises(LedgerError) as ctx:
+            propose_joint_task(self.manager, pair2, task=self.task, adapter="claude-print")
+        self.assertEqual(ctx.exception.code, 10)
+
+    def test_end_to_end_offline_dispatch_handoff_and_staging_preserves_repo(self):
+        pair, proposal, grant_id = self.prepare_and_propose(approve=True)
+        before = inspect_joint_task(self.manager, self.storage, grant_id=grant_id)
+        self.assertEqual(before.action, "ready_to_dispatch")
+        self.assertTrue(before.authorized)
+        self.assertTrue(before.can_dispatch)
+        self.assertFalse(before.can_stage)
+
+        # Wrong task bytes are rejected before reservation or launch.
+        with self.assertRaises(LedgerError) as ctx:
+            dispatch_joint_worker(self.manager, self.storage, grant_id=grant_id,
+                                  task=b"different task", edits={"ui.py": "ui = 2\n"})
+        self.assertEqual(ctx.exception.code, 10)
+        self.assertIsNone(self.ledger.get_run(pair.worker.run_id))
+
+        # Dispatch offline worker once.
+        after_worker = dispatch_joint_worker(
+            self.manager, self.storage, grant_id=grant_id,
+            task=self.task, edits={"ui.py": "ui = 2\n"},
+        )
+        self.assertEqual(after_worker.action, "wait_for_controller")
+        self.assertEqual(after_worker.worker_state, "ready")
+        self.assertEqual(after_worker.worker_changes, ("ui.py",))
+        self.assertFalse(after_worker.can_dispatch)
+        self.assertFalse(after_worker.can_stage)
+
+        # Replay dispatch is always refused without launching a second process.
+        with self.forbid_worker_launch():
+            with self.assertRaises(LedgerError):
+                dispatch_joint_worker(
+                    self.manager, self.storage, grant_id=grant_id,
+                    task=self.task, edits={"ui.py": "ui = 3\n"},
+                )
+
+        # Fresh controller instance resumes from SQLite alone, edits controller workspace, and stages.
+        fresh_ledger = GrantLedger(self.state / "ledger.sqlite3", clock=lambda: self.now)
+        fresh_manager = RunManager(fresh_ledger)
+        record, resumed_pair = open_joint_pair(fresh_manager, self.storage, grant_id=grant_id)
+        self.assertEqual(record.task_id, pair.task_id)
+        self.assertEqual(record.pair_receipt_sha256, pair.receipt_sha256)
+        self.assertEqual(record.controller_run_id, pair.controller.run_id)
+        self.assertEqual(record.worker_run_id, pair.worker.run_id)
+        self.assertEqual(resumed_pair, pair)
+
+        (resumed_pair.controller.workspace / "src/api.py").write_bytes(b"api = 2\n")
+        ready = inspect_joint_task(fresh_manager, self.storage, grant_id=grant_id)
+        self.assertEqual(ready.action, "ready_to_stage")
+        self.assertTrue(ready.can_stage)
+
+        with stage_joint_candidate(fresh_manager, self.storage, grant_id=grant_id) as candidate:
+            self.assertEqual(candidate.controller_changes, ("src/api.py",))
+            self.assertEqual(candidate.worker_changes, ("ui.py",))
+            self.assertEqual((candidate.directory / "src/api.py").read_bytes(), b"api = 2\n")
+            self.assertEqual((candidate.directory / "ui.py").read_bytes(), b"ui = 2\n")
+            self.assertFalse(candidate.directory.is_relative_to(resumed_pair.controller.runs_root))
+            self.assertFalse(candidate.directory.is_relative_to(fresh_manager.root))
+        self.assertFalse(candidate.directory.exists())
+        for name, raw in self.original.items():
+            self.assertEqual((self.repo / name).read_bytes(), raw)
+        self.assertEqual(self.git("status", "--porcelain"), b"")
+
+    def test_controller_may_edit_before_worker_dispatch(self):
+        pair, _, grant_id = self.prepare_and_propose(approve=True)
+        (pair.controller.workspace / "src/api.py").write_bytes(b"api = 2\n")
+        status = dispatch_joint_worker(
+            self.manager, self.storage, grant_id=grant_id,
+            task=self.task, edits={"ui.py": "ui = 2\n"},
+        )
+        self.assertEqual(status.action, "ready_to_stage")
+        self.assertTrue(status.can_stage)
+        with stage_joint_candidate(self.manager, self.storage, grant_id=grant_id) as candidate:
+            self.assertEqual((candidate.directory / "src/api.py").read_bytes(), b"api = 2\n")
+            self.assertEqual((candidate.directory / "ui.py").read_bytes(), b"ui = 2\n")
+
+    def test_interrupted_and_timed_out_runs_block_staging_and_never_auto_redispatch(self):
+        for scenario, expected_run_state in (("interrupted", "SUBMISSION_UNKNOWN"), ("timeout", "TIMED_OUT")):
+            with self.subTest(scenario=scenario):
+                pair, _, grant_id = self.prepare_and_propose(approve=True)
+                (pair.controller.workspace / "src/api.py").write_bytes(b"api = 2\n")
+                status = dispatch_joint_worker(
+                    self.manager, self.storage, grant_id=grant_id,
+                    task=self.task, edits={"ui.py": "ui = 2\n"}, scenario=scenario,
+                )
+                self.assertEqual(status.worker_run["state"], expected_run_state)
+                self.assertEqual(status.action, "stop_and_inspect")
+                self.assertEqual(status.worker_state, "uncertain")
+                self.assertFalse(status.can_dispatch)
+                self.assertFalse(status.can_stage)
+                with self.assertRaises(LedgerError):
+                    with stage_joint_candidate(self.manager, self.storage, grant_id=grant_id):
+                        self.fail("Uncertain run should never stage")
+                with self.forbid_worker_launch():
+                    reconciled = reconcile_joint_task(self.manager, self.storage, grant_id=grant_id)
+                    self.assertEqual(reconciled.action, "stop_and_inspect")
+                    self.assertEqual(reconciled.worker_run["state"], expected_run_state)
+                    with self.assertRaises(LedgerError):
+                        dispatch_joint_worker(
+                            self.manager, self.storage, grant_id=grant_id,
+                            task=self.task, edits={"ui.py": "ui = 2\n"},
+                        )
+                # Close out the uncertain run before starting the next subTest on the same Ledger.
+                self.manager.resolve(pair.worker.run_id, action="mark_failed", reason="test_cleanup")
+
+    def test_live_running_worker_is_observed_never_redispatched_and_reconciles_when_gone(self):
+        pair, _, grant_id = self.prepare_and_propose(approve=True)
+        record = load_joint_record(self.ledger, grant_id=grant_id)
+        self.ledger.check_and_reserve(
+            grant_id, pair.worker.run_id,
+            repo_root=self.repo, template="delegate-implement",
+            adapter="fake", model=record.model, effort=record.effort,
+            workspace_kind="disposable_worktree", workspace_path=pair.worker.workspace,
+            task_sha256=record.task_sha256, timeout_seconds=record.timeout_seconds,
+        )
+        self.manager.prepare(pair.worker.run_id, self.task)
+        self.manager.claim_launch(pair.worker.run_id, invocation=dw.canonical({
+            "run_id": pair.worker.run_id, "task_sha256": record.task_sha256,
+            "cwd": str(pair.worker.workspace), "timeout_s": record.timeout_seconds,
+        }))
+        sleeper = subprocess.Popen([sys.executable, "-I", "-B", "-c", "import time; time.sleep(30)"])
+        self.addCleanup(lambda: (sleeper.kill(), sleeper.wait()) if sleeper.poll() is None else None)
+        self.manager.mark_running(pair.worker.run_id, pid=sleeper.pid)
+
+        observed = inspect_joint_task(self.manager, self.storage, grant_id=grant_id)
+        self.assertEqual(observed.action, "observe_running")
+        self.assertEqual(observed.worker_state, "running")
+        self.assertFalse(observed.can_dispatch)
+        self.assertFalse(observed.can_stage)
+        with self.forbid_worker_launch():
+            still_running = reconcile_joint_task(self.manager, self.storage, grant_id=grant_id)
+            self.assertEqual(still_running.action, "observe_running")
+            with self.assertRaises(LedgerError):
+                dispatch_joint_worker(self.manager, self.storage, grant_id=grant_id,
+                                      task=self.task, edits={"ui.py": "ui = 2\n"})
+
+        sleeper.kill()
+        sleeper.wait()
+        after_death = inspect_joint_task(self.manager, self.storage, grant_id=grant_id)
+        self.assertEqual(after_death.action, "stop_and_inspect")
+        self.assertEqual(after_death.worker_state, "uncertain")
+        with self.forbid_worker_launch():
+            reconciled = reconcile_joint_task(self.manager, self.storage, grant_id=grant_id)
+        self.assertEqual(reconciled.worker_run["state"], "SUBMISSION_UNKNOWN")
+        self.assertEqual(reconciled.action, "stop_and_inspect")
+
+    def test_recoverable_done_after_crash_reconciles_without_relaunch(self):
+        pair, _, grant_id = self.prepare_and_propose(approve=True)
+        record = load_joint_record(self.ledger, grant_id=grant_id)
+        (pair.controller.workspace / "src/api.py").write_bytes(b"api = 2\n")
+        self.ledger.check_and_reserve(
+            grant_id, pair.worker.run_id,
+            repo_root=self.repo, template="delegate-implement",
+            adapter="fake", model=record.model, effort=record.effort,
+            workspace_kind="disposable_worktree", workspace_path=pair.worker.workspace,
+            task_sha256=record.task_sha256, timeout_seconds=record.timeout_seconds,
+        )
+        self.manager.prepare(pair.worker.run_id, self.task)
+        self.manager.claim_launch(pair.worker.run_id, invocation=dw.canonical({
+            "run_id": pair.worker.run_id, "task_sha256": record.task_sha256,
+            "cwd": str(pair.worker.workspace), "timeout_s": record.timeout_seconds,
+        }))
+        short = subprocess.Popen([sys.executable, "-I", "-B", "-c", "import time; time.sleep(5)"])
+        self.manager.mark_running(pair.worker.run_id, pid=short.pid)
+        (pair.worker.workspace / "ui.py").write_bytes(b"ui = 2\n")
+        self.manager.publish_result(pair.worker.run_id, {
+            "schema_version": "2.0", "run_id": pair.worker.run_id,
+            "template": "delegate-implement", "status": "completed",
+            "summary": "finished before controller crash", "blocked_reason": None,
+            "open_questions": [], "template_payload": {"changed_files": ["ui.py"], "commands_run": []},
+        })
+        short.kill()
+        short.wait()
+
+        before = inspect_joint_task(self.manager, self.storage, grant_id=grant_id)
+        self.assertEqual(before.worker_state, "recoverable_result")
+        self.assertEqual(before.action, "stop_and_inspect")
+        self.assertFalse(before.can_stage)
+
+        with self.forbid_worker_launch():
+            recovered = reconcile_joint_task(self.manager, self.storage, grant_id=grant_id)
+        self.assertEqual(recovered.worker_run["state"], "COLLECTING")
+        self.assertEqual(recovered.action, "ready_to_stage")
+        self.assertTrue(recovered.can_stage)
+
+    def test_contradictory_and_invalid_worker_results_cannot_stage(self):
+        cases = [
+            ("no_change", {"ui.py": "ui = 2\n"}, "completed_no_changes", "stop_and_inspect"),
+            ("wrong_changed_files", {"ui.py": "ui = 2\n"}, "invalid_result", "stop_and_inspect"),
+            ("command_violation", {"ui.py": "ui = 2\n"}, "invalid_result", "stop_and_inspect"),
+            ("partial_status", {"ui.py": "ui = 2\n"}, "invalid_result", "stop_and_inspect"),
+            ("invalid_result", {"ui.py": "ui = 2\n"}, "failed", "blocked"),
+            ("failed", {"ui.py": "ui = 2\n"}, "failed", "blocked"),
+            ("success", {"contract.txt": "tampered\n"}, "invalid_workspace", "stop_and_inspect"),
+        ]
+        for scenario, edits, expected_worker, expected_action in cases:
+            with self.subTest(scenario=scenario, edits=edits):
+                pair, _, grant_id = self.prepare_and_propose(approve=True)
+                (pair.controller.workspace / "src/api.py").write_bytes(b"api = 2\n")
+                status = dispatch_joint_worker(
+                    self.manager, self.storage, grant_id=grant_id,
+                    task=self.task, edits=edits, scenario=scenario,
+                )
+                self.assertEqual(status.worker_state, expected_worker)
+                self.assertEqual(status.action, expected_action)
+                self.assertFalse(status.can_stage)
+                with self.assertRaises(LedgerError):
+                    with stage_joint_candidate(self.manager, self.storage, grant_id=grant_id):
+                        self.fail("Contradictory result should never stage")
+                if status.worker_run["state"] == "COLLECTING":
+                    self.manager.resolve(pair.worker.run_id, action="mark_failed", reason="test_cleanup")
+
+    def test_grant_expiry_closure_stale_source_and_db_tampering_block_staging(self):
+        pair, _, grant_id = self.prepare_and_propose(approve=True)
+        (pair.controller.workspace / "src/api.py").write_bytes(b"api = 2\n")
+        dispatch_joint_worker(self.manager, self.storage, grant_id=grant_id,
+                              task=self.task, edits={"ui.py": "ui = 2\n"})
+
+        # Stale source blocks staging and preserves user's new source edit.
+        (self.repo / "ui.py").write_bytes(b"user newest\n")
+        stale = inspect_joint_task(self.manager, self.storage, grant_id=grant_id)
+        self.assertEqual(stale.baseline_state, "stale")
+        self.assertEqual(stale.action, "stop_and_inspect")
+        self.assertFalse(stale.can_stage)
+        with self.assertRaises(LedgerError):
+            with stage_joint_candidate(self.manager, self.storage, grant_id=grant_id):
+                self.fail("Stale source should never stage")
+        self.assertEqual((self.repo / "ui.py").read_bytes(), b"user newest\n")
+        (self.repo / "ui.py").write_bytes(self.original["ui.py"])
+
+        # Advancing clock past Grant TTL blocks staging with code 12.
+        saved_now = self.now
+        self.now = saved_now + timedelta(minutes=61)
+        expired = inspect_joint_task(self.manager, self.storage, grant_id=grant_id)
+        self.assertFalse(expired.authorized)
+        self.assertEqual(expired.action, "blocked")
+        with self.assertRaises(LedgerError) as ctx:
+            with stage_joint_candidate(self.manager, self.storage, grant_id=grant_id):
+                self.fail("Expired grant should never stage")
+        self.assertEqual(ctx.exception.code, 12)
+        self.now = saved_now
+
+        # Tampering with stored card JSON in SQLite is detected immediately.
+        conn = sqlite3.connect(self.ledger.database)
+        try:
+            conn.execute("UPDATE cards SET content_json = '{}' WHERE card_id = (SELECT card_id FROM grants WHERE grant_id = ?)",
+                         (grant_id,))
+            conn.commit()
+        finally:
+            conn.close()
+        with self.assertRaises(LedgerError) as ctx:
+            inspect_joint_task(self.manager, self.storage, grant_id=grant_id)
+        self.assertEqual(ctx.exception.code, 10)
+
+    def test_full_joint_integration_delivery_joint_ledger_and_candidate_review(self):
+        pair, proposal, grant_id = self.prepare_and_propose(shared_visibility=True, approve=True)
+        service = DeliveryService(self.manager)
+
+        # 1. Open joint_ledger stream pinning baseline and worker run before launch.
+        events = []
+        opened = joint_ledger.prepare_append(
+            events, task_id=pair.task_id, expected_seq=0, operation_id="op-open",
+            kind="opened", actor="controller", ts=timestamp(self.now),
+            payload={
+                "task_sha256": proposal.task_sha256,
+                "source_sha256": pair.baseline,
+                "max_age_seconds": 300,
+                "workers": {
+                    "worker": {
+                        "run_id": pair.worker.run_id,
+                        "grant_id": grant_id,
+                        "template": "delegate-implement",
+                        "task_sha256": proposal.task_sha256,
+                    },
+                },
+            },
+        )
+        events.append(opened)
+
+        # 2. Dispatch offline test-double worker, then seal & gate through DeliveryService.
+        dispatch_joint_worker(
+            self.manager, self.storage, grant_id=grant_id,
+            task=self.task, edits={"ui.py": "ui = 2\n"},
+        )
+        self.now += timedelta(seconds=1)
+        collected = service.collect(pair.worker.run_id)
+        self.assertEqual(collected["state"], "DELIVERED")
+        self.assertEqual(collected["gate"], "ready")
+
+        obs1 = observe_joint_worker(self.manager, grant_id=grant_id)
+        events.append(joint_ledger.prepare_append(
+            events, task_id=pair.task_id, expected_seq=len(events), operation_id="op-obs-delivered",
+            kind="observed", actor="mah", ts=timestamp(self.now), payload=obs1,
+        ))
+        view1 = joint_ledger.project(events, now=timestamp(self.now), source_sha256=pair.baseline,
+                                     task_id=pair.task_id, expected_seq=len(events))
+        self.assertEqual(view1["workers"]["worker"]["action"], "verify")
+        self.assertFalse(view1["can_integrate"])
+
+        # 3. Independently verify and accept the Worker's delivery (acceptance_plan is empty).
+        delivery = collected["delivery"]
+        sealed_worker_dir = self.manager.root / pair.worker.run_id / "delivery" / pair.worker.run_id
+        worker_receipt = json.loads((sealed_worker_dir / "delivery.receipt.json").read_bytes())
+        acceptance_root = self.root / "acceptance-copy"
+        shutil.copytree(sealed_worker_dir / "candidate", acceptance_root)
+        evidence_path = self.root / "verify-evidence.json"
+        evidence_path.write_bytes(dw.canonical({
+            "run_id": pair.worker.run_id,
+            "delivery_id": delivery["delivery_id"],
+            "check_id": delivery["check_id"],
+            "task_sha256": proposal.task_sha256,
+            "result_sha256": worker_receipt["result_sha256"],
+            "delivery_receipt_sha256": delivery["receipt_sha256"],
+            "reviewed_patch_sha256": worker_receipt["patch_sha256"],
+            "apply_base_source_sha256": worker_receipt["source_manifest_sha256"],
+            "applied_manifest_sha256": worker_receipt["candidate_manifest_sha256"],
+            "applied_modes_sha256": worker_receipt["candidate_modes_sha256"],
+            "confirmed": True,
+            "acceptance_root": str(acceptance_root),
+            "tests": [],
+        }))
+        self.now += timedelta(seconds=1)
+        verified = service.verify(pair.worker.run_id, evidence_path)
+        self.assertEqual(verified["state"], "SUCCEEDED")
+        verified_event = next(e["payload"] for e in reversed(service.history(delivery["delivery_id"]))
+                              if e["kind"] == "verified")
+        decision_path = self.root / "accept-decision.json"
+        decision_path.write_bytes(dw.canonical({
+            "operation_id": "accept-worker-1",
+            "delivery_id": delivery["delivery_id"],
+            "decision": "accept",
+            "reason": "Worker edit verified",
+            "approved_via": "codex_prompt",
+            "decision_ref": "user-decision-1",
+            "verification_receipt_sha256": verified_event["verification_receipt_sha256"],
+        }))
+        self.now += timedelta(seconds=1)
+        service.decide(pair.worker.run_id, decision_path, accepted=True)
+
+        # 4. Controller completes its edit and records ready checkpoint.
+        (pair.controller.workspace / "src/api.py").write_bytes(b"api = 2\n")
+        ctrl_manifest = dw.inventory(pair.controller.workspace, dw.SnapshotLimits(), check_streams=True)
+        obs2 = observe_joint_worker(self.manager, grant_id=grant_id)
+        events.append(joint_ledger.prepare_append(
+            events, task_id=pair.task_id, expected_seq=len(events), operation_id="op-obs-accepted",
+            kind="observed", actor="mah", ts=timestamp(self.now), payload=obs2,
+        ))
+        events.append(joint_ledger.prepare_append(
+            events, task_id=pair.task_id, expected_seq=len(events), operation_id="op-ctrl-ready",
+            kind="checkpoint", actor="controller", ts=timestamp(self.now),
+            payload={"phase": "ready", "step": "controller-edit",
+                     "checkpoint_sha256": service_digest(ctrl_manifest)},
+        ))
+        ready_view = joint_ledger.project(events, now=timestamp(self.now), source_sha256=pair.baseline,
+                                          task_id=pair.task_id, expected_seq=len(events))
+        self.assertTrue(ready_view["can_integrate"])
+        self.assertEqual(ready_view["action"], "integrate")
+        basis = ready_view["basis_sha256"]
+
+        # 5. Record integration_started, archive via candidate_review, and record integrated.
+        events.append(joint_ledger.prepare_append(
+            events, task_id=pair.task_id, expected_seq=len(events), operation_id="op-int-start",
+            kind="integration_started", actor="controller", ts=timestamp(self.now),
+            payload={"source_sha256": pair.baseline, "basis_sha256": basis},
+        ))
+        archives = self.root / "review-archives"
+        sealed_review = seal_joint_review(self.manager, self.storage, grant_id=grant_id, archive_root=archives)
+        events.append(joint_ledger.prepare_append(
+            events, task_id=pair.task_id, expected_seq=len(events), operation_id="op-int-done",
+            kind="integrated", actor="controller", ts=timestamp(self.now),
+            payload={"source_sha256": pair.baseline, "basis_sha256": basis,
+                     "receipt_sha256": sealed_review.receipt_sha256},
+        ))
+        final_view = joint_ledger.project(events, now=timestamp(self.now), source_sha256=pair.baseline,
+                                          task_id=pair.task_id, expected_seq=len(events))
+        self.assertEqual(final_view["action"], "complete")
+        self.assertEqual(final_view["receipt_sha256"], sealed_review.receipt_sha256)
+
+        # 6. Delete source repo, both workspaces, and original C2 delivery; archive still verifies!
+        def rmtree(path):
+            shutil.rmtree(path, onexc=lambda fn, p, _: (os.chmod(p, 0o600), fn(p)))
+
+        rmtree(pair.controller.workspace)
+        rmtree(pair.worker.workspace)
+        rmtree(sealed_worker_dir)
+        rmtree(self.repo)
+        review_receipt = candidate_review.verify_candidate(sealed_review)
+        self.assertEqual(review_receipt["task_id"], pair.task_id)
+        self.assertEqual(review_receipt["controller_run_id"], pair.controller.run_id)
+        self.assertEqual(review_receipt["worker_run_id"], pair.worker.run_id)
+        self.assertEqual(set(review_receipt["controller"]["changes"]), {"src/api.py"})
+        self.assertEqual(set(review_receipt["worker"]["changes"]), {"ui.py"})
+        self.assertEqual(set(review_receipt["candidate"]["changes"]), {"src/api.py", "ui.py"})
