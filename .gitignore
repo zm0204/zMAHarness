@@ -280,3 +280,8 @@
 !/mah/handoff_packet.py
 !/mah/controller_handoff.py
 !/tests/v2/test_controller_handoff.py
+!/mah/external_source.py
+!/mah/external_import.py
+!/tests/v2/test_external_source.py
+!/tests/v2/test_external_import.py
+!/tests/v2/test_external_quarantine.py
