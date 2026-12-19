@@ -27,6 +27,8 @@ TREE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 CORE = {'integrity', 'paths', 'scope', 'size', 'secret_patterns'}
 COMMON = {'schema_version', 'receipt_sha256'}
 RESTART = {'previous_check_id', 'interrupted_launch_sha256'}
+DECISION_APPLY = {'expires_at'}
+DECISION_REPORT = {'report_sha256', 'acceptance_sha256'}
 FIELDS = {
     'sealed': {'patch_sha256', 'source_manifest_sha256', 'base_manifest_sha256',
                'candidate_manifest_sha256', 'source_head', 'base_tree', 'candidate_tree',
@@ -84,6 +86,10 @@ def _typed_payload(kind, actor, payload):
     required = COMMON | FIELDS[kind]
     if kind == 'check_started' and isinstance(payload, dict) and RESTART & payload.keys():
         required |= RESTART
+    if kind == 'decision' and isinstance(payload, dict) and payload.get('decision') == 'accept_and_apply':
+        required |= DECISION_APPLY
+        if DECISION_REPORT & payload.keys():
+            required |= DECISION_REPORT
     _require(isinstance(payload, dict) and payload.keys() == required
              and type(payload['schema_version']) is int and payload['schema_version'] == 1,
              'Event payload does not match its versioned whitelist')
@@ -134,7 +140,14 @@ def _typed_payload(kind, actor, payload):
         except (ValueError, TypeError) as exc:
             raise LedgerError(20, 'Invalid verification timestamp') from exc
     if kind == 'decision':
-        _require(payload['decision'] in {'accept', 'reject'}, 'Invalid decision')
+        _require(payload['decision'] in {'accept', 'accept_and_apply', 'reject'}, 'Invalid decision')
+        if payload['decision'] == 'accept_and_apply':
+            try:
+                expires_at = datetime.fromisoformat(payload['expires_at'])
+                _require(expires_at.utcoffset() is not None and expires_at.utcoffset().total_seconds() == 0,
+                         'Decision expiry timestamp must be UTC')
+            except (ValueError, TypeError) as exc:
+                raise LedgerError(20, 'Invalid decision expiry timestamp') from exc
     if kind in {'invalidated', 'discarded'}:
         _require(_text(payload['reason']), 'An invalidation/discard reason is required')
     return payload
@@ -168,7 +181,7 @@ def project(events):
         elif kind == 'verified':
             out.update(verified=True, verified_at=p['verified_at'])
         elif kind == 'decision':
-            out['accepted'] = 'accepted' if p['decision'] == 'accept' else 'rejected'
+            out['accepted'] = 'accepted' if p['decision'] in {'accept', 'accept_and_apply'} else 'rejected'
         elif kind in {'invalidated', 'discarded'}:
             out['validity'] = ('discarded' if kind == 'discarded' else
                                'stale' if p['reason'] == 'stale' else 'invalid')
@@ -280,7 +293,7 @@ class DeliveryLedger:
         """
         folder = self.root / sealed.run_id / 'checks' / payload['check_id']
         def read(name):
-            raw = dw._read(folder, name, 32 * 1024 * 1024)
+            raw = dw._read(folder, name, 32 * 1024 * 1024, check_streams=True)
             _require(raw is not None, 'Missing archived check evidence: ' + name)
             return raw
         core = read('core.receipt.json')
@@ -321,8 +334,8 @@ class DeliveryLedger:
 
     @staticmethod
     def _source_binding(sealed):
-        snapshot = validator.decode_json(dw._read(sealed.path, 'snapshot.receipt.json', 32 * 1024 * 1024))
-        source = validator.decode_json(dw._read(sealed.path, 'source.manifest.json', 32 * 1024 * 1024))
+        snapshot = validator.decode_json(dw._read(sealed.path, 'snapshot.receipt.json', 32 * 1024 * 1024, check_streams=True))
+        source = validator.decode_json(dw._read(sealed.path, 'source.manifest.json', 32 * 1024 * 1024, check_streams=True))
         repo = Path(snapshot['repo_path'])
         _require(dw._identity(dw._directory(repo)) == snapshot['repo_identity'], 'Source identity changed; invalidate')
         observed = dw._source(repo, snapshot['read_scope'], snapshot['write_scope'],
@@ -391,13 +404,13 @@ class DeliveryLedger:
             sealed = self._seal(row)
         if kind not in {'invalidated', 'discarded'} and not (kind == 'decision' and payload['decision'] == 'reject'):
             verify_delivery(sealed)  # no filesystem/Git/scanner work under the writer lock
-            if not (kind == 'decision' and payload['decision'] == 'accept'):
+            if not (kind == 'decision' and payload['decision'] in {'accept', 'accept_and_apply'}):
                 self._source_binding(sealed)
         if kind == 'check_finished':
             self._check_evidence(sealed, payload)
         if kind == 'check_started' and 'previous_check_id' in payload:
             staging = self.root / sealed.run_id / 'checks' / (payload['previous_check_id'] + '.pending')
-            raw = dw._read(staging, 'LAUNCHED')
+            raw = dw._read(staging, 'LAUNCHED', check_streams=True)
             _require(raw is not None and sha256(raw).hexdigest() == payload['interrupted_launch_sha256'],
                      'Interrupted launch record hash mismatch')
             try:
@@ -418,11 +431,11 @@ class DeliveryLedger:
             _require(view['seq'] == expected_seq, 'Delivery CAS conflict; reread its projection')
             _require(payload['receipt_sha256'] == row['receipt_sha256'], 'Delivery receipt mismatch')
             run = db.execute('SELECT * FROM runs WHERE run_id=?', (row['run_id'],)).fetchone()
+            now, seq = timestamp(self.ledger.clock()), expected_seq + 1
             try:
-                self._validate(db, run, history, view, kind, payload)
+                self._validate(db, run, history, view, kind, payload, now=now)
             except (TypeError, KeyError, AttributeError) as exc:
                 raise LedgerError(20, 'Malformed delivery evidence') from exc
-            now, seq = timestamp(self.ledger.clock()), expected_seq + 1
             saved = self._insert(db, delivery_id, seq, operation_id, kind, actor, now, payload)
             evidence = dict(delivery_id=delivery_id, delivery_seq=seq, receipt_sha256=row['receipt_sha256'])
             if kind == 'check_finished':
@@ -443,7 +456,7 @@ class DeliveryLedger:
             elif kind in {'invalidated', 'discarded'} and run['state'] in {'COLLECTING', 'DELIVERED'}:
                 self.ledger._transition(db, run, 'FAILED', reason=payload['reason'], evidence=evidence)
             elif kind == 'decision':
-                accepted = payload['decision'] == 'accept'
+                accepted = payload['decision'] in {'accept', 'accept_and_apply'}
                 if not accepted:
                     discarded = dict(schema_version=1, receipt_sha256=row['receipt_sha256'], reason='user_rejected',
                                      observation_sha256=payload['decision_sha256'])
@@ -458,7 +471,7 @@ class DeliveryLedger:
             return saved
 
     @staticmethod
-    def _validate(db, run, history, view, kind, p):
+    def _validate(db, run, history, view, kind, p, *, now=None):
         sealed = history[0]['payload']
         if kind == 'invalidated':
             return  # never rewrite success/acceptance history, but block future access
@@ -469,10 +482,13 @@ class DeliveryLedger:
             grant = db.execute('SELECT card_id FROM grants WHERE grant_id=?', (run['grant_id'],)).fetchone()
             _require(p['decision_ref'] not in {run['grant_id'], grant['card_id'], sealed['card_sha256']},
                      'Card approval cannot be reused as a final decision')
-            if p['decision'] == 'accept':
+            if p['decision'] in {'accept', 'accept_and_apply'}:
                 verified = next((e['payload'] for e in reversed(history) if e['kind'] == 'verified'), None)
                 _require(run['state'] == 'SUCCEEDED' and view['verified'] and view['gate'] == 'ready'
                          and verified['verification_receipt_sha256'] == p['verification_receipt_sha256'], 'Verified receipt required')
+                if p['decision'] == 'accept_and_apply':
+                    _require(now is not None and datetime.fromisoformat(now) < datetime.fromisoformat(p['expires_at']),
+                             'Decision or verification has expired')
             else:
                 _require(p['verification_receipt_sha256'] is None, 'Rejection must not claim a verification receipt')
             return

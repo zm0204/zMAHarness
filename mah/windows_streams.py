@@ -35,9 +35,11 @@ def _end_of_streams():
 def has_named_data_stream(path):
     if os.name != "nt":
         return False
-    # The caller has already verified the local, absolute parent directories.
+    # Normalize relative or '..' paths lexically without resolving symlinks before adding \\?\ prefix.
+    raw_path = os.fspath(path)
+    extended = raw_path if raw_path.startswith("\\\\?\\") else "\\\\?\\" + os.path.abspath(raw_path)
     data = _FindStreamData()
-    handle = _find_first("\\\\?\\" + os.fspath(path), 0, ctypes.byref(data), 0)
+    handle = _find_first(extended, 0, ctypes.byref(data), 0)
     if handle == INVALID_HANDLE_VALUE:
         return _end_of_streams()
     try:

@@ -24,7 +24,8 @@ from .atomic_io import atomic_write
 from .audit import audit_run
 from .db import connect_read_only
 from .delivery_artifact import DeliveryLimits, SealedDelivery
-from .delivery_ledger import DeliveryLedger
+from .delivery_ledger import _events as _delivery_events, project as _project_delivery
+from .delivery_service import DeliveryService
 from .ledger import (DELEGATE_TEMPLATE, IDENTIFIER, RUN_ID, SHA256, LedgerError, bound_scope,
                      digest as ledger_digest, grant_failure, path_identity, timestamp, valid_id)
 from .run_manager import _publish, _result_document, check_write_task
@@ -41,10 +42,24 @@ scenario = sys.argv[1]
 payload = json.loads(sys.stdin.buffer.read().decode("utf-8"))
 if scenario == "timeout":
     time.sleep(60)
-workspace = pathlib.Path(payload["workspace"])
+workspace = pathlib.Path(payload["workspace"]).resolve()
 for rel, text in payload["edits"].items():
-    target = workspace / rel
+    if not isinstance(rel, str) or not rel or rel.startswith("/") or "\\\\" in rel or ":" in rel:
+        raise SystemExit(91)
+    parts = rel.split("/")
+    if any(p in ("", ".", "..", ".git") for p in parts):
+        raise SystemExit(91)
+    current = workspace
+    for part in parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            raise SystemExit(91)
+    target = current / parts[-1]
+    if target.is_symlink():
+        raise SystemExit(91)
     target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.parent.resolve().is_relative_to(workspace):
+        raise SystemExit(91)
     target.write_bytes(text.encode("utf-8"))
 if scenario == "interrupted":
     os._exit(73)
@@ -187,15 +202,68 @@ def _location(repo, storage, task_id):
 
 
 def _read_checked(root, path, limit, expected_mode=None, *, check_streams=False):
-    """Read a regular file without following symlinks; on POSIX verify mode on the open fd."""
+    """Read a regular file without following symlinks; verify identity/mode on the open fd."""
     dw._path(path)
     root = dw._directory(root)
-    if os.name == "nt":
-        raw = dw._read(root, path, limit, check_streams=check_streams)
-        _require(raw is not None, "Missing participant file")
-        return raw
-
     parts = path.split("/")
+    if os.name == "nt":
+        current = root
+        for part in parts[:-1]:
+            current /= part
+            _require(os.path.lexists(current), "Missing participant file")
+            dw._info(current, True)
+            _require(not os.path.lexists(current / ".git"), "Snapshot cannot cross a nested Git repository")
+        target = root / path
+        _require(os.path.lexists(target), "Missing participant file")
+        linfo = dw._info(target)
+        if check_streams:
+            try:
+                named = dw.has_named_data_stream(target)
+            except OSError as exc:
+                raise LedgerError(30, "無法完整列舉檔案的 Windows 資料流") from exc
+            _require(not named, "檔案含有非預設的 Windows 資料流（ADS）")
+        fd = None
+        try:
+            fd = os.open(target, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            info = os.fstat(fd)
+            _require(stat.S_ISREG(info.st_mode) and bool(info.st_ino) and info.st_nlink == 1
+                     and (info.st_dev, info.st_ino) == (linfo.st_dev, linfo.st_ino),
+                     "Snapshot refuses links, reparse points and special files")
+            _require(info.st_size <= limit, "Snapshot file byte budget exceeded")
+            chunks, total = [], 0
+            while total <= limit:
+                chunk = os.read(fd, min(65536, limit + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            raw = b"".join(chunks)
+            after = os.fstat(fd)
+            _require((after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+                     == (info.st_dev, info.st_ino, len(raw), info.st_mtime_ns),
+                     "Participant changed during read")
+        except FileNotFoundError as exc:
+            raise LedgerError(20, "Missing participant file") from exc
+        except OSError as exc:
+            raise LedgerError(20, "Snapshot refuses links, reparse points and special files") from exc
+        finally:
+            if fd is not None:
+                os.close(fd)
+        if check_streams:
+            try:
+                named_after = dw.has_named_data_stream(target)
+            except OSError as exc:
+                raise LedgerError(30, "無法完整列舉檔案的 Windows 資料流") from exc
+            _require(not named_after, "檔案含有非預設的 Windows 資料流（ADS）")
+        _require(len(raw) <= limit, "Snapshot file byte budget exceeded")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise LedgerError(20, "Snapshot requires UTF-8 text without secrets, NUL or LFS pointers") from exc
+        if ("\0" in text or dw.SECRET_TEXT.search(text)
+                or text.lstrip("\ufeff").startswith("version https://git-lfs.github.com/spec/v1")):
+            raise LedgerError(20, "Snapshot requires UTF-8 text without secrets, NUL or LFS pointers")
+        return raw
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     dfd = None
@@ -485,12 +553,104 @@ def stage_pair(pair, *, staging_root=None):
         yield Candidate(target, a[2], b[2], dw._digest(result))
 
 
+def _verify_sealed_worker(pair, worker_sealed):
+    """Verify a pinned C2 delivery matches the worker snapshot and return (receipt, files, changes)."""
+    right_receipt, _, right_base = dw._load(pair.worker, allow_missing=True)
+    _require(all(a == "modify" for a in right_receipt["write_scope"].values()),
+             "Only modifications are supported")
+    delivery_receipt = artifact.verify_delivery(worker_sealed)
+    _require(delivery_receipt["run_id"] == pair.worker.run_id
+             and delivery_receipt["snapshot_receipt_sha256"] == pair.worker.receipt_sha256
+             and delivery_receipt["base_manifest_sha256"] == right_receipt["base_manifest_sha256"]
+             and delivery_receipt["base_modes"] == right_receipt["modes"],
+             "Worker sealed delivery does not match bound snapshot")
+    candidate_manifest = json.loads(
+        dw._read(worker_sealed.path, "candidate.manifest.json", 32 * artifact.MIB, check_streams=True)
+    )
+    current = candidate_manifest["files"]
+    _require(current.keys() == right_base["files"].keys(), "Unexpected file addition or deletion")
+    allowed = right_receipt["write_scope"]
+    changes = []
+    for path, entry in current.items():
+        if os.name != "nt":
+            _require(delivery_receipt["candidate_modes"].get(path) == right_receipt["modes"][path],
+                     "Worker sealed delivery changed file mode")
+        if entry != right_base["files"][path]:
+            _require(path in allowed, "Read-only input changed")
+            changes.append(path)
+    _require(changes, "Worker sealed delivery has no file changes")
+    return right_receipt, current, tuple(sorted(changes)), delivery_receipt
+
+
+@contextmanager
+def _stage_pair_from_sealed_worker(pair, worker_sealed, *, staging_root=None):
+    """Stage controller workspace + verified sealed Worker candidate (never mutable worker workspace)."""
+    left, right = pair.controller, pair.worker
+    _require(left.repo == right.repo and left.worktree_root == right.worktree_root
+             and left.run_id.startswith("controller-") and right.run_id.startswith("worker-"),
+             "Mismatched participant bindings")
+    _require(_read_receipt(left.runs_root) == pair._receipt(), "Participant bindings changed")
+    a = _collect(left)
+    b_receipt, b_files, b_changes, delivery_receipt = _verify_sealed_worker(pair, worker_sealed)
+    left_writes, right_writes, pure_shared = _pair_scope_layout(a[0], b_receipt, pair.shared_visibility)
+    if pair.shared_visibility:
+        expected_keys = pure_shared | left_writes | right_writes
+        _require(a[1].keys() == expected_keys and b_files.keys() == expected_keys,
+                 "Overlapping or inconsistent scopes")
+    else:
+        _require(a[1].keys() & b_files.keys() == pure_shared, "Overlapping or inconsistent scopes")
+    _require(all(a[1][p] == b_files[p] and a[0]["modes"][p] == delivery_receipt["candidate_modes"][p]
+                 for p in pure_shared),
+             "Shared input differs between participants")
+
+    files = {}
+    sources = []
+    for path in sorted(pure_shared | left_writes):
+        files[path] = a[1][path]
+        sources.append((left.workspace, a[0]["modes"][path], path, a[1][path]))
+    sealed_candidate = worker_sealed.path / "candidate"
+    for path in sorted(right_writes):
+        files[path] = b_files[path]
+        sources.append((sealed_candidate, delivery_receipt["candidate_modes"][path], path, b_files[path]))
+
+    limits = dw.SnapshotLimits()
+    _require(sum(f["bytes"] for f in files.values()) <= limits.max_bytes, "Candidate too large")
+    _require(_baseline(left.repo, sorted(files)) == pair.baseline, "Stale common baseline")
+    staging = _resolve_staging_root(pair, staging_root)
+    with TemporaryDirectory(dir=staging, prefix="candidate-") as folder:
+        target = Path(folder)
+        expected_modes = {}
+        for source_root, mode, path, entry in sources:
+            raw = _read_checked(source_root, path, limits.max_file_bytes, mode, check_streams=True)
+            _require(dw._entry(raw) == entry, "Participant changed during staging")
+            dest = target / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with dest.open("xb") as stream:
+                stream.write(raw)
+            if os.name != "nt":
+                dest.chmod(0o755 if mode == "100755" else 0o644)
+            expected_modes[path] = mode
+        result = dw.inventory(target, limits, check_streams=True)
+        _require(result["files"] == files, "Candidate differs from checked inputs")
+        if os.name != "nt":
+            for path, mode in expected_modes.items():
+                raw = _read_checked(target, path, limits.max_file_bytes, mode)
+                _require(dw._entry(raw) == files[path], "Candidate mode or bytes changed during staging")
+        dw.check_source(left)
+        dw.check_source(right)
+        _require(_collect(left) == a, "Controller changed during staging")
+        _require(_verify_sealed_worker(pair, worker_sealed)[:3] == (b_receipt, b_files, b_changes),
+                 "Worker sealed delivery changed during staging")
+        yield Candidate(target, a[2], b_changes, dw._digest(result))
+
+
 def _snapshot_dict(binding):
     return {k: str(v) if isinstance(v, Path) else v for k, v in asdict(binding).items()}
 
 
 def propose_joint_task(manager, pair, *, task, model="offline-double", effort="low",
-                       timeout_seconds=60, ttl_minutes=60, card_id=None, adapter="fake"):
+                       timeout_seconds=60, ttl_minutes=60, card_id=None, adapter="fake",
+                       acceptance_plan=()):
     """Persist a joint task proposal in GrantLedger. Does not approve or dispatch anything."""
     _require(adapter == "fake", "Joint collaboration currently allows offline fake adapter only", code=10)
     _require(isinstance(pair, Pair), "A prepared Pair is required")
@@ -516,6 +676,9 @@ def propose_joint_task(manager, pair, *, task, model="offline-double", effort="l
     _require(manager.ledger.get_run(pair.worker.run_id) is None,
              "Worker run already exists; inspect existing state instead of proposing again")
 
+    _require(isinstance(acceptance_plan, (list, tuple))
+             and all(isinstance(item, dict) for item in acceptance_plan),
+             "acceptance_plan must be a sequence of test specifications", code=2)
     limits = asdict(DeliveryLimits())
     policy = {"kind": "diff", "core_version": "directory-v1", "limits": limits, "modules": [], "module_roots": []}
     delivery_scope = {
@@ -526,7 +689,7 @@ def propose_joint_task(manager, pair, *, task, model="offline-double", effort="l
         "profile": _JOINT_PROFILE,
         "policy": policy,
         "limits": limits,
-        "acceptance_plan": [],
+        "acceptance_plan": list(acceptance_plan),
         "joint_task": {
             "version": 1,
             "task_id": pair.task_id,
@@ -722,17 +885,32 @@ def _inspect_workspace(binding):
     return ("ready" if changes else "pending"), changes, None
 
 
+def _read_run_and_delivery(manager, run_id):
+    """Read Run status and Delivery projection from a single read-only SQLite snapshot."""
+    with closing(connect_read_only(manager.database)) as db:
+        db.execute("BEGIN")
+        run = db.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        if run is None:
+            return None, None
+        status = manager._summary(db, run)
+        row = db.execute("SELECT * FROM deliveries WHERE run_id = ?", (run_id,)).fetchone()
+        delivery = None
+        if row is not None:
+            delivery = dict(row) | _project_delivery(_delivery_events(db, row["delivery_id"]))
+    return status, delivery
+
+
 def _read_worker_result(manager, worker_run):
     if worker_run["completion_evidence"] != "verified":
         return None, "Worker completion evidence is missing or invalid"
     if worker_run.get("exit_code") not in (None, 0):
         return None, "Worker exited with nonzero status"
-    path = manager._directory(worker_run["run_id"]) / "result.json"
+    run_dir = manager._directory(worker_run["run_id"])
     try:
-        if path.is_symlink():
-            return None, "Worker result artifact must not be a symlink"
-        raw = path.read_bytes()
-    except OSError:
+        raw = dw._read(run_dir, "result.json", 2 * 1024 * 1024, check_streams=True)
+    except (LedgerError, OSError) as exc:
+        return None, f"Worker result artifact cannot be read safely: {exc}"
+    if raw is None:
         return None, "Worker result artifact cannot be read"
     document = _result_document(raw, worker_run, manager.max_summary_chars)
     if document is None:
@@ -742,6 +920,42 @@ def _read_worker_result(manager, worker_run):
     payload = document["template_payload"]
     if payload.get("commands_run") != [] or not isinstance(payload.get("changed_files"), list):
         return None, "Worker result violates restricted edit contract"
+    if worker_run.get("template") == DELEGATE_TEMPLATE:
+        result_hash = sha256(raw).hexdigest()
+        try:
+            capture_raw = dw._read(run_dir, "capture.json", 2 * 1024 * 1024, check_streams=True)
+            receipt_raw = dw._read(run_dir, "process.receipt.json", 2 * 1024 * 1024, check_streams=True)
+            if capture_raw is None or receipt_raw is None:
+                return None, "Worker delegate execution evidence is missing"
+            capture = json.loads(capture_raw)
+            process_receipt = json.loads(receipt_raw)
+        except (LedgerError, OSError, ValueError):
+            return None, "Worker delegate execution evidence is unreadable or malformed"
+        capture_ok = (
+            isinstance(capture, dict)
+            and capture.get("run_id") == worker_run["run_id"]
+            and capture.get("task_sha256") == worker_run["task_sha256"]
+            and capture.get("result_sha256") == result_hash
+            and valid_id(SHA256, capture.get("invocation_sha256"))
+            and capture.get("exit_code") == 0
+            and capture.get("termination") == "exited"
+            and capture.get("capture_complete") is True
+            and capture.get("timed_out") is False
+            and capture.get("partial") is False
+            and capture.get("truncated") is False
+            and capture.get("command_violation") is False
+        )
+        receipt_ok = (
+            isinstance(process_receipt, dict)
+            and process_receipt.get("run_id") == worker_run["run_id"]
+            and process_receipt.get("task_sha256") == worker_run["task_sha256"]
+            and process_receipt.get("invocation_sha256") == capture.get("invocation_sha256")
+            and process_receipt.get("tree_empty") is True
+            and process_receipt.get("capture_complete") is True
+            and process_receipt.get("capture_sha256") == sha256(capture_raw).hexdigest()
+        )
+        if not (capture_ok and receipt_ok):
+            return None, "Worker delegate execution evidence is incomplete or invalid"
     try:
         declared = tuple(dw._paths(payload["changed_files"]))
     except LedgerError as exc:
@@ -760,6 +974,8 @@ def assess_joint_task(observation):
     worker_ws_state = observation["worker_ws_state"]
     worker_changes = observation["worker_changes"]
     worker_run = observation["worker_run"]
+    worker_delivery = observation.get("worker_delivery")
+    worker_delivery_error = observation.get("worker_delivery_error")
     declared_changes = observation["declared_changes"]
     result_error = observation["result_error"]
     reasons = list(observation["reasons"])
@@ -775,6 +991,7 @@ def assess_joint_task(observation):
         worker_state = "not_started"
     else:
         run_state = worker_run["state"]
+        acceptance = worker_run.get("acceptance_status")
         proc_status = (worker_run.get("process_evidence") or {}).get("status")
         if run_state in ("RESERVED", "PREPARED"):
             worker_state = "incomplete_launch"
@@ -795,7 +1012,28 @@ def assess_joint_task(observation):
             worker_state = "failed"
             reasons.append(f"Worker run ended without deliverable result ({run_state})")
         elif run_state in ("COLLECTING", "DELIVERED", "SUCCEEDED"):
-            if result_error is not None:
+            if acceptance in ("REJECTED", "DISCARDED"):
+                worker_state = "rejected"
+                reasons.append(f"Worker delivery was {acceptance.lower()}")
+            elif acceptance == "MERGED":
+                worker_state = "merged"
+                reasons.append("Worker delivery has already been merged")
+            elif worker_delivery is not None and worker_delivery.get("validity") != "valid":
+                worker_state = "invalid_delivery"
+                reasons.append(f"Worker delivery is {worker_delivery.get('validity') or 'invalid'}")
+            elif worker_delivery is not None and worker_delivery.get("accepted") == "rejected":
+                worker_state = "rejected"
+                reasons.append("Worker delivery was rejected")
+            elif worker_delivery is not None and worker_delivery.get("gate") == "blocked":
+                worker_state = "gate_blocked"
+                reasons.append("Worker delivery was blocked by the security gate")
+            elif worker_delivery is not None and worker_delivery.get("gate") != "ready":
+                worker_state = "gate_pending"
+                reasons.append("Worker delivery gate check is still pending")
+            elif worker_delivery_error is not None:
+                worker_state = "invalid_delivery"
+                reasons.append(worker_delivery_error)
+            elif result_error is not None:
                 worker_state = "invalid_result"
                 reasons.append(result_error)
             elif worker_ws_state == "invalid":
@@ -825,9 +1063,10 @@ def assess_joint_task(observation):
     if worker_state == "running":
         action = "observe_running"
     elif worker_state in ("incomplete_launch", "recoverable_result", "uncertain",
-                          "completed_no_changes", "invalid_result", "invalid_workspace"):
+                          "completed_no_changes", "invalid_result", "invalid_workspace",
+                          "invalid_delivery", "gate_pending"):
         action = "stop_and_inspect"
-    elif worker_state == "failed":
+    elif worker_state in ("failed", "rejected", "merged", "gate_blocked"):
         action = "blocked"
     elif worker_state == "not_started":
         if record.card_status == "REJECTED":
@@ -891,13 +1130,9 @@ def inspect_joint_task(manager, storage, *, card_id=None, grant_id=None):
     now = timestamp(manager.ledger.clock())
     reasons = []
 
-    worker_run = None
-    with closing(connect_read_only(manager.database)) as db:
-        row = db.execute("SELECT 1 FROM runs WHERE run_id = ?", (record.worker_run_id,)).fetchone()
-    if row is not None:
-        worker_run = manager.status(record.worker_run_id)
-        if record.grant_id is not None and worker_run["grant_id"] != record.grant_id:
-            reasons.append("Worker run belongs to a different grant")
+    worker_run, worker_delivery = _read_run_and_delivery(manager, record.worker_run_id)
+    if worker_run is not None and record.grant_id is not None and worker_run["grant_id"] != record.grant_id:
+        reasons.append("Worker run belongs to a different grant")
 
     pair = None
     pair_ok = False
@@ -912,13 +1147,29 @@ def inspect_joint_task(manager, storage, *, card_id=None, grant_id=None):
 
     controller_state, controller_changes = "unavailable", ()
     worker_ws_state, worker_changes = "unavailable", ()
+    worker_delivery_error = None
     if pair is not None:
         controller_state, controller_changes, ctrl_err = _inspect_workspace(pair.controller)
         if ctrl_err:
             reasons.append(f"Controller workspace: {ctrl_err}")
-        worker_ws_state, worker_changes, wrk_err = _inspect_workspace(pair.worker)
-        if wrk_err:
-            reasons.append(f"Worker workspace: {wrk_err}")
+        if worker_delivery is not None:
+            if (worker_delivery["validity"] == "valid" and worker_delivery["gate"] == "ready"
+                    and worker_delivery["accepted"] != "rejected"):
+                worker_sealed = SealedDelivery(
+                    worker_delivery["run_id"],
+                    manager.root / worker_delivery["run_id"] / "delivery" / worker_delivery["run_id"],
+                    worker_delivery["receipt_sha256"],
+                )
+                try:
+                    _, _, worker_changes, _ = _verify_sealed_worker(pair, worker_sealed)
+                    worker_ws_state = "ready"
+                except (LedgerError, OSError, ValueError) as exc:
+                    worker_ws_state = "invalid"
+                    worker_delivery_error = f"Worker sealed delivery verification failed: {exc}"
+        else:
+            worker_ws_state, worker_changes, wrk_err = _inspect_workspace(pair.worker)
+            if wrk_err:
+                reasons.append(f"Worker workspace: {wrk_err}")
 
     declared_changes, result_error = None, None
     if worker_run is not None and worker_run["state"] in ("COLLECTING", "DELIVERED", "SUCCEEDED"):
@@ -941,6 +1192,8 @@ def inspect_joint_task(manager, storage, *, card_id=None, grant_id=None):
         "worker_ws_state": worker_ws_state,
         "worker_changes": worker_changes,
         "worker_run": worker_run,
+        "worker_delivery": worker_delivery,
+        "worker_delivery_error": worker_delivery_error,
         "declared_changes": declared_changes,
         "result_error": result_error,
         "reasons": reasons,
@@ -948,16 +1201,13 @@ def inspect_joint_task(manager, storage, *, card_id=None, grant_id=None):
 
 
 def observe_joint_worker(manager, *, grant_id):
-    """Build a read-only joint_ledger observation for the bound worker Run."""
+    """Build a pure read-only joint_ledger observation for the bound worker Run."""
     record = load_joint_record(manager.ledger, grant_id=grant_id)
-    with closing(connect_read_only(manager.database)) as db:
-        row = db.execute("SELECT 1 FROM runs WHERE run_id = ?", (record.worker_run_id,)).fetchone()
-    _require(row is not None, "Worker run has not started")
-    status = manager.status(record.worker_run_id)
+    _require(record.worker_runs_root == manager.root,
+             "Worker control directory does not match this Run Manager", code=10)
+    status, delivery = _read_run_and_delivery(manager, record.worker_run_id)
+    _require(status is not None, "Worker run has not started")
     audit = audit_run(manager.database, record.worker_run_id)
-    delivery = None
-    if audit["delivery"] is not None:
-        delivery = DeliveryLedger(manager.ledger, manager.root).show(audit["delivery"]["delivery_id"])
     return joint_ledger.observation(
         status,
         observed_at=timestamp(manager.ledger.clock()),
@@ -966,12 +1216,20 @@ def observe_joint_worker(manager, *, grant_id):
     )
 
 
-def reconcile_joint_task(manager, storage, *, grant_id):
+def reconcile_joint_task(manager, storage, *, grant_id, action=None, reason=None):
     """Safely reconcile an existing worker run without ever launching or redispatching."""
+    _require(action in (None, "mark_failed"), "Only safe reconciliation or mark_failed is supported", code=2)
     record = load_joint_record(manager.ledger, grant_id=grant_id)
-    run = manager.ledger.get_run(record.worker_run_id)
-    if run is not None and run["state"] in ("RESERVED", "PREPARED", "LAUNCHING", "RUNNING",
-                                            "TIMED_OUT", "SUBMISSION_UNKNOWN"):
+    _require(record.worker_runs_root == manager.root,
+             "Worker control directory does not match this Run Manager", code=10)
+    run, delivery = _read_run_and_delivery(manager, record.worker_run_id)
+    if action == "mark_failed":
+        _require(run is not None, "Worker run has not started")
+        DeliveryService(manager).resolve(record.worker_run_id, action="mark_failed", reason=reason)
+    elif delivery is not None:
+        DeliveryService(manager).resolve(record.worker_run_id, action=None)
+    elif run is not None and run["state"] in ("RESERVED", "PREPARED", "LAUNCHING", "RUNNING",
+                                              "TIMED_OUT", "SUBMISSION_UNKNOWN"):
         manager.resolve(record.worker_run_id, action=None)
     return inspect_joint_task(manager, storage, grant_id=grant_id)
 
@@ -1000,6 +1258,8 @@ def dispatch_joint_worker(manager, storage, *, grant_id, task, edits=None, scena
     edit_map = {} if edits is None else dict(edits)
     _require(all(isinstance(k, str) and isinstance(v, str) for k, v in edit_map.items()),
              "Offline worker edits must map relative paths to text strings", code=2)
+    if edit_map:
+        dw._paths(list(edit_map))
     if scenario == "no_change":
         edit_map = {}
 
@@ -1069,6 +1329,7 @@ def dispatch_joint_worker(manager, storage, *, grant_id, task, edits=None, scena
         "result": result_template,
     }, ensure_ascii=False).encode("utf-8")
     environment = {key: os.environ[key] for key in ("SystemRoot",) if key in os.environ}
+    containment = "windows-job" if os.name == "nt" else "linux-subreaper"
     process = None
     try:
         process = subprocess.Popen(
@@ -1079,13 +1340,42 @@ def dispatch_joint_worker(manager, storage, *, grant_id, task, edits=None, scena
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        owner = manager.mark_running(pair.worker.run_id, pid=process.pid)
+        owner = manager.mark_running(pair.worker.run_id, pid=process.pid, write_containment=containment)
         wait_limit = 0.2 if scenario == "timeout" else record.timeout_seconds
         try:
             stdout, _stderr = process.communicate(worker_input, timeout=wait_limit)
         except subprocess.TimeoutExpired:
             process.kill()
             process.communicate()
+            timeout_capture = {
+                "run_id": pair.worker.run_id,
+                "invocation_sha256": invocation_hash,
+                "task_sha256": record.task_sha256,
+                "result_sha256": None,
+                "exit_code": None,
+                "termination": "timeout",
+                "capture_complete": False,
+                "timed_out": True,
+                "rate_limited": False,
+                "cancelled": False,
+                "partial": True,
+                "truncated": False,
+                "command_violation": False,
+            }
+            timeout_capture_raw = dw.canonical(timeout_capture)
+            timeout_receipt = {
+                "run_id": pair.worker.run_id,
+                "invocation_sha256": invocation_hash,
+                "task_sha256": record.task_sha256,
+                "owner_identity": {"pid": owner["pid"], "creation_identity": owner["identity"]},
+                "containment": containment,
+                "tree_empty": True,
+                "capture_complete": False,
+                "capture_sha256": dw._hash(timeout_capture_raw),
+            }
+            run_dir = manager._directory(pair.worker.run_id)
+            _publish(run_dir / "capture.json", timeout_capture_raw)
+            _publish(run_dir / "process.receipt.json", dw.canonical(timeout_receipt))
             manager.timeout(pair.worker.run_id)
             return inspect_joint_task(manager, storage, grant_id=grant_id)
 
@@ -1128,7 +1418,7 @@ def dispatch_joint_worker(manager, storage, *, grant_id, task, edits=None, scena
             "invocation_sha256": invocation_hash,
             "task_sha256": record.task_sha256,
             "owner_identity": {"pid": owner["pid"], "creation_identity": owner["identity"]},
-            "containment": "windows-job" if os.name == "nt" else "linux-subreaper",
+            "containment": containment,
             "tree_empty": True,
             "capture_complete": True,
             "capture_sha256": dw._digest(capture),
@@ -1147,6 +1437,9 @@ def dispatch_joint_worker(manager, storage, *, grant_id, task, edits=None, scena
         _publish(run_dir / "DONE", dw.canonical(done))
         manager.record_exit(pair.worker.run_id, 0)
     except (OSError, ValueError, KeyboardInterrupt):
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.communicate()
         manager.mark_write_submission_unknown(pair.worker.run_id)
         raise
     finally:
@@ -1159,7 +1452,11 @@ def dispatch_joint_worker(manager, storage, *, grant_id, task, edits=None, scena
 
 @contextmanager
 def stage_joint_candidate(manager, storage, *, grant_id, staging_root=None):
-    """Yield a checked temporary candidate only when Ledger and both workspaces are ready."""
+    """Yield a checked temporary candidate only when Ledger and both sides are ready.
+
+    When a sealed C2 Worker delivery exists, Worker bytes are read strictly from the
+    verified sealed archive (never from the mutable Worker workspace).
+    """
     record, pair = open_joint_pair(manager, storage, grant_id=grant_id)
     status = inspect_joint_task(manager, storage, grant_id=grant_id)
     now = timestamp(manager.ledger.clock())
@@ -1170,11 +1467,39 @@ def stage_joint_candidate(manager, storage, *, grant_id, staging_root=None):
     _require(status.authorized, "An approved active grant is required", code=10)
     _require(status.can_stage and status.action == "ready_to_stage",
              "; ".join(status.reasons) or "Joint task is not ready to stage")
-    with stage_pair(pair, staging_root=staging_root) as candidate:
-        run = manager.ledger.get_run(record.worker_run_id)
-        _require(run is not None and run["state"] in ("COLLECTING", "DELIVERED", "SUCCEEDED"),
-                 "Worker run state changed during staging")
-        yield candidate
+    run_before, delivery_before = _read_run_and_delivery(manager, record.worker_run_id)
+    _require(run_before is not None
+             and run_before["acceptance_status"] not in ("REJECTED", "DISCARDED", "MERGED"),
+             "Worker run acceptance status blocks staging")
+    if delivery_before is not None:
+        _require(delivery_before["validity"] == "valid"
+                 and delivery_before["gate"] == "ready"
+                 and delivery_before["accepted"] != "rejected",
+                 "Worker delivery is not valid and gate-ready")
+        worker_sealed = SealedDelivery(
+            delivery_before["run_id"],
+            manager.root / delivery_before["run_id"] / "delivery" / delivery_before["run_id"],
+            delivery_before["receipt_sha256"],
+        )
+        with _stage_pair_from_sealed_worker(pair, worker_sealed, staging_root=staging_root) as candidate:
+            run_after, delivery_after = _read_run_and_delivery(manager, record.worker_run_id)
+            _require(run_after is not None
+                     and run_after["state"] in ("DELIVERED", "SUCCEEDED")
+                     and run_after["acceptance_status"] not in ("REJECTED", "DISCARDED", "MERGED")
+                     and delivery_after == delivery_before,
+                     "Worker run or delivery state changed during staging")
+            yield candidate
+    else:
+        _require(run_before["state"] == "COLLECTING" and run_before["acceptance_status"] == "PENDING",
+                 "Unsealed worker run must be COLLECTING and PENDING to stage")
+        with stage_pair(pair, staging_root=staging_root) as candidate:
+            run_after, delivery_after = _read_run_and_delivery(manager, record.worker_run_id)
+            _require(run_after is not None
+                     and run_after["state"] == "COLLECTING"
+                     and run_after["acceptance_status"] == "PENDING"
+                     and delivery_after is None,
+                     "Worker run state changed during staging")
+            yield candidate
 
 
 def seal_joint_review(manager, storage, *, grant_id, archive_root, staging_root=None):
@@ -1182,14 +1507,20 @@ def seal_joint_review(manager, storage, *, grant_id, archive_root, staging_root=
     record, pair = open_joint_pair(manager, storage, grant_id=grant_id)
     _require(record.shared_visibility,
              "Shared baseline visibility is required for candidate review archiving")
-    with closing(connect_read_only(manager.database)) as db:
-        row = db.execute("SELECT delivery_id, run_id, receipt_sha256 FROM deliveries WHERE run_id = ?",
-                         (record.worker_run_id,)).fetchone()
-    _require(row is not None, "Worker delivery must be sealed before archiving joint review")
+    run, delivery = _read_run_and_delivery(manager, record.worker_run_id)
+    _require(run is not None and delivery is not None,
+             "Worker delivery must be sealed before archiving joint review")
+    _require(run["state"] == "SUCCEEDED"
+             and run["acceptance_status"] not in ("REJECTED", "DISCARDED", "MERGED")
+             and delivery["validity"] == "valid"
+             and delivery["gate"] == "ready"
+             and delivery["verified"] is True
+             and delivery["accepted"] != "rejected",
+             "Worker delivery must be valid, gate-ready, verified and not rejected before archiving joint review")
     worker_sealed = SealedDelivery(
-        row["run_id"],
-        manager.root / row["run_id"] / "delivery" / row["run_id"],
-        row["receipt_sha256"],
+        delivery["run_id"],
+        manager.root / delivery["run_id"] / "delivery" / delivery["run_id"],
+        delivery["receipt_sha256"],
     )
     with stage_joint_candidate(manager, storage, grant_id=grant_id, staging_root=staging_root) as candidate:
         return candidate_review.seal_candidate(

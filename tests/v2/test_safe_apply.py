@@ -1,5 +1,6 @@
 """Offline integration with the packaged stand-in and real disposable Git sources."""
 from dataclasses import replace
+from datetime import timedelta
 from hashlib import sha256
 import json
 import os
@@ -11,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from mah import delegate_workspace as dw, safe_apply as sa
-from mah.ledger import LedgerError
+from mah.ledger import LedgerError, timestamp
 import test_delivery_service as fixtures
 
 
@@ -30,7 +31,7 @@ class SafeApplyTests(unittest.TestCase):
         self.created = self.repo / 'created.txt'
         self.obsolete = self.repo / 'obsolete.txt'
 
-    def prepare(self, *, changed=False, accept=True):
+    def prepare(self, *, changed=False, accept=True, decision='accept_and_apply', expires_minutes=30):
         fx = self.fx
         fx.dispatch()
         self.run_id = fx.run_id
@@ -38,11 +39,15 @@ class SafeApplyTests(unittest.TestCase):
         path, _ = fx.evidence(changed=changed)
         fx.service.verify(self.run_id, path)
         if accept:
-            fx.decide()
+            extra = dict(decision=decision)
+            if decision == 'accept_and_apply':
+                extra['expires_at'] = timestamp(fx.now + timedelta(minutes=expires_minutes))
+            fx.decide(**extra)
             history = fx.service.history(self.run_id)
-            decision = history[-1]['payload']
-            self.approval = sa.ApplyDecision('accept_and_apply', self.run_id, decision['receipt_sha256'],
-                                             decision['verification_receipt_sha256'], decision['decision_sha256'])
+            dec = history[-1]['payload']
+            self.approval = sa.ApplyDecision('accept_and_apply', self.run_id, dec['receipt_sha256'],
+                                             dec['verification_receipt_sha256'], dec['decision_sha256'],
+                                             dec.get('report_sha256'), dec.get('acceptance_sha256'))
         self.git_before = git_bytes(self.repo)
         self.addCleanup(lambda: self.assertEqual(git_bytes(self.repo), self.git_before))
 
@@ -491,3 +496,37 @@ else:
                 sa._rollback(self.service, folder, dict(phase='applying', started=1), 'interrupted')
                 self.assertEqual(record.call_args.args[2], 'rolled_back')
         self.assertFalse(alias.exists())
+
+    def test_plain_accept_cannot_authorize_writes(self):
+        # Plain 'accept' (without explicit 'accept_and_apply') cannot authorize writes.
+        self.prepare(decision='accept')
+        with self.assertRaises(LedgerError):
+            self.apply()
+        self.assertIsNone(self.status())
+        self.original()
+
+    def test_expired_decision_and_ads_evidence_refused(self):
+        # Expired 'accept_and_apply' cannot authorize writes.
+        self.prepare(decision='accept_and_apply', expires_minutes=5)
+        self.fx.now += timedelta(minutes=6)
+        with self.assertRaises(LedgerError):
+            self.apply()
+        self.assertIsNone(self.status())
+        self.original()
+
+        # On Windows, ADS attached to archived delivery or check receipts must block apply.
+        if os.name == 'nt':
+            self.fx.now -= timedelta(minutes=6)
+            base = self.fx.snapshot.control.parent
+            for target in (base / 'delivery' / self.run_id / 'delivery.receipt.json',
+                           next((base / 'checks').glob('*/core.receipt.json'))):
+                with self.subTest(target=target):
+                    ads = Path(str(target) + ':extra')
+                    ads.write_bytes(b'hidden')
+                    try:
+                        with self.assertRaises(LedgerError):
+                            self.apply()
+                        self.assertIsNone(self.status())
+                        self.original()
+                    finally:
+                        ads.unlink()

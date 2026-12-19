@@ -98,8 +98,13 @@ def _integrated(left, right, merged):
 
 def _no_streams(root, names):
     if os.name == "nt":
+        base = dw._directory(root)
         for name in names:
-            _require(not dw.has_named_data_stream(root / name), "evidence contains ADS")
+            try:
+                named = dw.has_named_data_stream(base / name)
+            except OSError as exc:
+                raise LedgerError(30, "無法完整列舉檔案的 Windows 資料流") from exc
+            _require(not named, "evidence contains ADS")
 
 
 def _worker(sealed):
@@ -239,6 +244,7 @@ def _layout(controller, worker, candidate, archive_root):
         dw._outside(path)
         for other in paths[:i] + [controller.repo, controller.control]:
             _require(not path.is_relative_to(other) and not other.is_relative_to(path), "overlapping roots")
+    worker = da.SealedDelivery(worker.run_id, paths[1], worker.receipt_sha256)
     delivery = _worker(worker)
     # The original Worker workspace may no longer exist. Never open it.
     workspace = Path(_document(worker.path, "snapshot.receipt.json")["workspace_path"])
@@ -247,7 +253,7 @@ def _layout(controller, worker, candidate, archive_root):
     roots = [*paths, storage, controller.repo, controller.runs_root, workspace]
     _require(dw.TRUSTED_GIT and not any(Path(dw.TRUSTED_GIT).resolve().is_relative_to(p) for p in roots),
              "unsafe Git executable")
-    return storage, paths[-1], delivery
+    return storage, paths[-1], worker, delivery
 
 
 def _check_source(controller, worker, delivery):
@@ -279,7 +285,7 @@ def seal_candidate(controller, worker, candidate, *, task_id, task_sha256, archi
              and isinstance(worker, da.SealedDelivery), "expected controller snapshot and Worker delivery")
     merged = {} if merged is None else merged
     _require(isinstance(merged, dict), "expected resolution map")
-    storage, staged, delivery = _layout(controller, worker, candidate, archive_root)
+    storage, staged, worker, delivery = _layout(controller, worker, candidate, archive_root)
     snapshot, source, base_manifest = dw._load(controller)
     limits = dw._limits(snapshot["limits"])
     base_root = controller.control / "base"

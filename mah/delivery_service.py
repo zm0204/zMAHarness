@@ -25,7 +25,7 @@ def digest(value):
 
 def _timeout_evidence(folder, run):
     def read(name):
-        raw = dw._read(folder, name)
+        raw = dw._read(folder, name, check_streams=True)
         _require(raw is not None, f'缺少 {name}，無法確認逾時紀錄')
         try:
             doc = artifact._json(raw)
@@ -405,6 +405,10 @@ class DeliveryService:
     def _decision_document(self, run_id, delivery_id, path, kind):
         data, decision_hash = self._document(run_id, path)
         fields = (FIELDS[kind] - {'decision_sha256'}) | {'operation_id', 'delivery_id'}
+        if kind == 'decision' and data.get('decision') == 'accept_and_apply':
+            fields |= {'expires_at'}
+            if {'report_sha256', 'acceptance_sha256'} & data.keys():
+                fields |= {'report_sha256', 'acceptance_sha256'}
         _require(data.keys() == fields and valid_id(ID, data['operation_id']),
                  '決定檔缺少必要欄位、含有未知欄位或操作識別碼格式錯誤')
         _require(data.pop('delivery_id') == delivery_id, '決定屬於另一份交付')
@@ -423,7 +427,7 @@ class DeliveryService:
         if current['seq'] != view['seq'] or current['validity'] != 'valid' or current['gate'] != 'ready':
             return dict(exit_code=30, findings=self.show(delivery_id)['findings'])
         output = self._external(view['run_id'], output)
-        raw = dw._read(sealed.path, 'artifact.patch', artifact.MIB)
+        raw = dw._read(sealed.path, 'artifact.patch', artifact.MIB, check_streams=True)
         _publish(output, raw)
         record = dict(delivery_id=delivery_id, check_id=view['check_id'], override_seq=view['override_seq'],
                       receipt_sha256=sealed.receipt_sha256, patch_sha256=receipt['patch_sha256'], output=str(output))
@@ -483,7 +487,7 @@ class DeliveryService:
                          for t in tests for s in ('stdout', 'stderr')), '測試 log 必須位於驗收目錄以外')
         manifest = dw.inventory(root, allow_empty=True)
         modes = artifact._modes(root, manifest['files'], receipt['candidate_modes'])
-        candidate = validator.decode_json(dw._read(sealed.path, 'candidate.manifest.json'))
+        candidate = validator.decode_json(dw._read(sealed.path, 'candidate.manifest.json', check_streams=True))
         if modes == receipt['candidate_modes'] and _only_line_endings_differ(
                 root, sealed.path / 'candidate', manifest['files'], candidate['files']):
             raise LedgerError(20, '驗收目錄的換行被 Git 轉換（core.autocrlf），請以 core.autocrlf=false 重新建立驗收目錄')
@@ -515,7 +519,7 @@ class DeliveryService:
     def decide(self, run_id, decision_file, *, accepted):
         delivery_id = self._find(run_id)
         data, operation, decision_hash = self._decision_document(run_id, delivery_id, decision_file, 'decision')
-        _require(data['decision'] == ('accept' if accepted else 'reject'),
+        _require((data['decision'] in {'accept', 'accept_and_apply'}) if accepted else data['decision'] == 'reject',
                  '決定與交付不符')
         verification_hash = data['verification_receipt_sha256']
         _require(valid_id(SHA256, verification_hash) if accepted else verification_hash is None,
@@ -544,7 +548,7 @@ class DeliveryService:
             verified = next(e['payload'] for e in reversed(self.history(delivery_id)) if e['kind'] == 'verified')
             _require(verification_hash == verified['verification_receipt_sha256'], '決定檔的驗收收據雜湊不符')
             folder = self.manager.root / run_id / 'verification' / verified['review_sha256']
-            raw = dw._read(folder, 'verification.receipt.json', 32 * artifact.MIB)
+            raw = dw._read(folder, 'verification.receipt.json', 32 * artifact.MIB, check_streams=True)
             _require(raw is not None and sha256(raw).hexdigest() == verification_hash, '驗收收據已損毀')
             try:
                 frozen = validator.decode_json(raw)
@@ -554,7 +558,7 @@ class DeliveryService:
             _verify_document(frozen['evidence'])
             for index, test in enumerate(frozen['evidence']['tests']):
                 for stream in ('stdout', 'stderr'):
-                    log = dw._read(folder, f'{index}.{stream}.log', 8 * artifact.MIB)
+                    log = dw._read(folder, f'{index}.{stream}.log', 8 * artifact.MIB, check_streams=True)
                     _require(log is not None and sha256(log).hexdigest() == test[stream + '_sha256'], '封存測試 log 已損毀')
             self._observe(delivery_id, source=False)
         self._append(delivery_id, 'decision', data | dict(decision_sha256=decision_hash), actor='user', operation_id=operation)

@@ -142,7 +142,8 @@ def observation(status, *, observed_at, audit=None, delivery=None):
         _require(isinstance(audit, dict), "Invalid audit")
         keys = ("run_id", "grant_id", "template", "state", "acceptance_status", "result_sha256")
         _require(_pick(audit.get("run"), keys) == _pick(p, keys), "Run changed during audit")
-        keys = ("delivery_id", "receipt_sha256", "validity", "gate", "accepted")
+        keys = ("delivery_id", "receipt_sha256", "seq", "check_id", "verified", "verified_at",
+                "validity", "gate", "accepted")
         _require("delivery" in audit and (audit["delivery"] is None if d is None else
                  _pick(audit["delivery"], keys) == _pick(d, keys)), "Delivery changed during audit")
         integrity = _pick(audit.get("integrity"), _INTEGRITY)

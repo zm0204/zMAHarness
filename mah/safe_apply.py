@@ -18,6 +18,7 @@ process termination, not arbitrary storage failure or hostile kernel races.
 from contextlib import closing, contextmanager
 import ctypes
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from hashlib import sha256
 import json
 import os
@@ -30,7 +31,7 @@ from .atomic_io import atomic_write
 from .db import connect_read_only, transaction
 from .delivery_ledger import _require
 from .delivery_service import digest
-from .ledger import RUN_ID, LedgerError, event, path_identity, timestamp, valid_id
+from .ledger import RUN_ID, SHA256, LedgerError, event, path_identity, timestamp, valid_id
 
 
 @dataclass(frozen=True)
@@ -41,6 +42,8 @@ class ApplyDecision:
     receipt_sha256: str
     verification_receipt_sha256: str
     decision_sha256: str
+    report_sha256: str | None = None
+    acceptance_sha256: str | None = None
 
 
 @artifact._receipt_errors
@@ -53,12 +56,25 @@ def _authorized(service, run_id, approval):
              'A valid, gated, verified and accepted delivery is required')
     history = service.history(approval.delivery_id)
     decision = history[-1]
+    payload = decision['payload']
+    expected_report = payload.get('report_sha256')
+    expected_acceptance = payload.get('acceptance_sha256')
     _require(decision['seq'] == view['seq'] and decision['kind'] == 'decision'
-             and decision['actor'] == 'user' and decision['payload']['decision'] == 'accept'
+             and decision['actor'] == 'user' and payload['decision'] == 'accept_and_apply'
+             and isinstance(payload.get('expires_at'), str)
+             and datetime.fromisoformat(timestamp(service.ledger.clock())) < datetime.fromisoformat(payload['expires_at'])
              and approval == ApplyDecision('accept_and_apply', view['delivery_id'], view['receipt_sha256'],
-                                           decision['payload']['verification_receipt_sha256'],
-                                           decision['payload']['decision_sha256']),
-             'Explicit accept_and_apply for this delivery and verification is required')
+                                           payload['verification_receipt_sha256'],
+                                           payload['decision_sha256'],
+                                           expected_report, expected_acceptance),
+             'Explicit, unexpired accept_and_apply for this delivery and verification is required')
+    if 'joint_task' in scope:
+        joint = scope['joint_task']
+        _require(isinstance(joint, dict) and joint.get('integrated') is True
+                 and valid_id(SHA256, joint.get('integrated_review_sha256')),
+                 'Joint task must gate, verify and accept the integrated candidate before apply')
+        _require(expected_report is not None and expected_acceptance is not None,
+                 'Joint task apply requires bound report and acceptance digests')
     sealed = service.journal._seal(view)
     receipt = artifact.verify_delivery(sealed)
     check = next(e['payload'] for e in reversed(history) if e['kind'] == 'check_finished')
@@ -77,6 +93,8 @@ def _authorized(service, run_id, approval):
              and frozen['evidence']['confirmed'] is True,
              'The final integrated candidate must pass the gate and independent verification unchanged')
     tests = frozen['evidence']['tests']
+    _require(bool(scope.get('acceptance_plan')) and bool(tests),
+             'Independent acceptance tests are required before apply')
     _require(digest(tests) == verified['tests_sha256'], 'Verification test binding changed')
     for index, test in enumerate(tests):
         _require(test['exit_code'] == 0, 'Verification failed')
@@ -97,7 +115,13 @@ def _authorized(service, run_id, approval):
              and dw.inventory(base_root, snapshot['limits'], check_streams=True) == base
              and artifact._modes(base_root, base['files'], snapshot['modes']) == snapshot['modes'],
              'Run, source, common base or scope mismatch')
-    return view, sealed, receipt, snapshot, source
+    if 'joint_task' in scope:
+        joint = scope['joint_task']
+        joint_writes = set(joint['controller']['write_scope']) | set(joint['worker']['write_scope'])
+        joint_shared = set(joint.get('shared', ()))
+        _require(joint_writes <= set(snapshot['write_scope']) and joint_shared <= set(snapshot['read_scope']),
+                 'Integrated joint scope must cover all participant and shared files')
+    return view, sealed, receipt, snapshot, source, scope
 
 
 def _document(folder, name, expected):
@@ -183,11 +207,127 @@ def _move(source, destination):
         raise LedgerError(30, 'No supported no-replace rename on this platform')
 
 
-def _fingerprint(root, path):
-    raw = dw._read(root, path, check_streams=True)
-    if raw is None:
-        return None
-    info = dw._info(root / path)
+def _validate_text(raw, limit):
+    _require(len(raw) <= limit, 'Snapshot file byte budget exceeded')
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise LedgerError(20, 'Snapshot requires UTF-8 text without secrets, NUL or LFS pointers') from exc
+    if ('\0' in text or dw.SECRET_TEXT.search(text)
+            or text.lstrip('\ufeff').startswith('version https://git-lfs.github.com/spec/v1')):
+        raise LedgerError(20, 'Snapshot requires UTF-8 text without secrets, NUL or LFS pointers')
+
+
+def _read_fd(fd, limit):
+    chunks, total = [], 0
+    while total <= limit:
+        chunk = os.read(fd, min(65536, limit + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b''.join(chunks)
+
+
+def _fingerprint(root, path, limit=1024 * 1024):
+    """Read bytes and stat metadata from a single open file descriptor/handle."""
+    dw._path(path)
+    root = dw._directory(root)
+    parts = path.split('/')
+    if os.name == 'nt':
+        current = root
+        for part in parts[:-1]:
+            current /= part
+            if not os.path.lexists(current):
+                return None
+            dw._info(current, True)
+            _require(not os.path.lexists(current / '.git'), 'Snapshot cannot cross a nested Git repository')
+        target = root / path
+        if not os.path.lexists(target):
+            return None
+        linfo = dw._info(target)
+        try:
+            named = dw.has_named_data_stream(target)
+        except OSError as exc:
+            raise LedgerError(30, '無法完整列舉檔案的 Windows 資料流') from exc
+        _require(not named, '檔案含有非預設的 Windows 資料流（ADS）')
+        fd = None
+        try:
+            fd = os.open(target, os.O_RDONLY | getattr(os, 'O_BINARY', 0))
+            info = os.fstat(fd)
+            _require(stat.S_ISREG(info.st_mode) and bool(info.st_ino) and info.st_nlink == 1
+                     and (info.st_dev, info.st_ino) == (linfo.st_dev, linfo.st_ino),
+                     'Snapshot refuses links, reparse points and special files')
+            _require(info.st_size <= limit, 'Snapshot file byte budget exceeded')
+            raw = _read_fd(fd, limit)
+            after = os.fstat(fd)
+            _require((after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+                     == (info.st_dev, info.st_ino, len(raw), info.st_mtime_ns),
+                     'File changed during fingerprint read')
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise LedgerError(20, 'Snapshot refuses links, reparse points and special files') from exc
+        finally:
+            if fd is not None:
+                os.close(fd)
+        try:
+            named_after = dw.has_named_data_stream(target)
+        except OSError as exc:
+            raise LedgerError(30, '無法完整列舉檔案的 Windows 資料流') from exc
+        _require(not named_after, '檔案含有非預設的 Windows 資料流（ADS）')
+        _validate_text(raw, limit)
+        return dict(sha256=sha256(raw).hexdigest(), mode=stat.S_IMODE(info.st_mode),
+                    identity=[info.st_dev, info.st_ino], mtime_ns=info.st_mtime_ns)
+
+    dir_flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    file_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    dfd = None
+    fd = None
+    try:
+        root_info = dw._info(root, True)
+        dfd = os.open(root, dir_flags)
+        opened_root = os.fstat(dfd)
+        _require(stat.S_ISDIR(opened_root.st_mode)
+                 and (opened_root.st_dev, opened_root.st_ino) == (root_info.st_dev, root_info.st_ino),
+                 'Snapshot refuses links, reparse points and special files')
+        for part in parts[:-1]:
+            try:
+                next_dfd = os.open(part, dir_flags, dir_fd=dfd)
+            except FileNotFoundError:
+                return None
+            os.close(dfd)
+            dfd = next_dfd
+            dinfo = os.fstat(dfd)
+            _require(stat.S_ISDIR(dinfo.st_mode) and bool(dinfo.st_ino),
+                     'Snapshot refuses links, reparse points and special files')
+            try:
+                os.stat('.git', dir_fd=dfd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                _require(False, 'Snapshot cannot cross a nested Git repository')
+        try:
+            fd = os.open(parts[-1], file_flags, dir_fd=dfd)
+        except FileNotFoundError:
+            return None
+        info = os.fstat(fd)
+        _require(stat.S_ISREG(info.st_mode) and bool(info.st_ino) and info.st_nlink == 1,
+                 'Snapshot refuses links, reparse points and special files')
+        _require(info.st_size <= limit, 'Snapshot file byte budget exceeded')
+        raw = _read_fd(fd, limit)
+        after = os.fstat(fd)
+        _require((after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+                 == (info.st_dev, info.st_ino, len(raw), info.st_mtime_ns),
+                 'File changed during fingerprint read')
+    except OSError as exc:
+        raise LedgerError(20, 'Snapshot refuses links, reparse points and special files') from exc
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if dfd is not None:
+            os.close(dfd)
+    _validate_text(raw, limit)
     return dict(sha256=sha256(raw).hexdigest(), mode=stat.S_IMODE(info.st_mode),
                 identity=[info.st_dev, info.st_ino], mtime_ns=info.st_mtime_ns)
 
@@ -211,7 +351,7 @@ def _sync(folder):
             os.close(fd)
 
 
-def _source(repo, snapshot, source):
+def _source(repo, snapshot, source, *, scope=None):
     _require(dw._identity(dw._directory(repo)) == snapshot['repo_identity'], 'Source identity changed')
     _require(not any(dw._git_alias(p) for p in repo.parts) and
              Path(dw._git(repo, 'rev-parse', '--show-toplevel').decode().strip()).resolve() == repo,
@@ -221,6 +361,13 @@ def _source(repo, snapshot, source):
     _require(actual == source and modes == snapshot['modes']
              and digest({'files': {p: dw._entry(b) for p, b in raw.items()}}) == snapshot['base_manifest_sha256'],
              'Selected source, common base, HEAD or index changed')
+    if isinstance(scope, dict) and 'joint_task' in scope:
+        joint = scope['joint_task']
+        paths = sorted(set(joint['controller']['write_scope']) | set(joint['worker']['write_scope'])
+                       | set(joint.get('shared', ())))
+        common, blobs, _ = dw._source(repo, paths, {}, dw.SnapshotLimits())
+        _require(len(blobs) == len(paths) and dw._digest(common) == joint['baseline'],
+                 'Joint common baseline changed')
     return raw
 
 
@@ -258,9 +405,9 @@ def _stage_file(folder, number, before, old_mode, new_mode, raw):
     return staged
 
 
-def _prepare(folder, sealed, receipt, snapshot, source):
+def _prepare(folder, sealed, receipt, snapshot, source, scope=None):
     repo = Path(snapshot['repo_path'])
-    originals = _source(repo, snapshot, source)
+    originals = _source(repo, snapshot, source, scope=scope)
     folder.mkdir(mode=0o700)
     _require(dw._identity(folder)[0] == snapshot['repo_identity'][0], 'Control and target must share a volume')
     plan = dict(version=1, run_id=sealed.run_id, receipt_sha256=sealed.receipt_sha256, repo=str(repo),
@@ -485,16 +632,16 @@ def apply_accepted(service, run_id, *, approval):
             _require(previous['approval'] == asdict(approval) and previous['phase'] == 'applied',
                      'Attempt already recorded; inspect status or recover')
             return previous
-        view, sealed, receipt, snapshot, source = _authorized(service, run_id, approval)
+        view, sealed, receipt, snapshot, source, scope = _authorized(service, run_id, approval)
         result = _record(service, dict(run_id=run_id, approval=asdict(approval), delivery_seq=view['seq'],
                                        started=0), 'preparing')
         try:
-            plan = _prepare(folder, sealed, receipt, snapshot, source)
+            plan = _prepare(folder, sealed, receipt, snapshot, source, scope)
             result = result | dict(plan_sha256=digest(plan))
             _backup(folder, result)
             # No changes to the target until every backup has been read back.
             _authorized(service, run_id, approval)
-            _source(_target(plan), snapshot, source)
+            _source(_target(plan), snapshot, source, scope=scope)
             for number in range(len(plan['files'])):
                 _guard(plan, source, number)
                 result = _record(service, result, 'applying', started=number + 1)

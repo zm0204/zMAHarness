@@ -3,7 +3,9 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from hashlib import sha256
 import json
+from pathlib import Path
 
+from . import delegate_workspace as dw
 from .db import connect_read_only
 from .delivery_artifact import SealedDelivery, verify_delivery
 from .delivery_ledger import DeliveryLedger, _events, project
@@ -29,7 +31,7 @@ def _delivery_description(kind, payload):
         return f"交付檢查完成，閘門 {result['verdict']}{category}，發現 {sum(findings.values())} 項" + (
             f"（{summary}）" if summary else "")
     if kind == "decision":
-        decision = "接受" if payload["decision"] == "accept" else "拒絕"
+        decision = "接受並套用" if payload["decision"] == "accept_and_apply" else "接受" if payload["decision"] == "accept" else "拒絕"
         return f"{decision}交付（{payload['reason']}）"
     if kind == "override":
         return f"覆寫交付閘門，核准 {len(payload['finding_ids'])} 項發現（{payload['reason']}）"
@@ -81,14 +83,25 @@ def _timeline(card, grant, run_events, delivery_events):
     return sorted(rows, key=lambda row: row["ts"])
 
 
-def _delivery_integrity(sealed):
+def _joint_baseline_unchanged(sealed, joint_task):
+    snapshot = json.loads(dw._read(sealed.path, "snapshot.receipt.json", 32 * 1024 * 1024, check_streams=True))
+    repo = Path(snapshot["repo_path"])
+    paths = sorted(set(joint_task["controller"]["write_scope"]) | set(joint_task["worker"]["write_scope"])
+                   | set(joint_task.get("shared", ())))
+    source, blobs, _ = dw._source(repo, paths, {}, dw.SnapshotLimits())
+    return len(blobs) == len(paths) and dw._digest(source) == joint_task["baseline"]
+
+
+def _delivery_integrity(sealed, *, joint_task=None):
     try:
         verify_delivery(sealed)
     except (LedgerError, OSError, ValueError):
         return "corrupt", "skipped"
     try:
         DeliveryLedger._source_binding(sealed)
-    except (LedgerError, OSError, ValueError):
+        if joint_task is not None and not _joint_baseline_unchanged(sealed, joint_task):
+            return "consistent", "changed"
+    except (LedgerError, OSError, ValueError, KeyError, TypeError):
         return "consistent", "changed"
     return "consistent", "unchanged"
 
@@ -144,8 +157,18 @@ def audit_run(database, run_id):
         run = dict(run)
         grant = db.execute("SELECT grant_id, card_id, status, approved_at, approved_via, used_dispatches, "
                            "max_dispatches, expires_at FROM grants WHERE grant_id=?", (run["grant_id"],)).fetchone()
-        card = grant and db.execute("SELECT card_id, created_at, status FROM cards WHERE card_id=?",
-                                    (grant["card_id"],)).fetchone()
+        card_row = grant and db.execute("SELECT card_id, created_at, status, content_json FROM cards WHERE card_id=?",
+                                        (grant["card_id"],)).fetchone()
+        card = {k: card_row[k] for k in ("card_id", "created_at", "status")} if card_row else None
+        joint_task = None
+        if card_row and card_row["content_json"]:
+            try:
+                card_content = json.loads(card_row["content_json"])
+                scope = card_content.get("delivery_scope") if isinstance(card_content, dict) else None
+                if isinstance(scope, dict) and isinstance(scope.get("joint_task"), dict):
+                    joint_task = scope["joint_task"]
+            except ValueError:
+                joint_task = None
         run_events = list(db.execute("SELECT ts, actor, from_state, to_state, detail_json FROM run_events "
                                      "WHERE run_id=? ORDER BY id", (run_id,)))
         delivery = db.execute("SELECT delivery_id, receipt_sha256 FROM deliveries WHERE run_id=?", (run_id,)).fetchone()
@@ -155,9 +178,11 @@ def audit_run(database, run_id):
     integrity = dict(archive=None, source=None, result=None)
     if delivery:
         projection = project(events)
-        delivery = dict(delivery) | {key: projection[key] for key in ("validity", "gate", "accepted")}
+        delivery = dict(delivery) | {
+            key: projection[key] for key in ("seq", "check_id", "verified", "verified_at", "validity", "gate", "accepted")
+        }
         sealed = SealedDelivery(run_id, directory / "delivery" / run_id, delivery["receipt_sha256"])
-        integrity["archive"], integrity["source"] = _delivery_integrity(sealed)
+        integrity["archive"], integrity["source"] = _delivery_integrity(sealed, joint_task=joint_task)
     elif run["template"] in READ_ONLY_TEMPLATES:
         integrity["result"] = _result_integrity(directory, run)
     return dict(run=run, card=dict(card) if card else None, grant=dict(grant) if grant else None, delivery=delivery,

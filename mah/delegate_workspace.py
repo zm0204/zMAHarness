@@ -145,7 +145,7 @@ def _identity(path):
 
 def _read(root, path, limit=1024 * 1024, *, check_streams=False):
     _path(path)
-    _directory(root)
+    root = _directory(root)
     current = root
     parts = path.split("/")
     for part in parts[:-1]:
@@ -443,7 +443,7 @@ def _load(binding, *, allow_missing=False):
     _outside(binding.runs_root)
     _directory(binding.control)
     for name in ("snapshot.receipt.json", "source.manifest.json", "base.manifest.json"):
-        raw = _read(binding.control, name, 32 * 1024 * 1024)
+        raw = _read(binding.control, name, 32 * 1024 * 1024, check_streams=True)
         value = json.loads(raw, object_pairs_hook=pairs, parse_constant=lambda _: _fail("Non-finite JSON"))
         if canonical(value) != raw:
             _fail("Noncanonical snapshot JSON")

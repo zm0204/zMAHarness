@@ -330,7 +330,7 @@ def _archive_manifest(root):
                 dw._info(target)
                 if path in {"delivery.receipt.json", "SEALED"}:
                     continue
-                files[path] = dw._entry(dw._read(root, path, 32 * MIB))
+                files[path] = dw._entry(dw._read(root, path, 32 * MIB, check_streams=True))
                 if len(files) > 20032 or sum(x["bytes"] for x in files.values()) > 264 * MIB:
                     _fail("archive budget exceeded")
     walk(root)
@@ -356,8 +356,8 @@ def _receipt_errors(function):
 @_receipt_errors
 def verify_delivery(sealed):
     """Rehash every archived byte against an externally retained receipt hash."""
-    raw = dw._read(sealed.path, "delivery.receipt.json", 32 * MIB)
-    marker = _json(dw._read(sealed.path, "SEALED"), canonical=True)
+    raw = dw._read(sealed.path, "delivery.receipt.json", 32 * MIB, check_streams=True)
+    marker = _json(dw._read(sealed.path, "SEALED", check_streams=True), canonical=True)
     if raw is None or _hash(raw) != sealed.receipt_sha256 or marker != {"receipt_sha256": sealed.receipt_sha256}:
         _fail("seal/receipt hash mismatch")
     receipt = _json(raw, canonical=True)

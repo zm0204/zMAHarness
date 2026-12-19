@@ -34,9 +34,10 @@ from mah.collaboration import (
     stage_pair,
 )
 from mah.delegate_card import delegate_card_text
-from mah.delivery_service import DeliveryService, digest as service_digest
-from mah.ledger import GrantLedger, LedgerError, timestamp
-from mah.run_manager import RunManager
+from mah.delivery_artifact import DeliveryLimits, SealedDelivery, _authorization as artifact_authorization
+from mah.delivery_service import DeliveryService, digest as service_digest, snapshot_scope
+from mah.ledger import DELEGATE_TEMPLATE, GrantLedger, LedgerError, timestamp
+from mah.run_manager import RunManager, _publish
 
 
 class CollaborationTests(unittest.TestCase):
@@ -473,8 +474,14 @@ class JointLedgerAuthorizationTests(unittest.TestCase):
                             self.manager, self.storage, grant_id=grant_id,
                             task=self.task, edits={"ui.py": "ui = 2\n"},
                         )
-                # Close out the uncertain run before starting the next subTest on the same Ledger.
-                self.manager.resolve(pair.worker.run_id, action="mark_failed", reason="test_cleanup")
+                # Close out the uncertain run via DeliveryService/reconcile_joint_task (CLI path)
+                # and verify the Ledger is not deadlocked for the next reservation.
+                closed = reconcile_joint_task(
+                    self.manager, self.storage, grant_id=grant_id,
+                    action="mark_failed", reason="test_cleanup",
+                )
+                self.assertEqual(closed.worker_run["state"], "FAILED")
+                self.assertEqual(closed.action, "blocked")
 
     def test_live_running_worker_is_observed_never_redispatched_and_reconciles_when_gone(self):
         pair, _, grant_id = self.prepare_and_propose(approve=True)
@@ -528,20 +535,30 @@ class JointLedgerAuthorizationTests(unittest.TestCase):
             workspace_kind="disposable_worktree", workspace_path=pair.worker.workspace,
             task_sha256=record.task_sha256, timeout_seconds=record.timeout_seconds,
         )
-        self.manager.prepare(pair.worker.run_id, self.task)
-        self.manager.claim_launch(pair.worker.run_id, invocation=dw.canonical({
+        invocation = dw.canonical({
             "run_id": pair.worker.run_id, "task_sha256": record.task_sha256,
             "cwd": str(pair.worker.workspace), "timeout_s": record.timeout_seconds,
-        }))
+        })
+        invocation_hash = dw._hash(invocation)
+        self.manager.prepare(pair.worker.run_id, self.task)
+        self.manager.claim_launch(pair.worker.run_id, invocation=invocation)
         short = subprocess.Popen([sys.executable, "-I", "-B", "-c", "import time; time.sleep(5)"])
-        self.manager.mark_running(pair.worker.run_id, pid=short.pid)
+        containment = "windows-job" if os.name == "nt" else "linux-subreaper"
+        owner = self.manager.mark_running(pair.worker.run_id, pid=short.pid, write_containment=containment)
         (pair.worker.workspace / "ui.py").write_bytes(b"ui = 2\n")
-        self.manager.publish_result(pair.worker.run_id, {
+        raw_result = dw.canonical({
             "schema_version": "2.0", "run_id": pair.worker.run_id,
             "template": "delegate-implement", "status": "completed",
             "summary": "finished before controller crash", "blocked_reason": None,
             "open_questions": [], "template_payload": {"changed_files": ["ui.py"], "commands_run": []},
         })
+        result_hash = dw._hash(raw_result)
+        run_dir = self.manager._directory(pair.worker.run_id)
+        _publish(run_dir / "result.json", raw_result)
+        _publish(run_dir / "DONE", dw.canonical({
+            "run_id": pair.worker.run_id, "result_sha256": result_hash,
+            "finished_at": timestamp(self.now),
+        }))
         short.kill()
         short.wait()
 
@@ -550,8 +567,32 @@ class JointLedgerAuthorizationTests(unittest.TestCase):
         self.assertEqual(before.action, "stop_and_inspect")
         self.assertFalse(before.can_stage)
 
+        # Without capture.json / process.receipt.json, delegate run reconciles to COLLECTING
+        # but is still rejected as incomplete execution evidence rather than falsely staging.
         with self.forbid_worker_launch():
-            recovered = reconcile_joint_task(self.manager, self.storage, grant_id=grant_id)
+            incomplete = reconcile_joint_task(self.manager, self.storage, grant_id=grant_id)
+        self.assertEqual(incomplete.worker_run["state"], "COLLECTING")
+        self.assertEqual(incomplete.worker_state, "invalid_result")
+        self.assertFalse(incomplete.can_stage)
+
+        # Once full delegate execution evidence (capture.json + process.receipt.json) is present, it is ready.
+        capture = {
+            "run_id": pair.worker.run_id, "invocation_sha256": invocation_hash,
+            "task_sha256": record.task_sha256, "result_sha256": result_hash,
+            "exit_code": 0, "termination": "exited", "capture_complete": True,
+            "timed_out": False, "rate_limited": False, "cancelled": False,
+            "partial": False, "truncated": False, "command_violation": False,
+        }
+        process_receipt = {
+            "run_id": pair.worker.run_id, "invocation_sha256": invocation_hash,
+            "task_sha256": record.task_sha256,
+            "owner_identity": {"pid": owner["pid"], "creation_identity": owner["identity"]},
+            "containment": containment, "tree_empty": True,
+            "capture_complete": True, "capture_sha256": dw._digest(capture),
+        }
+        _publish(run_dir / "capture.json", dw.canonical(capture))
+        _publish(run_dir / "process.receipt.json", dw.canonical(process_receipt))
+        recovered = inspect_joint_task(self.manager, self.storage, grant_id=grant_id)
         self.assertEqual(recovered.worker_run["state"], "COLLECTING")
         self.assertEqual(recovered.action, "ready_to_stage")
         self.assertTrue(recovered.can_stage)
@@ -929,19 +970,369 @@ class JointLedgerAuthorizationTests(unittest.TestCase):
                 current=current_pins, prior_decisions=[user_reply], now=timestamp(self.now),
             )
 
-        # Safe apply writes the verified accepted worker delivery with backup and no Git commit.
-        approval = safe_apply.ApplyDecision(
+        # Pre-integration Worker 'accept' (partial joint_task, empty acceptance_plan)
+        # MUST NOT authorize safe_apply directly.
+        partial_approval = safe_apply.ApplyDecision(
             action="accept_and_apply",
             delivery_id=delivery["delivery_id"],
             receipt_sha256=delivery["receipt_sha256"],
             verification_receipt_sha256=verified_event["verification_receipt_sha256"],
             decision_sha256=decision_event["decision_sha256"],
         )
-        applied = safe_apply.apply_accepted(service, pair.worker.run_id, approval=approval)
+        with self.assertRaises(LedgerError):
+            safe_apply.apply_accepted(service, pair.worker.run_id, approval=partial_approval)
+        self.assertEqual((self.repo / "ui.py").read_bytes(), b"ui = 1\n")
+        self.assertEqual((self.repo / "src/api.py").read_bytes(), b"api = 1\n")
+
+        # Now gate, independently verify (with non-empty real test plan), and accept_and_apply
+        # the INTEGRATED Controller+Worker candidate so BOTH src/api.py and ui.py are written safely.
+        integrated_run_id = "integrated-" + uuid4().hex
+        int_snapshot = dw.prepare_snapshot(
+            self.repo, integrated_run_id, ["contract.txt"],
+            [{"path": "src/api.py", "action": "modify"}, {"path": "ui.py", "action": "modify"}],
+            worktree_root=self.storage / "integrated-work", runs_root=self.manager.root,
+        )
+        int_task = b"Apply gated integrated joint candidate."
+        int_task_hash = sha256(int_task).hexdigest()
+        test_argv = [
+            sys.executable, "-I", "-B", "-c",
+            "from pathlib import Path; assert Path('src/api.py').read_bytes()==b'api = 2\\n' "
+            "and Path('ui.py').read_bytes()==b'ui = 2\\n'",
+        ]
+        int_plan = [{
+            "test_id": "joint-smoke",
+            "argv": test_argv,
+            "cwd_relative": ".",
+            "environment_policy_sha256": service_digest({}),
+        }]
+        int_policy = {
+            "kind": "diff", "core_version": "directory-v1",
+            "limits": vars(DeliveryLimits()), "modules": [], "module_roots": [],
+        }
+        int_scope = snapshot_scope(int_snapshot, int_policy, int_plan) | {
+            "joint_task": {
+                "version": 1,
+                "task_id": pair.task_id,
+                "baseline": pair.baseline,
+                "shared": ["contract.txt"],
+                "controller": {"write_scope": ["src/api.py"]},
+                "worker": {"write_scope": ["ui.py"]},
+                "integrated": True,
+                "integrated_review_sha256": sealed_review.receipt_sha256,
+            },
+        }
+        int_card_id = "card-int-" + uuid4().hex[:12]
+        int_card_sha = self.ledger.create_card(
+            int_card_id, repo_root=str(self.repo), task_key=pair.task_id,
+            trigger_ids=["T5"], prepare_mode="explicit", allowed_templates=[DELEGATE_TEMPLATE],
+            allowed_targets=[{"adapter": "fake", "model": "offline-double", "effort_max": "low"}],
+            max_dispatches=1, ttl_minutes=60, timeout_seconds=60,
+            workspace_path=str(int_snapshot.workspace), task_sha256=int_task_hash,
+            delivery_scope=int_scope,
+        )
+        int_grant = self.ledger.approve(int_card_id, int_card_sha, via="codex_prompt")
+        self.ledger.check_and_reserve(
+            int_grant, integrated_run_id, repo_root=self.repo, template=DELEGATE_TEMPLATE,
+            adapter="fake", model="offline-double", effort="low",
+            workspace_kind="disposable_worktree", workspace_path=int_snapshot.workspace,
+            task_sha256=int_task_hash, timeout_seconds=60,
+        )
+        int_run = self.ledger.get_run(integrated_run_id)
+        int_auth = artifact_authorization(
+            dict(int_run) | {
+                "card_sha256": int_card_sha,
+                "permission_profile_sha256": dw._digest(int_scope["profile"]),
+                "delivery_limits": vars(DeliveryLimits()),
+            },
+            int_snapshot,
+        )
+        int_inv = dw.canonical({
+            "run_id": integrated_run_id, "task_sha256": int_task_hash,
+            "cwd": str(int_snapshot.workspace), "workspace_path": str(int_snapshot.workspace),
+            "workspace_format": "directory-v1", "template": DELEGATE_TEMPLATE,
+            "authorization_sha256": dw._digest(int_auth),
+            "snapshot_receipt_sha256": int_snapshot.receipt_sha256,
+            "timeout_s": 60, "synthetic": True,
+        })
+        self.manager.prepare(integrated_run_id, int_task)
+        self.manager.claim_launch(integrated_run_id, invocation=int_inv)
+        containment = "windows-job" if os.name == "nt" else "linux-subreaper"
+        owner = self.manager.mark_running(integrated_run_id, pid=os.getpid(), write_containment=containment)
+        for rel in ("src/api.py", "ui.py"):
+            (int_snapshot.workspace / rel).write_bytes((sealed_review.path / "candidate" / rel).read_bytes())
+        int_res_raw = dw.canonical({
+            "schema_version": "2.0", "run_id": integrated_run_id, "template": DELEGATE_TEMPLATE,
+            "status": "completed", "summary": "Integrated joint candidate",
+            "blocked_reason": None, "open_questions": [],
+            "template_payload": {"changed_files": ["src/api.py", "ui.py"], "commands_run": []},
+        })
+        int_cap = {
+            "run_id": integrated_run_id, "invocation_sha256": dw._hash(int_inv),
+            "task_sha256": int_task_hash, "result_sha256": dw._hash(int_res_raw),
+            "exit_code": 0, "termination": "exited", "capture_complete": True,
+            "timed_out": False, "rate_limited": False, "cancelled": False,
+            "partial": False, "truncated": False, "command_violation": False,
+        }
+        int_proc = {
+            "run_id": integrated_run_id, "invocation_sha256": dw._hash(int_inv),
+            "task_sha256": int_task_hash,
+            "owner_identity": {"pid": owner["pid"], "creation_identity": owner["identity"]},
+            "containment": containment, "tree_empty": True,
+            "capture_complete": True, "capture_sha256": dw._digest(int_cap),
+        }
+        int_dir = self.manager._directory(integrated_run_id)
+        _publish(int_dir / "result.json", int_res_raw)
+        _publish(int_dir / "capture.json", dw.canonical(int_cap))
+        _publish(int_dir / "process.receipt.json", dw.canonical(int_proc))
+        _publish(int_dir / "DONE", dw.canonical({
+            "run_id": integrated_run_id, "result_sha256": dw._hash(int_res_raw),
+            "capture_sha256": dw._digest(int_cap), "invocation_sha256": dw._hash(int_inv),
+            "finished_at": timestamp(self.now),
+        }))
+        self.manager.record_exit(integrated_run_id, 0)
+        int_collected = service.collect(integrated_run_id)
+        self.assertEqual(int_collected["gate"], "ready")
+        int_delivery = int_collected["delivery"]
+        int_sealed_dir = int_dir / "delivery" / integrated_run_id
+        int_receipt = json.loads((int_sealed_dir / "delivery.receipt.json").read_bytes())
+        int_accept_root = self.root / "integrated-acceptance"
+        shutil.copytree(int_sealed_dir / "candidate", int_accept_root)
+        test_run = subprocess.run(test_argv, cwd=int_accept_root, capture_output=True, check=False)
+        self.assertEqual(test_run.returncode, 0, test_run.stderr)
+        out_log = self.root / "int-stdout.log"
+        err_log = self.root / "int-stderr.log"
+        out_log.write_bytes(test_run.stdout)
+        err_log.write_bytes(test_run.stderr)
+        int_ev_path = self.root / "int-verify.json"
+        int_ev_path.write_bytes(dw.canonical({
+            "run_id": integrated_run_id, "delivery_id": int_delivery["delivery_id"],
+            "check_id": int_delivery["check_id"], "task_sha256": int_task_hash,
+            "result_sha256": int_receipt["result_sha256"],
+            "delivery_receipt_sha256": int_delivery["receipt_sha256"],
+            "reviewed_patch_sha256": int_receipt["patch_sha256"],
+            "apply_base_source_sha256": int_receipt["source_manifest_sha256"],
+            "applied_manifest_sha256": int_receipt["candidate_manifest_sha256"],
+            "applied_modes_sha256": int_receipt["candidate_modes_sha256"],
+            "confirmed": True, "acceptance_root": str(int_accept_root),
+            "tests": [int_plan[0] | {
+                "exit_code": test_run.returncode,
+                "stdout_sha256": sha256(test_run.stdout).hexdigest(),
+                "stderr_sha256": sha256(test_run.stderr).hexdigest(),
+                "stdout_path": str(out_log), "stderr_path": str(err_log),
+            }],
+        }))
+        self.now += timedelta(seconds=1)
+        service.verify(integrated_run_id, int_ev_path)
+        int_verified = next(e["payload"] for e in reversed(service.history(int_delivery["delivery_id"]))
+                            if e["kind"] == "verified")
+        int_dec_path = self.root / "int-accept-apply.json"
+        int_dec_path.write_bytes(dw.canonical({
+            "operation_id": "accept-and-apply-integrated",
+            "delivery_id": int_delivery["delivery_id"],
+            "decision": "accept_and_apply",
+            "reason": "Accept and apply verified integrated edits",
+            "approved_via": "codex_prompt",
+            "decision_ref": "final:accept-apply",
+            "verification_receipt_sha256": int_verified["verification_receipt_sha256"],
+            "expires_at": acceptance["expires_at"],
+            "report_sha256": validated["report_sha256"],
+            "acceptance_sha256": validated["acceptance_sha256"],
+        }))
+        service.decide(integrated_run_id, int_dec_path, accepted=True)
+        int_dec_event = service.history(int_delivery["delivery_id"])[-1]["payload"]
+        approval = safe_apply.ApplyDecision(
+            action="accept_and_apply",
+            delivery_id=int_delivery["delivery_id"],
+            receipt_sha256=int_delivery["receipt_sha256"],
+            verification_receipt_sha256=int_verified["verification_receipt_sha256"],
+            decision_sha256=int_dec_event["decision_sha256"],
+            report_sha256=validated["report_sha256"],
+            acceptance_sha256=validated["acceptance_sha256"],
+        )
+        # Advancing clock past expires_at refuses apply.
+        saved_now = self.now
+        self.now = saved_now + timedelta(minutes=31)
+        with self.assertRaises(LedgerError):
+            safe_apply.apply_accepted(service, integrated_run_id, approval=approval)
+        self.now = saved_now
+
+        applied = safe_apply.apply_accepted(service, integrated_run_id, approval=approval)
         self.assertEqual(applied["phase"], "applied")
         self.assertEqual((self.repo / "ui.py").read_bytes(), b"ui = 2\n")
-        self.assertEqual((self.repo / "src/api.py").read_bytes(), b"api = 1\n")
+        self.assertEqual((self.repo / "src/api.py").read_bytes(), b"api = 2\n")
         self.assertEqual(self.git("rev-parse", "HEAD"), head_before)
-        safe_apply.verify_backup(service, pair.worker.run_id)
-        self.assertEqual(safe_apply.verify_result(service, pair.worker.run_id)["phase"], "applied")
-        self.assertEqual(self.ledger.get_run(pair.worker.run_id)["acceptance_status"], "ACCEPTED")
+        safe_apply.verify_backup(service, integrated_run_id)
+        self.assertEqual(safe_apply.verify_result(service, integrated_run_id)["phase"], "applied")
+        self.assertEqual(self.ledger.get_run(integrated_run_id)["acceptance_status"], "ACCEPTED")
+
+    def test_redteam_delivery_rejection_gate_block_and_mutable_workspace_tamper(self):
+        # Finding #1: rejected delivery, unverified delivery, and post-seal workspace tampering.
+        pair, proposal, grant_id = self.prepare_and_propose(shared_visibility=True, approve=True)
+        service = DeliveryService(self.manager)
+        dispatch_joint_worker(
+            self.manager, self.storage, grant_id=grant_id,
+            task=self.task, edits={"ui.py": "ui = 2\n"},
+        )
+        (pair.controller.workspace / "src/api.py").write_bytes(b"api = 2\n")
+        collected = service.collect(pair.worker.run_id)
+        delivery = collected["delivery"]
+
+        # Unverified DELIVERED run cannot seal_joint_review.
+        with self.assertRaises(LedgerError):
+            seal_joint_review(self.manager, self.storage, grant_id=grant_id,
+                              archive_root=self.root / "unverified-archive")
+
+        # Post-seal tampering with mutable worker workspace cannot leak into stage_joint_candidate.
+        (pair.worker.workspace / "ui.py").write_bytes(b"TAMPERED AFTER SEAL\n")
+        with stage_joint_candidate(self.manager, self.storage, grant_id=grant_id) as candidate:
+            self.assertEqual((candidate.directory / "ui.py").read_bytes(), b"ui = 2\n")
+            self.assertEqual((candidate.directory / "src/api.py").read_bytes(), b"api = 2\n")
+
+        # Verify then REJECT delivery (state stays SUCCEEDED, acceptance_status becomes REJECTED, validity='discarded').
+        sealed_worker_dir = self.manager.root / pair.worker.run_id / "delivery" / pair.worker.run_id
+        worker_receipt = json.loads((sealed_worker_dir / "delivery.receipt.json").read_bytes())
+        accept_copy = self.root / "reject-accept-copy"
+        shutil.copytree(sealed_worker_dir / "candidate", accept_copy)
+        ev_path = self.root / "reject-verify.json"
+        ev_path.write_bytes(dw.canonical({
+            "run_id": pair.worker.run_id, "delivery_id": delivery["delivery_id"],
+            "check_id": delivery["check_id"], "task_sha256": proposal.task_sha256,
+            "result_sha256": worker_receipt["result_sha256"],
+            "delivery_receipt_sha256": delivery["receipt_sha256"],
+            "reviewed_patch_sha256": worker_receipt["patch_sha256"],
+            "apply_base_source_sha256": worker_receipt["source_manifest_sha256"],
+            "applied_manifest_sha256": worker_receipt["candidate_manifest_sha256"],
+            "applied_modes_sha256": worker_receipt["candidate_modes_sha256"],
+            "confirmed": True, "acceptance_root": str(accept_copy), "tests": [],
+        }))
+        service.verify(pair.worker.run_id, ev_path)
+        rej_path = self.root / "reject-decision.json"
+        rej_path.write_bytes(dw.canonical({
+            "operation_id": "reject-worker-1",
+            "delivery_id": delivery["delivery_id"],
+            "decision": "reject",
+            "reason": "User rejected worker change",
+            "approved_via": "codex_prompt",
+            "decision_ref": "user:reject-1",
+            "verification_receipt_sha256": None,
+        }))
+        service.decide(pair.worker.run_id, rej_path, accepted=False)
+        self.assertEqual(self.ledger.get_run(pair.worker.run_id)["state"], "SUCCEEDED")
+        self.assertEqual(self.ledger.get_run(pair.worker.run_id)["acceptance_status"], "REJECTED")
+
+        rejected_status = inspect_joint_task(self.manager, self.storage, grant_id=grant_id)
+        self.assertEqual(rejected_status.action, "blocked")
+        self.assertFalse(rejected_status.can_stage)
+        with self.assertRaises(LedgerError):
+            with stage_joint_candidate(self.manager, self.storage, grant_id=grant_id):
+                self.fail("Rejected delivery must never stage")
+        with self.assertRaises(LedgerError):
+            seal_joint_review(self.manager, self.storage, grant_id=grant_id,
+                              archive_root=self.root / "rejected-archive")
+
+    def test_redteam_dispatch_rejects_escaping_edit_paths(self):
+        # Finding #3: absolute path, parent traversal, .git, and ADS must be blocked before launch.
+        pair, _, grant_id = self.prepare_and_propose(approve=True)
+        bad_paths = [
+            str(self.repo / "ui.py"),
+            "../source/ui.py",
+            "../../outside.txt",
+            ".git/config",
+            "ui.py:extra",
+        ]
+        with self.forbid_worker_launch():
+            for bad in bad_paths:
+                with self.subTest(bad=bad), self.assertRaises(LedgerError):
+                    dispatch_joint_worker(
+                        self.manager, self.storage, grant_id=grant_id,
+                        task=self.task, edits={bad: "overwritten\n"},
+                    )
+        self.assertEqual((self.repo / "ui.py").read_bytes(), b"ui = 1\n")
+        self.assertIsNone(self.ledger.get_run(pair.worker.run_id))
+
+    def test_redteam_default_visibility_baseline_drift_and_readonly_torn_read(self):
+        # Findings #4 & #6: shared_visibility=False unstaged controller drift, pure read-only
+        # observe_joint_worker, wrong manager.root rejection, and torn delivery read rejection.
+        pair, _, grant_id = self.prepare_and_propose(shared_visibility=False, approve=True)
+        service = DeliveryService(self.manager)
+        dispatch_joint_worker(
+            self.manager, self.storage, grant_id=grant_id,
+            task=self.task, edits={"ui.py": "ui = 2\n"},
+        )
+        service.collect(pair.worker.run_id)
+
+        # Wrong manager.root is rejected.
+        other_manager = RunManager(self.ledger)
+        other_manager.root = (self.root / "other-runs").resolve()
+        with self.assertRaises(LedgerError) as ctx:
+            observe_joint_worker(other_manager, grant_id=grant_id)
+        self.assertEqual(ctx.exception.code, 10)
+
+        # Pure read-only: observe_joint_worker and inspect_joint_task never open a writable connection.
+        with patch("mah.db.connect", side_effect=AssertionError("opened writable connection")):
+            obs_fresh = observe_joint_worker(self.manager, grant_id=grant_id)
+            self.assertEqual(obs_fresh["integrity"]["source"], "unchanged")
+            inspected = inspect_joint_task(self.manager, self.storage, grant_id=grant_id)
+            self.assertEqual(inspected.baseline_state, "fresh")
+
+        # Unstaged edit to controller file in source repo MUST mark BOTH inspect and observe stale.
+        (self.repo / "src/api.py").write_bytes(b"unstaged controller edit\n")
+        inspected_stale = inspect_joint_task(self.manager, self.storage, grant_id=grant_id)
+        self.assertEqual(inspected_stale.baseline_state, "stale")
+        self.assertFalse(inspected_stale.can_stage)
+        obs_stale = observe_joint_worker(self.manager, grant_id=grant_id)
+        self.assertEqual(obs_stale["integrity"]["source"], "changed")
+        (self.repo / "src/api.py").write_bytes(self.original["src/api.py"])
+
+        # Torn read: audit["delivery"] with mismatched seq/verified/check_id is rejected by observation().
+        status = self.manager.status(pair.worker.run_id)
+        delivery = service.journal.show(pair.worker.run_id)
+        from mah.audit import audit_run
+        audit = audit_run(self.ledger.database, pair.worker.run_id)
+        for field, bad_val in (("seq", delivery["seq"] + 1), ("verified", True), ("check_id", "stale-check")):
+            torn = dict(audit, delivery=dict(audit["delivery"], **{field: bad_val}))
+            with self.subTest(field=field), self.assertRaises(LedgerError):
+                joint_ledger.observation(status, observed_at=timestamp(self.now), audit=torn, delivery=delivery)
+
+    def test_redteam_result_artifact_ads_and_relative_sealed_delivery_path(self):
+        # Finding #7: ADS on result.json/delivery.receipt.json rejected; relative SealedDelivery path works on Windows.
+        pair, proposal, grant_id = self.prepare_and_propose(shared_visibility=True, approve=True)
+        service = DeliveryService(self.manager)
+        dispatch_joint_worker(
+            self.manager, self.storage, grant_id=grant_id,
+            task=self.task, edits={"ui.py": "ui = 2\n"},
+        )
+        run_dir = self.manager._directory(pair.worker.run_id)
+        if os.name == "nt":
+            res_ads = Path(str(run_dir / "result.json") + ":hidden")
+            res_ads.write_bytes(b"ads")
+            try:
+                bad = inspect_joint_task(self.manager, self.storage, grant_id=grant_id)
+                self.assertEqual(bad.worker_state, "invalid_result")
+                self.assertFalse(bad.can_stage)
+            finally:
+                res_ads.unlink()
+
+        collected = service.collect(pair.worker.run_id)
+        delivery = collected["delivery"]
+        sealed_dir = run_dir / "delivery" / pair.worker.run_id
+        if os.name == "nt":
+            deliv_ads = Path(str(sealed_dir / "delivery.receipt.json") + ":hidden")
+            deliv_ads.write_bytes(b"ads")
+            try:
+                obs = observe_joint_worker(self.manager, grant_id=grant_id)
+                self.assertEqual(obs["integrity"]["archive"], "corrupt")
+            finally:
+                deliv_ads.unlink()
+
+        # Relative Path on SealedDelivery must not raise an uncaught OSError in FindFirstStreamW on Windows.
+        (pair.controller.workspace / "src/api.py").write_bytes(b"api = 2\n")
+        rel_sealed_path = Path(os.path.relpath(sealed_dir, Path.cwd()))
+        rel_sealed = SealedDelivery(pair.worker.run_id, rel_sealed_path, delivery["receipt_sha256"])
+        with stage_joint_candidate(self.manager, self.storage, grant_id=grant_id) as candidate:
+            sealed_review = candidate_review.seal_candidate(
+                pair.controller, rel_sealed, candidate.directory,
+                task_id=pair.task_id, task_sha256=proposal.task_sha256,
+                archive_root=self.root / "rel-archive",
+            )
+        self.assertEqual(candidate_review.verify_candidate(sealed_review)["task_id"], pair.task_id)
