@@ -244,7 +244,9 @@
 !/tests/delivery_protocol/fixtures/valid/warning.sarif
 !/tests/delivery_protocol/test_delivery_check.py
 !/mah/delegate_workspace.py
+!/mah/collaboration.py
 !/tests/v2/test_delegate_workspace.py
+!/tests/v2/test_collaboration.py
 !/docs/v2/PHASE5B_C1.md
 !/mah/delivery_artifact.py
 !/tests/v2/test_delivery_artifact.py
