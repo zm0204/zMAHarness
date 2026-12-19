@@ -267,3 +267,5 @@
 !/tests/v2/test_candidate_review.py
 !/mah/safe_apply.py
 !/tests/v2/test_safe_apply.py
+!/mah/shared_discussion.py
+!/tests/v2/test_shared_discussion.py
