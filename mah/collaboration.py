@@ -1,25 +1,40 @@
 """Offline controller + one contributor. No dispatch, execution, acceptance or apply.
 
-The caller supplies trusted storage and explicit scopes and retains the Pair.
+The caller supplies trusted storage and scopes, and retains the task ID and
+receipt digest separately. A saved pair is not authorization to run a model.
 Each side can see the shared inputs and its own existing files only. Directory
 snapshots are copies for staging, not a sandbox for running untrusted code.
 """
 from contextlib import contextmanager
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from . import delegate_workspace as dw
-from .ledger import LedgerError
+from .atomic_io import atomic_write
+from .ledger import IDENTIFIER, SHA256, LedgerError, valid_id
 
 
 @dataclass(frozen=True)
 class Pair:
+    task_id: str
     controller: dw.SnapshotBinding
     worker: dw.SnapshotBinding
     baseline: str
+
+    def _receipt(self):
+        def reference(binding):
+            return {"run_id": binding.run_id, "receipt_sha256": binding.receipt_sha256}
+
+        return dw.canonical({"version": 1, "task_id": self.task_id, "baseline": self.baseline,
+                             "controller": reference(self.controller), "worker": reference(self.worker)})
+
+    @property
+    def receipt_sha256(self):
+        return dw._hash(self._receipt())
 
 
 @dataclass(frozen=True)
@@ -41,10 +56,17 @@ def _baseline(repo, paths):
     return dw._digest(source)
 
 
-def prepare_pair(repo, storage, *, controller_files, worker_files, shared=()):
-    """Create disjoint, modify-only scopes against one selected source version."""
+def _location(repo, storage, task_id):
+    _require(valid_id(IDENTIFIER, task_id), "Invalid task identifier")
     repo = dw._directory(repo)
-    root = dw._outside(storage) / ("pair-" + uuid4().hex)
+    top = dw._git(repo, "rev-parse", "--show-toplevel").decode("utf-8").strip()
+    _require(Path(top).resolve() == repo, "Source must be a Git worktree root")
+    return repo, dw._outside(storage) / ("pair-" + task_id)
+
+
+def prepare_pair(repo, storage, *, task_id, controller_files, worker_files, shared=()):
+    """Reserve the task once. An interrupted preparation blocks unsafe retries."""
+    repo, root = _location(repo, storage, task_id)
     scopes = controller_files, worker_files, shared
     _require(all(isinstance(scope, (list, tuple)) for scope in scopes), "Explicit file lists required")
     controller, worker, shared = map(tuple, scopes)
@@ -53,6 +75,10 @@ def prepare_pair(repo, storage, *, controller_files, worker_files, shared=()):
     _require(all(isinstance(p, str) for p in paths), "File paths must be strings")
     _require(len(dw._paths(paths)) == len(paths), "Overlapping participant scopes")
     baseline = _baseline(repo, paths)
+    try:
+        root.mkdir(parents=True, mode=0o700)
+    except FileExistsError as exc:
+        raise LedgerError(20, "Task already reserved. Inspect existing state before continuing") from exc
 
     def prepare(role, files):
         return dw.prepare_snapshot(
@@ -61,10 +87,39 @@ def prepare_pair(repo, storage, *, controller_files, worker_files, shared=()):
             worktree_root=root / "work", runs_root=root / "control",
         )
 
-    pair = Pair(prepare("controller", controller), prepare("worker", worker), baseline)
+    pair = Pair(task_id, prepare("controller", controller), prepare("worker", worker), baseline)
     for binding in (pair.controller, pair.worker):
         dw.check_snapshot(binding)
     _require(_baseline(repo, paths) == baseline, "Source changed during preparation")
+    atomic_write(pair.controller.runs_root / "pair.json", pair._receipt())
+    return pair
+
+
+def _read_receipt(control):
+    _require(os.path.lexists(control), "No prepared task")
+    raw = dw._read(dw._outside(control), "pair.json", 4096, check_streams=True)
+    _require(raw is not None, "Incomplete task preparation")
+    return raw
+
+
+def open_pair(repo, storage, *, task_id, receipt_sha256):
+    """Reopen only a previously pinned pair. Never create, launch or overwrite anything."""
+    _require(valid_id(SHA256, receipt_sha256), "Expected a trusted receipt digest")
+    repo, root = _location(repo, storage, task_id)
+    control = root / "control"
+    raw = _read_receipt(control)
+    _require(dw._hash(raw) == receipt_sha256, "Task receipt changed")
+    saved = json.loads(raw)
+
+    def restore(role):
+        ref = saved[role]
+        binding = dw.SnapshotBinding(repo, root / "work", control, ref["run_id"], ref["receipt_sha256"])
+        _require(binding.run_id.startswith(role + "-"), "Unexpected participant role")
+        dw.check_source(binding)
+        return binding
+
+    pair = Pair(task_id, restore("controller"), restore("worker"), saved["baseline"])
+    _require(pair._receipt() == raw, "Mismatched task receipt")
     return pair
 
 
@@ -94,6 +149,7 @@ def stage_pair(pair):
     _require(left.repo == right.repo and left.worktree_root == right.worktree_root
              and left.runs_root == right.runs_root and left.run_id.startswith("controller-")
              and right.run_id.startswith("worker-"), "Mismatched participant bindings")
+    _require(_read_receipt(left.runs_root) == pair._receipt(), "Participant bindings changed")
     a, b = _collect(left), _collect(right)
     shared = set(a[0]["read_scope"])
     _require(shared == set(b[0]["read_scope"]) and a[1].keys() & b[1].keys() == shared,
