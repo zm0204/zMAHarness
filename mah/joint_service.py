@@ -8,8 +8,8 @@ that first approval:
     -> integrate (seal review, deterministic writer, gate) -> accept (frozen plan, fresh copy)
     -> report -> apply | reject
 
-Nothing here launches a model. The Worker leg is the offline double until a real Adapter is
-wired, and integration is mah's own deterministic writer, never a model.
+The Worker defaults to an offline double. Only explicit Claude cards use the managed write
+path. Integration always uses mah's deterministic writer.
 """
 
 from dataclasses import asdict
@@ -25,10 +25,11 @@ from uuid import uuid4
 from . import candidate_review, collaboration, delegate_workspace as dw, joint_report, safe_apply
 from .atomic_io import atomic_write
 from .delegate_card import delegate_card_text
+from .delegate_prepare import check_t5_cooldown, check_write_version, claude_write_adapter
 from .delivery_artifact import DeliveryLimits, _authorization as artifact_authorization
 from .delivery_service import DeliveryService, digest as service_digest, snapshot_scope
-from .ledger import DELEGATE_TEMPLATE, IDENTIFIER, LedgerError, timestamp, valid_id
-from .run_manager import _publish
+from .ledger import DELEGATE_TEMPLATE, IDENTIFIER, TEMPLATE_TIMEOUTS, LedgerError, timestamp, valid_id
+from .run_manager import _publish, check_write_task
 
 STATE = "service.json"
 INTEGRATOR = {"adapter": "fake", "model": "mah-integrator", "effort_max": "low"}
@@ -114,9 +115,26 @@ def card_text(manager, card_id):
 
 
 def prepare(manager, storage, repo, *, task_id, task, controller_files, worker_files, shared=(),
-            acceptance_plan, ttl_minutes=120, timeout_seconds=60):
+            acceptance_plan, ttl_minutes=120, timeout_seconds=60, worker_adapter="fake", worker_model=None,
+            worker_effort=None, config=None):
     """Reserve the pair, then create (but never approve) the joint card."""
     plan = normalize_plan(acceptance_plan)
+    target = {}
+    if worker_adapter == "claude-print":
+        _require(config is not None and worker_model is not None and worker_effort is not None,
+                 "claude-print 需要本機設定、--worker-model 及 --worker-effort", 2)
+        _require(valid_id(IDENTIFIER, task_id) and type(ttl_minutes) is int
+                 and 1 <= ttl_minutes <= config.ledger_limits.ttl_minutes and type(timeout_seconds) is int
+                 and 1 <= timeout_seconds <= TEMPLATE_TIMEOUTS[DELEGATE_TEMPLATE],
+                 "任務識別碼、有效期間或派工逾時不符設定", 2)
+        check_t5_cooldown(config)
+        adapter = claude_write_adapter(config, worker_model, worker_effort)
+        check_write_task(task, adapter.max_task_bytes)
+        version = check_write_version(adapter, config, repo, storage, manager.root)
+        target = dict(adapter=adapter.id, model=worker_model, effort=worker_effort, cli_version=version)
+    else:
+        _require(worker_adapter == "fake" and worker_model is None and worker_effort is None,
+                 "只有明確指定 claude-print 才能選擇 Worker 模型與思考程度", 2)
     pair = collaboration.prepare_pair(
         repo, storage, task_id=task_id, controller_files=list(controller_files),
         worker_files=list(worker_files), shared=list(shared),
@@ -124,7 +142,7 @@ def prepare(manager, storage, repo, *, task_id, task, controller_files, worker_f
     )
     proposal = collaboration.propose_joint_task(
         manager, pair, task=task, ttl_minutes=ttl_minutes, timeout_seconds=timeout_seconds,
-        integration_plan=plan,
+        integration_plan=plan, **target,
     )
     state = {"version": 1, "task_id": task_id, "card_id": proposal.card_id, "card_sha256": proposal.card_sha256}
     _save(storage, task_id, state)
@@ -158,6 +176,12 @@ def status(manager, storage, task_id):
 
 def _next_step(out):
     joint, integration, applied = out["joint"], out["integration"], out["applied"]
+    worker = joint["worker_run"]
+    if integration is None and worker and worker["adapter"] == "claude-print":
+        if joint["action"] in ("blocked", "stop_and_inspect", "observe_running"):
+            return joint["action"]
+        if joint["can_stage"]:
+            return "integrate" if worker["state"] == "SUCCEEDED" else "accept_worker"
     if not joint["authorized"] and joint["worker_run"] is None:
         return "await_user_approval"
     if joint["worker_run"] is None:
@@ -180,12 +204,18 @@ def _next_step(out):
     return "await_user_decision"
 
 
-def dispatch_worker(manager, storage, task_id, *, task, edits=None, scenario="success"):
+def dispatch_worker(manager, storage, task_id, *, task, edits=None, scenario="success",
+                    worker_adapter="fake", config=None):
     state = _load(storage, task_id)
     record = _record(manager, state)
     _require(record.grant_id is not None, "The joint card has not been approved", 10)
+    _require(worker_adapter == record.adapter, "Worker adapter 與核准卡不符", 10)
+    adapter = None
+    if record.adapter == "claude-print":
+        _require(config is not None, "claude-print 需要本機設定", 2)
+        adapter = claude_write_adapter(config, record.model, record.effort, manager=manager)
     return asdict(collaboration.dispatch_joint_worker(
-        manager, storage, grant_id=record.grant_id, task=task, edits=edits, scenario=scenario,
+        manager, storage, grant_id=record.grant_id, task=task, edits=edits, scenario=scenario, adapter=adapter,
     ))
 
 
@@ -259,6 +289,9 @@ def accept_worker(manager, storage, task_id):
     state = _load(storage, task_id)
     record = _record(manager, state)
     _require(manager.ledger.get_run(record.worker_run_id) is not None, "Worker has not run", 10)
+    if record.adapter == "claude-print":
+        worker = collaboration.inspect_joint_task(manager, storage, card_id=record.card_id)
+        _require(worker.worker_state == "ready", "；".join(worker.reasons) or "Worker delivery is not ready", 30)
     service = DeliveryService(manager)
     result = service.collect(record.worker_run_id)
     _require(result["gate"] == "ready", "Worker delivery did not pass the gate", 30)

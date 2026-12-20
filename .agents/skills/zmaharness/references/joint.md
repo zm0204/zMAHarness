@@ -1,17 +1,18 @@
-# 共同開發
+# 共同開發（開發中）
 
 主控與一位 Worker 從同一個基準各改自己負責的檔案。mah 把雙方成果整合，過安全閘門，再依核准時凍結的測試做獨立驗收，最後出一份報告。使用者看過報告，明確說「採納並套用」後，才寫回專案。
 
 目前的限制：
 
-- Worker 只有離線替身。`dispatch` 需要用 `--edits-file` 提供 Worker 的修改內容。真實模型尚未接上。
+- 預設 Worker 是離線替身 `fake`。只有在使用者明確要求真實 Worker、看過完整卡片並核准這次派工後，才可派 `claude-print`。前一次同意不適用於新的派工。
 - 只支援修改既有的 UTF-8 文字檔，不支援新增或刪除檔案。
 
 ## 規則
 
 - 主控只在 `controller_workspace` 修改自己負責的檔案，不直接改使用者的專案。
 - 共同開發卡要讓使用者看完整的 `card_text`，並取得這張卡的同意後才核准。不得代替使用者核准。
-- 整合卡由 mah 自動建立，只允許本機確定性整合，不送任何模型。它沿用共同開發卡的同一次核准。如果共同開發卡是用終端手動核准的，整合卡也要使用者用同樣方式核准。
+- 使用對話核准時，mah 自動建立整合卡，沿用共同開發卡的同一次核准。中間不再請使用者決定。整合只在本機確定性執行，不送任何模型。
+- 若設定要求 `manual_cli`，不得由主控代為核准。現有終端流程也要求使用者手動核准整合卡，無法完成單次事前核准的流程，請勿以此模式試用真實 Worker。
 - 報告的 `text` 要完整交給使用者。只有使用者對這份報告明確說「採納並套用」，才能執行 `apply`；說不要就執行 `reject`。沉默、先前的同意或核准共同開發卡，都不算採納。
 - 驗收失敗、閘門阻擋或來源已變動時不寫回。要照實告訴使用者，由主控繼續處理。
 
@@ -29,14 +30,29 @@
    python -B -m mah joint prepare --repo <repo> --task-id <任務識別碼> --task-file <任務檔> --controller-file <主控檔案> --worker-file <Worker 檔案> --shared-file <共用唯讀檔> --plan-file <驗收計畫.json>
    ```
 
-   檔案參數都可以重複。把輸出的 `card_text` 給使用者看，然後停下來等回覆。
+   檔案參數都可以重複。只有使用者明確要求真實 Worker 時，才在上述準備指令加上 `--worker-adapter claude-print --worker-model <模型 ID> --worker-effort <思考程度>`。此時會檢查本機設定、執行檔與 Claude CLI 版本，不派工。
 
-3. 使用者同意後：
+   把完整的 `card_text` 給使用者看，包含分工、可讀寫範圍、驗收計畫及真實 Worker 的 Adapter、模型、effort 和 CLI 版本。停下來等這張卡的核准。拒絕就不派工。
+
+3. 使用者同意這張卡後，記錄一次對話核准。
 
    ```text
    python -B -m mah grant approve <card_id> --sha <card_sha256> --via codex_prompt
+   ```
+
+   依核准卡只選一條派工指令。離線替身需要提供 JSON 檔，內容為相對路徑對應修改後的完整文字。
+
+   ```text
    python -B -m mah joint dispatch --task-id <任務識別碼> --task-file <任務檔> --edits-file <Worker 修改.json>
    ```
+
+   真實 Worker 使用卡上的模型和 effort，不加 `--edits-file`。CLI 版本若與核准時不同，派工會在扣除額度前停止。不得自行換模型或重試。
+
+   ```text
+   python -B -m mah joint dispatch --task-id <任務識別碼> --task-file <任務檔> --worker-adapter claude-print
+   ```
+
+   先查看 `status`。若 Worker 嘗試越界、回報失敗或結果不符格式，停止並檢查 `joint.reasons`，不得繼續整合。
 
 4. 主控在 `controller_workspace` 完成自己的修改，然後依序執行：
 
@@ -63,6 +79,10 @@
 | `await_user_approval` | 等使用者同意共同開發卡 |
 | `dispatch_worker` | 已核准，派 Worker |
 | `controller_edit_then_accept_worker_and_integrate` | 主控完成修改後，驗收 Worker 的部分並整合 |
+| `accept_worker` | 主控已修改，執行 `accept-worker` 驗收 Worker 的部分 |
+| `integrate` | Worker 已驗收，執行本機整合 |
+| `observe_running` | Worker 還在執行，等待並查看狀態，不重複派工 |
+| `stop_and_inspect`／`blocked` | 停止並檢查 `joint.reasons`，不得整合或寫回 |
 | `accept` | 執行獨立驗收 |
 | `acceptance_failed` | 驗收沒過，不會寫回，告訴使用者並由主控處理 |
 | `inspect_integration_gate` | 閘門阻擋，看整合結果的原因 |

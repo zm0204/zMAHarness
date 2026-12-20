@@ -1,11 +1,11 @@
-"""Offline controller + one contributor with Ledger-bound authorization.
+"""Controller + one contributor with Ledger-bound authorization.
 
 The caller supplies trusted storage and scopes. A prepared pair on disk is not
 authorization to launch a worker: worker execution requires an approved Ledger
 Grant bound to the task ID, scopes, both run IDs, and pair receipt digest.
 Each side can see its allowed inputs and modify only its own existing files.
 Directory snapshots are copies for staging, not a sandbox for running untrusted
-code. No real model collaboration or write-back to the source repository is enabled.
+code. Claude workers use the Run Manager's restricted write path.
 """
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
@@ -28,10 +28,12 @@ from .delivery_ledger import _events as _delivery_events, project as _project_de
 from .delivery_service import DeliveryService
 from .ledger import (DELEGATE_TEMPLATE, IDENTIFIER, RUN_ID, SHA256, LedgerError, bound_scope,
                      digest as ledger_digest, grant_failure, path_identity, timestamp, valid_id)
+from .model_detect import parse_cli_version
 from .run_manager import _publish, _result_document, check_write_task
 
 _MAX_TASK_BYTES = 32 * 1024
 _JOINT_PROFILE = "offline-joint-v1"
+_CLAUDE_PROFILE = "claude-write-v1"
 _OFFLINE_SCENARIOS = frozenset({
     "success", "failed", "timeout", "interrupted", "invalid_result",
     "no_change", "wrong_changed_files", "command_violation", "partial_status",
@@ -154,6 +156,7 @@ class JointRecord:
     adapter: str
     model: str
     effort: str
+    cli_version: str | None
     timeout_seconds: int
     task_sha256: str
     worker_runs_root: Path
@@ -648,11 +651,22 @@ def _snapshot_dict(binding):
     return {k: str(v) if isinstance(v, Path) else v for k, v in asdict(binding).items()}
 
 
+def _check_worker_profile(adapter, scope):
+    version = scope.get("cli_version")
+    _require((adapter == "fake" and scope.get("profile") == _JOINT_PROFILE and "cli_version" not in scope)
+             or (adapter == "claude-print" and scope.get("profile") == _CLAUDE_PROFILE
+                 and isinstance(version, str) and parse_cli_version(version) == version),
+             "Joint Worker adapter, profile and CLI version do not match", code=10)
+
+
 def propose_joint_task(manager, pair, *, task, model="offline-double", effort="low",
                        timeout_seconds=60, ttl_minutes=60, card_id=None, adapter="fake",
-                       acceptance_plan=(), integration_plan=None):
+                       acceptance_plan=(), integration_plan=None, cli_version=None):
     """Persist a joint task proposal in GrantLedger. Does not approve or dispatch anything."""
-    _require(adapter == "fake", "Joint collaboration currently allows offline fake adapter only", code=10)
+    profile = {"profile": _JOINT_PROFILE if adapter == "fake" else _CLAUDE_PROFILE}
+    if cli_version is not None:
+        profile["cli_version"] = cli_version
+    _check_worker_profile(adapter, profile)
     _require(isinstance(pair, Pair), "A prepared Pair is required")
     _require(pair.worker.runs_root == manager.root,
              "Worker snapshot control directory must match the Run Manager root")
@@ -686,7 +700,7 @@ def propose_joint_task(manager, pair, *, task, model="offline-double", effort="l
         "snapshot": _snapshot_dict(pair.worker),
         "read_scope": list(worker_receipt["read_scope"]),
         "write_scope": dict(worker_receipt["write_scope"]),
-        "profile": _JOINT_PROFILE,
+        **profile,
         "policy": policy,
         "limits": limits,
         "acceptance_plan": list(acceptance_plan),
@@ -784,10 +798,11 @@ def load_joint_record(ledger, *, card_id=None, grant_id=None):
         raise LedgerError(10, "Card is not a valid joint collaboration record") from exc
 
     _require(isinstance(scope, dict) and scope.get("workspace_format") == "directory-v1"
-             and scope.get("profile") == _JOINT_PROFILE
+             and isinstance(target, dict) and content["allowed_targets"] == [target]
              and isinstance(joint, dict) and joint.get("version") == 1
              and isinstance(snapshot, dict),
              "Card is not a valid joint collaboration record", code=10)
+    _check_worker_profile(target.get("adapter"), scope)
     task_id = joint.get("task_id")
     baseline = joint.get("baseline")
     pair_receipt = joint.get("pair_receipt_sha256")
@@ -845,6 +860,7 @@ def load_joint_record(ledger, *, card_id=None, grant_id=None):
         adapter=target["adapter"],
         model=target["model"],
         effort=target["effort_max"],
+        cli_version=scope.get("cli_version"),
         timeout_seconds=content["timeout_seconds"],
         task_sha256=content["task_sha256"],
         worker_runs_root=Path(snapshot["runs_root"]).resolve(),
@@ -962,6 +978,9 @@ def _read_worker_result(manager, worker_run):
         )
         if not (capture_ok and receipt_ok):
             return None, "Worker delegate execution evidence is incomplete or invalid"
+        # A denied access can still yield a valid delegate delivery. Joint staging is stricter.
+        if worker_run["adapter"] == "claude-print" and capture.get("boundary_attempts") != 0:
+            return None, "Worker attempted access outside the approved workspace or lacks boundary evidence"
     try:
         declared = tuple(dw._paths(payload["changed_files"]))
     except LedgerError as exc:
@@ -1185,6 +1204,9 @@ def inspect_joint_task(manager, storage, *, card_id=None, grant_id=None):
             result_error = "Worker run task digest does not match approved card"
         elif worker_run["workspace_path"] != path_identity(record.worker_workspace):
             result_error = "Worker run workspace does not match approved scope"
+        elif (worker_run["adapter"], worker_run["model_requested"], worker_run["effort_requested"],
+              worker_run["cli_version"]) != (record.adapter, record.model, record.effort, record.cli_version):
+            result_error = "Worker run target or CLI version does not match the approved card"
         else:
             declared_changes, result_error = _read_worker_result(manager, worker_run)
 
@@ -1240,12 +1262,14 @@ def reconcile_joint_task(manager, storage, *, grant_id, action=None, reason=None
     return inspect_joint_task(manager, storage, grant_id=grant_id)
 
 
-def dispatch_joint_worker(manager, storage, *, grant_id, task, edits=None, scenario="success"):
-    """Dispatch the offline fake worker once under an approved joint Grant."""
+def dispatch_joint_worker(manager, storage, *, grant_id, task, edits=None, scenario="success", adapter=None):
+    """Dispatch once under the approved joint Grant. No adapter means the offline double."""
     _require(scenario in _OFFLINE_SCENARIOS, "Unknown offline worker scenario", code=2)
     record = load_joint_record(manager.ledger, grant_id=grant_id)
-    _require(record.adapter == "fake",
-             "Joint collaboration currently allows offline fake adapter only", code=10)
+    _require(record.adapter == ("fake" if adapter is None else getattr(adapter, "id", None)),
+             "Worker adapter differs from the approved card", code=10)
+    if record.adapter == "claude-print":
+        _require(edits is None and scenario == "success", "Claude does not accept offline edits or scenarios", code=2)
     _require(record.worker_runs_root == manager.root,
              "Worker control directory does not match this Run Manager", code=10)
     _require(manager.ledger.get_run(record.worker_run_id) is None,
@@ -1260,6 +1284,14 @@ def dispatch_joint_worker(manager, storage, *, grant_id, task, edits=None, scena
 
     _, pair = open_joint_pair(manager, storage, grant_id=grant_id)
     dw.check_snapshot(pair.worker)
+
+    if record.adapter == "claude-print":
+        manager.dispatch(
+            adapter, grant_id=grant_id, run_id=record.worker_run_id, repo_root=record.repo,
+            template=DELEGATE_TEMPLATE, model=record.model, effort=record.effort, task=task,
+            workspace=record.worker_workspace, worktree_root=storage, timeout_s=record.timeout_seconds,
+        )
+        return inspect_joint_task(manager, storage, grant_id=grant_id)
 
     edit_map = {} if edits is None else dict(edits)
     _require(all(isinstance(k, str) and isinstance(v, str) for k, v in edit_map.items()),

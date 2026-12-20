@@ -10,11 +10,12 @@ import sqlite3
 import sys
 from uuid import uuid4
 
-from .adapters.registry import create_adapter, dispatchable_names, has_factory, policy_for, refused_model_reason
+from .adapters.registry import create_adapter, dispatchable_names, has_factory, policy_for
 from .config import DEFAULTS, _local_path, adapter_enabled, load_config
 from .context_bundle import bundle_manifest, check_bundle, prepare_bundle, prepare_worktree
 from .delegate_card import delegate_card_text
-from .ledger import (BRAND_NAME, DELEGATE_TEMPLATE, DISPATCH_SCOPE_FIELDS, EFFORT_LEVELS, IDENTIFIER,
+from .delegate_prepare import check_t5_cooldown, check_write_version, claude_write_adapter
+from .ledger import (BRAND_NAME, DELEGATE_TEMPLATE, DISPATCH_SCOPE_FIELDS, IDENTIFIER,
                      READ_ONLY_TEMPLATES, RUN_ID, SHA256, SNAPSHOT_HEAD_FIELD, SUGGESTION_CARD_TITLE, TARGET_ID,
                      GrantLedger, LedgerError, TEMPLATE_TIMEOUTS, TEMPLATES, timestamp, utc_now, valid_id,
                      validate_trigger_evidence)
@@ -58,6 +59,10 @@ def parser():
     joint_prepare.add_argument("--plan-file", type=Path, required=True,
                                help="整合後獨立驗收的測試 JSON：[{test_id, argv, cwd_relative?}]")
     joint_prepare.add_argument("--ttl-minutes", type=int, default=120)
+    joint_prepare.add_argument("--worker-adapter", choices=("fake", "claude-print"), default="fake",
+                               help="預設為離線替身。真實 Worker 須明確指定 claude-print、模型及思考程度")
+    joint_prepare.add_argument("--worker-model", help="claude-print 的模型 ID")
+    joint_prepare.add_argument("--worker-effort", help="claude-print 的思考程度")
     for action, text in (("status", "目前狀態與下一步"), ("accept-worker", "主控驗收 Worker 的部分"),
                          ("integrate", "封存並由 mah 確定性整合，過安全閘門"),
                          ("accept", "依核准時凍結的計畫做獨立驗收"), ("recover", "寫回中斷時復原")):
@@ -65,7 +70,9 @@ def parser():
     joint_dispatch = joint.add_parser("dispatch", help="依已核准的共同開發卡派 Worker 一次")
     joint_dispatch.add_argument("--task-id", required=True)
     joint_dispatch.add_argument("--task-file", type=Path, required=True)
-    joint_dispatch.add_argument("--edits-file", type=Path, required=True,
+    joint_dispatch.add_argument("--worker-adapter", choices=("fake", "claude-print"), default="fake",
+                                help="必須與核准卡相同，預設為離線替身")
+    joint_dispatch.add_argument("--edits-file", type=Path,
                                 help="離線替身 Worker 的修改內容 JSON：{相對路徑: 文字}")
     joint_report = joint.add_parser("report", help="產生交給使用者決定的報告")
     joint_report.add_argument("--task-id", required=True)
@@ -261,17 +268,6 @@ def read_delegate_scope(path):
     return scope, limits, modules, roots
 
 
-def check_t5_cooldown(config):
-    from .catalog import load_catalog, local_catalog_path
-    from .quota import worker_snapshots
-
-    catalog, _ = load_catalog(local_path=local_catalog_path(config))
-    now = utc_now()
-    worker = worker_snapshots(config, catalog, ["claude"], now=now)["claude"]
-    if worker.evaluate(now=now)[0] == "cooling":
-        raise LedgerError(2, "Worker（Claude）額度池冷卻中")
-
-
 def delegate_trigger_fields(args, config):
     if args.trigger == "T5":
         check_t5_cooldown(config)
@@ -339,32 +335,21 @@ def prepare_delegate(args, config):
 
     from .delegate_workspace import canonical, prepare_snapshot
     from .delivery_service import snapshot_scope
-    from .executable_path import refuse_inside_roots
 
     trigger_fields = delegate_trigger_fields(args, config)
-    adapter_id = "claude-print"
-    if not adapter_enabled(config, adapter_id):
-        raise LedgerError(14, "claude-print 尚未在本機設定啟用")
-    adapter = create_adapter(adapter_id, None, config)
+    adapter = claude_write_adapter(config, args.model, args.effort)
     limits = config.ledger_limits
     run_id = args.run_id if args.run_id is not None else f"{adapter.prefix}-{uuid4().hex}"
     ttl = args.ttl_minutes if args.ttl_minutes is not None else limits.ttl_minutes
     if not valid_id(IDENTIFIER, args.task_key) or not valid_id(RUN_ID, run_id):
         raise LedgerError(2, "任務識別碼或 Run ID 格式錯誤")
-    if (not valid_id(TARGET_ID, args.model) or args.effort not in adapter.efforts
-            or EFFORT_LEVELS.index(args.effort) > EFFORT_LEVELS.index(limits.max_effort)):
-        raise LedgerError(2, "Claude 模型或思考程度不符設定")
-    if refused := refused_model_reason(adapter_id, args.model):
-        raise LedgerError(2, refused)
     if not 1 <= ttl <= limits.ttl_minutes or not 1 <= args.timeout <= TEMPLATE_TIMEOUTS[DELEGATE_TEMPLATE]:
         raise LedgerError(2, "有效期間或派工逾時超出上限")
     task = args.task_file.read_bytes()
     check_write_task(task, adapter.max_task_bytes)
     scope, delivery_limits, modules, roots = read_delegate_scope(args.scope_file)
     worktrees, runs = config.values["paths"]["worktree_root"], config.database.parent / "runs"
-    executable = adapter.resolve_executable()
-    refuse_inside_roots(executable, (args.repo, worktrees, runs))
-    version = adapter.check_write_version(executable)
+    version = check_write_version(adapter, config, args.repo)
     with args.output.open("xb") as destination:
         try:
             snapshot = prepare_snapshot(args.repo, run_id, scope["read_scope"], scope["write_scope"],
@@ -375,7 +360,7 @@ def prepare_delegate(args, config):
                                      cli_version=version, limits=delivery_limits)
             card = dict(card_id=f"card-{uuid4().hex}", repo_root=str(snapshot.repo), task_key=args.task_key,
                         **trigger_fields, allowed_templates=[DELEGATE_TEMPLATE],
-                        allowed_targets=[dict(adapter=adapter_id, model=args.model, effort_max=args.effort)],
+                        allowed_targets=[dict(adapter=adapter.id, model=args.model, effort_max=args.effort)],
                         max_dispatches=1, ttl_minutes=ttl, timeout_seconds=args.timeout,
                         workspace_path=str(snapshot.workspace), task_sha256=sha256(task).hexdigest(), delivery_scope=binding)
             card_text = delegate_card_text(card)
@@ -572,12 +557,19 @@ def joint_command(manager, config, args):
         plan = _json_file(args.plan_file, "驗收計畫")
         return js.prepare(manager, storage, args.repo, task_id=task_id, task=args.task_file.read_bytes(),
                           controller_files=args.controller_file, worker_files=args.worker_file,
-                          shared=args.shared_file, acceptance_plan=plan, ttl_minutes=args.ttl_minutes)
+                          shared=args.shared_file, acceptance_plan=plan, ttl_minutes=args.ttl_minutes,
+                          worker_adapter=args.worker_adapter, worker_model=args.worker_model,
+                          worker_effort=args.worker_effort, config=config)
     if args.action == "status":
         result = js.status(manager, storage, task_id)
     elif args.action == "dispatch":
-        edits = _json_file(args.edits_file, "Worker 修改")
-        result = js.dispatch_worker(manager, storage, task_id, task=args.task_file.read_bytes(), edits=edits)
+        if args.worker_adapter == "fake" and args.edits_file is None:
+            raise LedgerError(2, "離線替身需要 --edits-file")
+        if args.worker_adapter == "claude-print" and args.edits_file is not None:
+            raise LedgerError(2, "claude-print 不接受 --edits-file")
+        edits = _json_file(args.edits_file, "Worker 修改") if args.edits_file else None
+        result = js.dispatch_worker(manager, storage, task_id, task=args.task_file.read_bytes(), edits=edits,
+                                    worker_adapter=args.worker_adapter, config=config)
     elif args.action == "accept-worker":
         result = js.accept_worker(manager, storage, task_id)
     elif args.action == "integrate":
