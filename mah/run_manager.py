@@ -403,11 +403,24 @@ class RunManager:
             self._change(db, run, "FAILED", reason="process_not_started",
                          evidence={"termination_receipt_sha256": sha256(receipt).hexdigest()})
 
-    def mark_write_submission_unknown(self, run_id):
+    def mark_write_submission_unknown(self, run_id, *, tree_empty=False):
+        if type(tree_empty) is not bool:
+            raise LedgerError(2, "tree_empty must be a boolean")
         with transaction(self.database) as db:
             run = self._run(db, run_id)
             if run["state"] in {"LAUNCHING", "RUNNING"}:
-                run = self._change(db, run, "SUBMISSION_UNKNOWN", reason="process_observation_unsealed")
+                evidence = None
+                if tree_empty:
+                    detail = self._last_event_detail(db, run, "RUNNING")
+                    launch = detail.get("write_launch", {})
+                    if (run["template"] != "delegate-implement" or run["state"] != "RUNNING"
+                            or not isinstance(detail.get("process"), dict)
+                            or launch.get("containment") not in {"windows-job", "linux-subreaper"}
+                            or launch.get("stage") not in {"waiting", "release_pending"}):
+                        raise LedgerError(20, "Invalid confirmed write tree-empty state")
+                    evidence = {"process": detail["process"], "write_launch": launch, "tree_empty": True}
+                run = self._change(db, run, "SUBMISSION_UNKNOWN", reason="process_observation_unsealed",
+                                   evidence=evidence)
             return run["state"]
 
     def mark_running(self, run_id, *, pid=None, conversation_id=None, write_containment=None):
@@ -596,6 +609,10 @@ class RunManager:
                 owner_status, owner = self._last_process(db, run, "LAUNCHING")
                 if owner_status == "gone":
                     return {"process": process, "write_launch": launch, "job_owner": owner}
+                unknown = self._last_event_detail(db, run, "SUBMISSION_UNKNOWN")
+                if (run["state"] == "SUBMISSION_UNKNOWN" and unknown.get("tree_empty") is True
+                        and unknown.get("process") == process and unknown.get("write_launch") == launch):
+                    return {"process": process, "write_launch": launch, "tree_empty": True}
             if containment == "linux-subreaper" and _write_tree_is_empty(self._directory(run_id) / "tree-empty"):
                 return {"process": process, "write_launch": launch, "tree_empty": True}
         raise LedgerError(20, "無法確認放行狀態或整棵程序樹已結束，請保留 Run 待處置")
