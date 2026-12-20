@@ -100,6 +100,7 @@
 !/.agents/skills/zmaharness/SKILL.md
 !/.agents/skills/zmaharness/references/
 !/.agents/skills/zmaharness/references/dispatch.md
+!/.agents/skills/zmaharness/references/joint.md
 !/mah/window_approval.py
 !/tests/v2/test_window_approval.py
 !/mah/executable_path.py

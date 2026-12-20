@@ -133,6 +133,10 @@ T4 與 T5 可用 `mah route --task delegate_implement --mode worktree` 檢查具
 
 派工與驗收步驟見 [委派實作派工](references/dispatch.md#委派實作派工)。
 
+## 共同開發（開發中）
+
+主控與一位 Worker 各改自己負責的檔案，由 mah 整合、過閘門、獨立驗收並出一份報告；使用者對報告明確說「採納並套用」才寫回。目前 Worker 只有離線替身，不要主動提議；使用者明確要求試用時，依 [共同開發](references/joint.md) 操作。
+
 ## 輕量主控
 
 只有自然觸發 T1、T2 或 T5 時，才直接讀取 `%LOCALAPPDATA%\zMAHarness\harness.local.toml` 的
