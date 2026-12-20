@@ -7,7 +7,7 @@ Each side can see its allowed inputs and modify only its own existing files.
 Directory snapshots are copies for staging, not a sandbox for running untrusted
 code. No real model collaboration or write-back to the source repository is enabled.
 """
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from time import monotonic, sleep
 from uuid import uuid4
 
 from . import candidate_review, delegate_workspace as dw, delivery_artifact as artifact, joint_ledger
@@ -25,10 +26,13 @@ from .audit import audit_run
 from .db import connect_read_only
 from .delivery_artifact import DeliveryLimits, SealedDelivery
 from .delivery_ledger import _events as _delivery_events, project as _project_delivery
+from .delivery_protocol import runner as contained_runner
+from .delivery_protocol.validator import ProtocolError
 from .delivery_service import DeliveryService
+from .executable_path import refuse_inside_roots
 from .ledger import (DELEGATE_TEMPLATE, IDENTIFIER, RUN_ID, SHA256, LedgerError, bound_scope,
                      digest as ledger_digest, grant_failure, path_identity, timestamp, valid_id)
-from .run_manager import _publish, _result_document, check_write_task
+from .run_manager import _publish, _result_document, _write_tree_is_empty, check_write_task
 
 _MAX_TASK_BYTES = 32 * 1024
 _JOINT_PROFILE = "offline-joint-v1"
@@ -1326,6 +1330,96 @@ def dispatch_joint_worker(manager, storage, *, grant_id, task, edits=None, scena
     return inspect_joint_task(manager, storage, grant_id=grant_id)
 
 
+def _spawn_offline_writer(argv, **options):
+    return subprocess.Popen(argv, **options)
+
+
+def _offline_clock():
+    return monotonic()
+
+
+def _run_contained_offline_process(manager, *, run_id, workspace, worker_input, worker_argv, wait_limit):
+    """Run the offline writer behind the trusted process-scope launcher and confirm tree emptiness."""
+    if sys.platform not in ("win32", "linux"):
+        raise LedgerError(17, "離線寫入需要 Windows 或 Linux 的程序樹隔離")
+    windows = os.name == "nt"
+    refuse_inside_roots(sys.executable, (workspace, manager.root))
+    refuse_inside_roots(contained_runner.LAUNCHER, (workspace, manager.root))
+    run_dir = manager._directory(run_id)
+    tree_empty = run_dir / "tree-empty"
+    if not windows:
+        try:
+            tree_empty.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise ProtocolError("Offline writer tree-empty marker already exists")
+    environment = {key: os.environ[key] for key in ("SystemRoot",) if key in os.environ}
+    windows_scope = contained_runner.process_scope.WindowsJob() if windows else nullcontext()
+    owner = None
+    containment = None
+    termination = "exited"
+    release_pending = False
+    assigned = False
+    returncode = None
+    with TemporaryDirectory(prefix="offline-writer-", ignore_cleanup_errors=True) as temporary:
+        temp_dir = Path(temporary)
+        prompt_path = temp_dir / "input.json"
+        prompt_path.write_bytes(worker_input)
+        out_path = temp_dir / "stdout"
+        err_path = temp_dir / "stderr"
+        argv = [sys.executable, "-I", "-B", "-S", str(contained_runner.LAUNCHER)]
+        if not windows:
+            argv += ["--tree-empty-file", str(tree_empty)]
+        argv += ["--prompt-file", str(prompt_path), *worker_argv]
+        with windows_scope as job, out_path.open("xb") as stdout_file, err_path.open("xb") as stderr_file:
+            process = _spawn_offline_writer(
+                argv,
+                cwd=workspace,
+                env=environment,
+                shell=False,
+                stdin=subprocess.PIPE,
+                stdout=stdout_file,
+                stderr=stderr_file,
+                start_new_session=not windows,
+                creationflags=subprocess.CREATE_NO_WINDOW if windows else 0,
+            )
+            try:
+                if job is not None:
+                    job.assign(process.pid)
+                    assigned = True
+                containment = "windows-job" if assigned else "linux-subreaper"
+                owner = manager.mark_running(run_id, pid=process.pid, write_containment=containment)
+                deadline = _offline_clock() + wait_limit
+                if _offline_clock() < deadline:
+                    manager.mark_write_releasing(run_id, owner)
+                    release_pending = True
+                    process.stdin.write(b"1")
+                    process.stdin.flush()
+                else:
+                    termination = "timeout"
+                while release_pending:
+                    if process.poll() is not None:
+                        break
+                    remaining = deadline - _offline_clock()
+                    if remaining <= 0:
+                        termination = "timeout"
+                        break
+                    sleep(min(0.02, remaining))
+            finally:
+                contained_runner._stop(process, job if assigned else None)
+            returncode = process.returncode
+        if (owner is None or containment is None or (windows and not assigned)
+                or (release_pending and not windows and not _write_tree_is_empty(tree_empty))):
+            raise ProtocolError("Offline writer process-tree observation could not be confirmed")
+        if termination == "timeout":
+            stdout = b""
+        else:
+            with out_path.open("rb") as stream:
+                stdout = stream.read(contained_runner.MAX_LOG_BYTES + 1)
+    return owner, containment, returncode, termination, stdout
+
+
 def _run_offline_writer(manager, *, run_id, workspace, task_sha256, timeout_seconds,
                         invocation_hash, edits, scenario, summary):
     """Run the deterministic offline writer once for an already claimed Run and publish its evidence."""
@@ -1347,25 +1441,19 @@ def _run_offline_writer(manager, *, run_id, workspace, task_sha256, timeout_seco
         "edits": edits,
         "result": result_template,
     }, ensure_ascii=False).encode("utf-8")
-    environment = {key: os.environ[key] for key in ("SystemRoot",) if key in os.environ}
-    containment = "windows-job" if os.name == "nt" else "linux-subreaper"
-    process = None
+    worker_argv = (sys.executable, "-I", "-B", "-c", _OFFLINE_JOINT_WORKER, scenario)
+    wait_limit = 0.2 if scenario == "timeout" else timeout_seconds
     try:
-        process = subprocess.Popen(
-            [sys.executable, "-I", "-B", "-c", _OFFLINE_JOINT_WORKER, scenario],
-            cwd=workspace,
-            env=environment,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+        owner, containment, returncode, termination, stdout = _run_contained_offline_process(
+            manager,
+            run_id=run_id,
+            workspace=workspace,
+            worker_input=worker_input,
+            worker_argv=worker_argv,
+            wait_limit=wait_limit,
         )
-        owner = manager.mark_running(run_id, pid=process.pid, write_containment=containment)
-        wait_limit = 0.2 if scenario == "timeout" else timeout_seconds
-        try:
-            stdout, _stderr = process.communicate(worker_input, timeout=wait_limit)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.communicate()
+        run_dir = manager._directory(run_id)
+        if termination == "timeout":
             timeout_capture = {
                 "run_id": run_id,
                 "invocation_sha256": invocation_hash,
@@ -1392,22 +1480,24 @@ def _run_offline_writer(manager, *, run_id, workspace, task_sha256, timeout_seco
                 "capture_complete": False,
                 "capture_sha256": dw._hash(timeout_capture_raw),
             }
-            run_dir = manager._directory(run_id)
             _publish(run_dir / "capture.json", timeout_capture_raw)
             _publish(run_dir / "process.receipt.json", dw.canonical(timeout_receipt))
             manager.timeout(run_id)
             return
 
-        if scenario == "interrupted" or process.returncode == 73:
-            manager.mark_write_submission_unknown(run_id)
+        if scenario == "interrupted" or returncode == 73:
+            manager.mark_write_submission_unknown(run_id, tree_empty=True)
             return
-        if process.returncode != 0:
-            manager.record_write_exit(run_id, process.returncode, "exited", "worker_exited_nonzero")
+        if returncode != 0:
+            manager.record_write_exit(run_id, returncode, "exited", "worker_exited_nonzero")
             return
-        try:
-            parsed = json.loads(stdout.decode("utf-8"))
-        except (UnicodeError, ValueError):
+        if len(stdout) > contained_runner.MAX_LOG_BYTES:
             parsed = None
+        else:
+            try:
+                parsed = json.loads(stdout.decode("utf-8"))
+            except (UnicodeError, ValueError):
+                parsed = None
         current_run = manager.ledger.get_run(run_id)
         if parsed is None:
             manager.record_exit(run_id, 0, malformed_output=True)
@@ -1432,6 +1522,8 @@ def _run_offline_writer(manager, *, run_id, workspace, task_sha256, timeout_seco
             "truncated": False,
             "command_violation": False,
         }
+        capture_raw = dw.canonical(capture)
+        capture_hash = dw._hash(capture_raw)
         process_receipt = {
             "run_id": run_id,
             "invocation_sha256": invocation_hash,
@@ -1440,31 +1532,29 @@ def _run_offline_writer(manager, *, run_id, workspace, task_sha256, timeout_seco
             "containment": containment,
             "tree_empty": True,
             "capture_complete": True,
-            "capture_sha256": dw._digest(capture),
+            "capture_sha256": capture_hash,
         }
         done = {
             "run_id": run_id,
             "result_sha256": result_hash,
-            "capture_sha256": dw._digest(capture),
+            "capture_sha256": capture_hash,
             "invocation_sha256": invocation_hash,
             "finished_at": timestamp(manager.ledger.clock()),
         }
-        run_dir = manager._directory(run_id)
-        _publish(run_dir / "result.json", raw_result)
-        _publish(run_dir / "capture.json", dw.canonical(capture))
+        _publish(run_dir / "capture.json", capture_raw)
         _publish(run_dir / "process.receipt.json", dw.canonical(process_receipt))
+        _publish(run_dir / "result.json", raw_result)
         _publish(run_dir / "DONE", dw.canonical(done))
         manager.record_exit(run_id, 0)
-    except (OSError, ValueError, KeyboardInterrupt):
-        if process is not None and process.poll() is None:
-            process.kill()
-            process.communicate()
+    except KeyboardInterrupt:
         manager.mark_write_submission_unknown(run_id)
         raise
-    finally:
-        if process is not None and process.poll() is None:
-            process.kill()
-            process.communicate()
+    except LedgerError:
+        manager.mark_write_submission_unknown(run_id)
+        raise
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        manager.mark_write_submission_unknown(run_id)
+        raise LedgerError(21, "無法確認離線寫入程序樹已清空或封存執行證據，請保留 Run 檢查") from exc
 
 
 @contextmanager

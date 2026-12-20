@@ -293,3 +293,4 @@
 !/tests/v2/test_provider_capabilities.py
 !/tests/v2/test_provider_usage.py
 !/tests/v2/test_task_retention.py
+!/tests/v2/test_writer_containment.py
