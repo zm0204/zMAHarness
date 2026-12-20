@@ -3,15 +3,14 @@
 from .adapters.registry import create_adapter, refused_model_reason
 from .config import adapter_enabled
 from .executable_path import refuse_inside_roots
-from .ledger import EFFORT_LEVELS, TARGET_ID, LedgerError, utc_now, valid_id
+from .ledger import EFFORT_LEVELS, TARGET_ID, LedgerError, valid_id
 
 
-def check_t5_cooldown(config):
+def check_t5_cooldown(config, *, now):
     from .catalog import load_catalog, local_catalog_path
     from .quota import worker_snapshots
 
     catalog, _ = load_catalog(local_path=local_catalog_path(config))
-    now = utc_now()
     worker = worker_snapshots(config, catalog, ["claude"], now=now)["claude"]
     if worker.evaluate(now=now)[0] == "cooling":
         raise LedgerError(2, "Worker（Claude）額度池冷卻中")

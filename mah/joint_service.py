@@ -127,7 +127,7 @@ def prepare(manager, storage, repo, *, task_id, task, controller_files, worker_f
                  and 1 <= ttl_minutes <= config.ledger_limits.ttl_minutes and type(timeout_seconds) is int
                  and 1 <= timeout_seconds <= TEMPLATE_TIMEOUTS[DELEGATE_TEMPLATE],
                  "任務識別碼、有效期間或派工逾時不符設定", 2)
-        check_t5_cooldown(config)
+        check_t5_cooldown(config, now=_now(manager))
         adapter = claude_write_adapter(config, worker_model, worker_effort)
         check_write_task(task, adapter.max_task_bytes)
         version = check_write_version(adapter, config, repo, storage, manager.root)

@@ -1,4 +1,5 @@
 """Joint development through the managed Claude writer with a Python-only stand-in."""
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 import json
 import os
@@ -14,6 +15,7 @@ from mah.adapters.claude_print import ClaudePrintAdapter
 from mah.config import load_config
 from mah.db import transaction
 from mah.ledger import LedgerError, digest, dump
+from mah.quota import QuotaState
 
 
 class JointClaudeTests(unittest.TestCase):
@@ -278,6 +280,16 @@ class JointClaudeTests(unittest.TestCase):
         with self.assertRaisesRegex(LedgerError, "重新驗證寫入設定"):
             self.prepare()
         self.spawn.assert_called_once()
+        self.assert_no_card()
+
+    def test_prepare_checks_cooldown_at_ledger_time_before_probe(self):
+        now = datetime(2025, 1, 1, tzinfo=UTC)
+        cooling = QuotaState("claude", "cooling", until=(now + timedelta(minutes=1)).isoformat())
+        with (patch.object(self.ledger, "clock", return_value=now),
+              patch("mah.quota.derive_worker_cooldowns", return_value={"claude": cooling}),
+              self.assertRaisesRegex(LedgerError, "冷卻中")):
+            self.prepare()
+        self.spawn.assert_not_called()
         self.assert_no_card()
 
     def check_blocked_worker(self, **config):

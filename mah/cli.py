@@ -270,7 +270,7 @@ def read_delegate_scope(path):
 
 def delegate_trigger_fields(args, config):
     if args.trigger == "T5":
-        check_t5_cooldown(config)
+        check_t5_cooldown(config, now=utc_now())
         fields = dict(trigger_ids=["T5"], prepare_mode="explicit")
         if args.controller == "claude":
             fields["controller"] = args.controller
@@ -633,7 +633,7 @@ def main(argv=None):
             if card_content["trigger_ids"] == ["T4"]:
                 recheck_t4_card(card_content, config)
             elif any(target["adapter"] == "claude-print" for target in card_content["allowed_targets"]):
-                check_t5_cooldown(config)
+                check_t5_cooldown(config, now=utc_now())
         if args.group == "dispatch" or (args.group == "joint" and args.action in JOINT_RUN_ACTIONS):
             # Before the ledger is opened, so no Run is created and no Grant is consumed.
             require_unsandboxed_dispatch(config.database.parent)
