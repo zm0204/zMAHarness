@@ -375,6 +375,10 @@ class IsolatedRunnerTests(unittest.TestCase):
         self.assertEqual(report["mode"], ir.RESTRICTED)
         self.assertEqual(report["cleanup"], "unconfirmed")
         self.assertEqual(report["reason"], "cleanup_unconfirmed")
+        self.assertEqual(report["status"], "unknown")
+        self.assertIsNone(report["platform"])
+        self.assertEqual(report["uncovered_platforms"], ["linux", "windows"])
+        self.assertEqual(report["not_run"]["unit"], "cleanup_unconfirmed")
         self.assertEqual(self.engine.steps.count("test"), 1)
 
     def test_lost_create_response_preserves_primary_fault_and_cleanup_uncertainty(self):
@@ -384,3 +388,19 @@ class IsolatedRunnerTests(unittest.TestCase):
         self.assertEqual(report["cleanup"], "unconfirmed")
         self.assertEqual(self.engine.steps, ["version", "create", "rm"])
         self.assertEqual(self.engine.calls[-1][1][-1], self.engine.calls[1][1][7])
+
+    def test_redteam_unicode_nfc_casefold_overlap_dict_plan_and_staging_outside_run_dir(self):
+        # Cross-module review #7 & #8:
+        # 1) NFC(NFC(path).casefold()) catches "\u1fb7" vs "\u1fb6\u03b9" overlap.
+        self.assertTrue(ir._overlap("tests/\u1fb7.py", "tests/\u1fb6\u03b9.py"))
+        with self.assertRaises(dw.LedgerError):
+            dw._paths(["tests/\u1fb7.py", "tests/\u1fb6\u03b9.py"])
+        # 2) Empty acceptance_paths / acceptance_plan are rejected, while joint_report dict plan works.
+        self.blocked(self.runner(acceptance_paths=[]).probe(), "acceptance_paths_required")
+        self.blocked(self.runner(acceptance_plan=[]).probe(), "invalid_acceptance_plan")
+        dict_plan = {"independent": "e" * 64}
+        report = self.runner(acceptance_plan=dict_plan).run("unit")
+        self.assertEqual(report["mode"], ir.ISOLATED)
+        self.assertEqual(report["status"], "passed")
+        # 3) Staging directory is outside runs/<run_id> so control dir stays clean.
+        self.assertFalse(self.engine.work.is_relative_to(self.snapshot.control.parent))

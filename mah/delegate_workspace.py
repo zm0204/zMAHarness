@@ -103,7 +103,7 @@ def _paths(paths):
         parts = path.split("/")
         for n in range(1, len(parts) + 1):
             original = "/".join(parts[:n])
-            key = unicodedata.normalize("NFC", original).casefold()
+            key = unicodedata.normalize("NFC", unicodedata.normalize("NFC", original).casefold())
             kind = "file" if n == len(parts) else "directory"
             if key in names and names[key] != (original, kind):
                 _fail("Snapshot path collision")
@@ -143,35 +143,124 @@ def _identity(path):
     return [info.st_dev, info.st_ino]
 
 
+def _read_fd(fd, limit):
+    chunks, total = [], 0
+    while total <= limit:
+        chunk = os.read(fd, min(65536, limit + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
 def _read(root, path, limit=1024 * 1024, *, check_streams=False):
     _path(path)
     root = _directory(root)
-    current = root
     parts = path.split("/")
-    for part in parts[:-1]:
-        current /= part
-        if not os.path.lexists(current):
+    if os.name == "nt":
+        current = root
+        for part in parts[:-1]:
+            current /= part
+            if not os.path.lexists(current):
+                return None
+            _info(current, True)
+            if os.path.lexists(current / ".git"):
+                _fail("Snapshot cannot cross a nested Git repository")
+        target = root / path
+        if not os.path.lexists(target):
             return None
-        _info(current, True)
-        if os.path.lexists(current / ".git"):
-            _fail("Snapshot cannot cross a nested Git repository")
-    target = root / path
-    if not os.path.lexists(target):
-        return None
-    info = _info(target)
-    if check_streams:
+        linfo = _info(target)
+        if check_streams:
+            try:
+                named_stream = has_named_data_stream(target)
+            except OSError as exc:
+                raise LedgerError(30, "無法完整列舉檔案的 Windows 資料流") from exc
+            if named_stream:
+                _fail("檔案含有非預設的 Windows 資料流（ADS）")
+        if linfo.st_size > limit:
+            _fail("Snapshot file byte budget exceeded")
+        fd = None
         try:
-            named_stream = has_named_data_stream(target)
+            fd = os.open(target, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or not info.st_ino or info.st_nlink != 1
+                    or (info.st_dev, info.st_ino) != (linfo.st_dev, linfo.st_ino)):
+                _fail("Snapshot refuses links, reparse points and special files")
+            if info.st_size > limit:
+                _fail("Snapshot file byte budget exceeded")
+            raw = _read_fd(fd, limit)
+            if len(raw) > limit:
+                _fail("Snapshot file byte budget exceeded")
+            after = os.fstat(fd)
+            if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != (
+                    info.st_dev, info.st_ino, len(raw), info.st_mtime_ns):
+                _fail("File changed during snapshot read")
+        except FileNotFoundError:
+            return None
         except OSError as exc:
-            raise LedgerError(30, "無法完整列舉檔案的 Windows 資料流") from exc
-        if named_stream:
-            _fail("檔案含有非預設的 Windows 資料流（ADS）")
-    if info.st_size > limit:
-        _fail("Snapshot file byte budget exceeded")
-    with target.open("rb") as stream:
-        raw = stream.read(limit + 1)
-    if len(raw) > limit:
-        _fail("Snapshot file byte budget exceeded")
+            raise LedgerError(20, "Snapshot refuses links, reparse points and special files") from exc
+        finally:
+            if fd is not None:
+                os.close(fd)
+        if check_streams:
+            try:
+                named_after = has_named_data_stream(target)
+            except OSError as exc:
+                raise LedgerError(30, "無法完整列舉檔案的 Windows 資料流") from exc
+            if named_after:
+                _fail("檔案含有非預設的 Windows 資料流（ADS）")
+    else:
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        dfd = None
+        fd = None
+        try:
+            root_info = _info(root, True)
+            dfd = os.open(root, dir_flags)
+            opened_root = os.fstat(dfd)
+            if (not stat.S_ISDIR(opened_root.st_mode)
+                    or (opened_root.st_dev, opened_root.st_ino) != (root_info.st_dev, root_info.st_ino)):
+                _fail("Snapshot refuses links, reparse points and special files")
+            for part in parts[:-1]:
+                try:
+                    next_dfd = os.open(part, dir_flags, dir_fd=dfd)
+                except FileNotFoundError:
+                    return None
+                os.close(dfd)
+                dfd = next_dfd
+                dinfo = os.fstat(dfd)
+                if not stat.S_ISDIR(dinfo.st_mode) or not dinfo.st_ino:
+                    _fail("Snapshot refuses links, reparse points and special files")
+                try:
+                    os.stat(".git", dir_fd=dfd, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    _fail("Snapshot cannot cross a nested Git repository")
+            try:
+                fd = os.open(parts[-1], file_flags, dir_fd=dfd)
+            except FileNotFoundError:
+                return None
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or not info.st_ino or info.st_nlink != 1:
+                _fail("Snapshot refuses links, reparse points and special files")
+            if info.st_size > limit:
+                _fail("Snapshot file byte budget exceeded")
+            raw = _read_fd(fd, limit)
+            if len(raw) > limit:
+                _fail("Snapshot file byte budget exceeded")
+            after = os.fstat(fd)
+            if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != (
+                    info.st_dev, info.st_ino, len(raw), info.st_mtime_ns):
+                _fail("File changed during snapshot read")
+        except OSError as exc:
+            raise LedgerError(20, "Snapshot refuses links, reparse points and special files") from exc
+        finally:
+            if fd is not None:
+                os.close(fd)
+            if dfd is not None:
+                os.close(dfd)
     text = raw.decode("utf-8")
     if ("\0" in text or SECRET_TEXT.search(text)
             or text.lstrip("\ufeff").startswith("version https://git-lfs.github.com/spec/v1")):

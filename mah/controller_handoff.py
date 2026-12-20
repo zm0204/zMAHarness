@@ -71,10 +71,11 @@ _FIXED_PROOFS = ("exit_sha256", "receipt_sha256", "verification_sha256", "decisi
 
 
 def _accounting_progress(old, new):
-    for name, value in old["metrics"].items():
+    for name in set(old["metrics"]) | set(new["metrics"]):
+        value = old["metrics"].get(name)
         if value is None:
             continue
-        current = new["metrics"][name]
+        current = new["metrics"].get(name)
         if current is None or current < value:
             return False
         proof = "cost_sha256" if name == "cost_micros" else "meter_sha256"
@@ -191,7 +192,8 @@ def _snapshot(packet, anchor, live, now):
     require(digest(live["baseline_sha256"]) and live["baseline_sha256"] == packet["baseline_sha256"],
             "source_drift")
     require(type(live["safe_apply"]) is str
-            and live["safe_apply"] in _RECOVERY | {"idle", "rolled_back", "applied"}, "unknown_writeback")
+            and live["safe_apply"] in _RECOVERY | {"idle", "rolled_back", "aborted", "applied"},
+            "unknown_writeback")
     sequence(live["workers"])
     sequence(live["grants"])
     for row in (live, *live["workers"], *live["grants"]):
@@ -216,24 +218,41 @@ def _grant_issue(old, live, workers, observations, now):
     if scope != live["scope"]:
         return "scope_changed"
     maximum, expiry, budget = scope["max_dispatches"], scope["expires_at"], scope["budget_micros"]
-    if None in (maximum, expiry, budget):
+    if None in (maximum, expiry):
         return "unknown_limit"
     if expiry <= now:
         return "expired"
     assigned = [w for w in workers if w["grant_id"] == old["grant_id"]]
     for grant, rows in ((old, assigned), (live, [observations[w["run_id"]] for w in assigned])):
         used, left = grant["used_dispatches"], grant["remaining_micros"]
-        if None in (grant["status"], used, left):
+        if grant["status"] is None or used is None:
             return "unknown_grant"
-        if grant["status"] != "ACTIVE":
-            return "inactive_grant"
-        if used >= maximum or left == 0:
-            return "exhausted"
-        # Unknown worker costs stay unknown. Only independently observed
-        # balances can establish remaining authority.
-        costs = [w["metrics"]["cost_micros"] for w in rows]
-        if used < len(rows) or left + sum(c for c in costs if c is not None) > budget:
+        if budget is not None and left is None:
+            return "unknown_grant"
+        if budget is None and left is not None:
             return "inconsistent_balance"
+        if grant["status"] == "EXHAUSTED":
+            if used != maximum:
+                return "inactive_grant"
+        elif grant["status"] != "ACTIVE":
+            return "inactive_grant"
+        if used > maximum:
+            return "exhausted"
+        if used < len(rows):
+            return "inconsistent_balance"
+        if budget is not None:
+            known = [w["metrics"]["cost_micros"] for w in rows if w["metrics"]["cost_micros"] is not None]
+            if left + sum(known) > budget:
+                return "inconsistent_balance"
+            # Under a metered budget, exited workers without a cost receipt or unreserved
+            # unknown-cost workers cannot silently count as zero cost.
+            unknown_rows = [w for w in rows if w["metrics"]["cost_micros"] is None]
+            if any(w["process"] == "exited" for w in unknown_rows):
+                return "cost_unknown"
+            if unknown_rows and left + sum(known) >= budget:
+                return "cost_unknown"
+            if left == 0 and any(w["process"] != "exited" for w in rows):
+                return "exhausted"
     if old["used_dispatches"] != live["used_dispatches"]:
         return "unexplained_dispatch"
     if not _balance_progress(old, live):
@@ -376,7 +395,7 @@ def reconcile_takeover(raw: bytes, snapshot: dict, *, current: ControllerLease,
         steps = set(plans.values())
         integrated = any(w["delivery"] == "integrated" for w in workers.values())
         if ((writeback == "applied" and (not integrated or "integrate" in steps))
-                or (writeback == "rolled_back" and integrated)):
+                or (writeback in {"rolled_back", "aborted"} and (integrated or "integrate" in steps))):
             reasons.add("writeback_conflict")
             stop = "reconcile"
         if stop or "reconcile" in steps:

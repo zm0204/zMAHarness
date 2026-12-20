@@ -22,9 +22,9 @@ REFERENCE_KINDS = frozenset({"workspace_snapshot", "handoff", "imported_context"
 DETAIL_KINDS = frozenset({"discussion", "temporary_log", "temporary_candidate"})
 _REQUIRED = frozenset({"goal", "constraints", "authorization_scope", "acceptance_receipt"})
 _RECOVERY = frozenset({"preparing", "applying", "recovery_required"})
-_SETTLED = frozenset({"applied", "rolled_back", "restored"})
+_SETTLED = frozenset({"applied", "rolled_back", "restored", "aborted"})
 _SAFE_STATES = {
-    "objection": {"resolved", "withdrawn"},
+    "objection": {"resolved", "decided", "withdrawn"},
     "handoff": {"completed", "cancelled"},
     "acceptance_receipt": {"accepted"},
     "writeback_backup": _SETTLED,
@@ -70,6 +70,7 @@ class TaskState:
     finished: bool | None = None
     finished_at: datetime | None = None
     accepted: bool | None = None
+    rejected: bool = False
     pending_objections: bool | None = None
     pending_handoff: bool | None = None
     writeback_state: str | None = None
@@ -109,6 +110,10 @@ def _task_evidence(task, now, locks):
     elif now - end <= timedelta(days=RETENTION_DAYS):
         locks.add("retention_window")
     evidence = dict(task_id=task.task_id, finished_at=_stamp(end))
+    rejected = _observation(task.rejected)
+    evidence["rejected"] = rejected
+    if rejected is None:
+        locks.add("rejected_unknown")
     for key, required, failure in (
         ("finished", True, "task_in_progress"),
         ("accepted", True, "acceptance_pending"),
@@ -118,6 +123,11 @@ def _task_evidence(task, now, locks):
     ):
         value = _observation(getattr(task, key))
         evidence[key] = value
+        if key == "accepted":
+            if value is True and rejected is True:
+                locks.add("acceptance_state_conflict")
+            elif value is False and rejected is True:
+                continue
         if value is not required:
             locks.add(key + "_unknown" if value is None else failure)
     state = evidence["writeback_state"] = _label(task.writeback_state)
@@ -125,6 +135,8 @@ def _task_evidence(task, now, locks):
         locks.add("writeback_" + state)
     elif state not in _SETTLED and state != "not_applicable":
         locks.add("writeback_state_unknown")
+    if rejected is True and state in _SETTLED:
+        locks.add("writeback_state_conflict")
     return evidence
 
 
@@ -150,15 +162,19 @@ def _inspect(item, task, now, locks):
         locks.add("unknown_item_kind")
 
     if kind in _SAFE_STATES:
-        if state not in _SAFE_STATES[kind]:
+        is_rejected = task.get("rejected") is True and task.get("accepted") is False
+        allowed_states = {"rejected"} if (kind == "acceptance_receipt" and is_rejected) else _SAFE_STATES[kind]
+        if state not in allowed_states:
             if kind == "writeback_backup" and state in _RECOVERY:
                 locks.add("writeback_" + state)
-            elif kind == "objection" and state in ("open", "pending"):
+            elif kind == "objection" and state in ("open", "pending", "pending_controller", "pending_user"):
                 locks.add("unresolved_objection")
             elif kind == "handoff" and state == "pending":
                 locks.add("handoff_pending")
             elif kind == "acceptance_receipt" and state in ("pending", "rejected"):
                 locks.add("acceptance_pending")
+            elif kind == "acceptance_receipt" and is_rejected and state == "accepted":
+                locks.add("acceptance_state_conflict")
             else:
                 locks.add(kind + "_state_unknown")
     elif item.state is not None:
@@ -207,6 +223,9 @@ def cleanup_plan(task: TaskState, items: Iterable[IndexItem], *, now: datetime) 
         required.add("writeback_result")
     if any(r["kind"] == "objection" and r["state"] == "resolved" for r in rows):
         required.add("ruling")
+    if any(r["kind"] == "objection" and r["state"] == "decided" for r in rows):
+        if not ({"ruling", "decision"} & kinds):
+            locks.add("missing_ruling")
     locks.update("missing_" + kind for kind in required - kinds)
     retained = {r["sha256"] for r in rows if r["disposition"] == "retain"}
     if any(r["sha256"] in retained and r["disposition"] == "candidate" for r in rows):

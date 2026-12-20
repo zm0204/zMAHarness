@@ -530,3 +530,35 @@ else:
                         self.original()
                     finally:
                         ads.unlink()
+
+    def test_cleanup_protects_pending_accept_and_apply_and_recovery_required(self):
+        # Cross-module review #2: mah cleanup --apply must protect unapplied accept_and_apply and
+        # unfinished/recovery_required safe_apply runs.
+        from types import SimpleNamespace
+        from mah.cleanup import cleanup
+
+        self.prepare(decision='accept_and_apply', expires_minutes=30)
+        cfg = SimpleNamespace(values={'privacy': {'retain_run_dirs_days': 30},
+                                      'paths': {'worktree_root': self.fx.worktrees}})
+        run_dir = self.fx.snapshot.control.parent
+        # Pending unapplied accept_and_apply MUST stay protected even with older_than_days=0.
+        rep = cleanup(self.fx.manager, cfg, older_than_days=0, apply=True)
+        entry = next(r for r in rep['runs'] if r['run_id'] == self.run_id)
+        self.assertEqual((entry['action'], entry['reason']), ('keep', 'writeback_pending'))
+        self.assertTrue((run_dir / 'delivery' / self.run_id / 'delivery.receipt.json').is_file())
+
+        # Crashed applying / recovery_required MUST stay protected even after expires_at passes.
+        self.crash(2)
+        self.fx.now += timedelta(days=40)
+        rep2 = cleanup(self.fx.manager, cfg, older_than_days=0, apply=True)
+        entry2 = next(r for r in rep2['runs'] if r['run_id'] == self.run_id)
+        self.assertEqual((entry2['action'], entry2['reason']), ('keep', 'writeback_pending'))
+        self.assertTrue(run_dir.is_dir())
+        # Recovery still works cleanly.
+        self.assertEqual(self.recover()['phase'], 'rolled_back')
+        self.original()
+        # Once settled as rolled_back and expired, cleanup may delete runs/<run_id>.
+        rep3 = cleanup(self.fx.manager, cfg, older_than_days=0, apply=True)
+        entry3 = next(r for r in rep3['runs'] if r['run_id'] == self.run_id)
+        self.assertEqual(entry3['action'], 'deleted')
+        sa.verify_backup(self.service, self.run_id)

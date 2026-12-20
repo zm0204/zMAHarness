@@ -59,8 +59,15 @@ class Retention:
     protected: bool
     retention_days: int = field(default=30, init=False)
 
-    def cleanup_due(self, now: str) -> bool:
-        return self.protected is False and utc_time(now) >= utc_time(self.expires_at)
+    def cleanup_due(self, now: str, *, task_finished_at: str | None = None) -> bool:
+        if self.protected is not False:
+            return False
+        instant = utc_time(now)
+        if instant <= utc_time(self.expires_at):
+            return False
+        if task_finished_at is not None:
+            return instant > utc_time(task_finished_at) + timedelta(days=self.retention_days)
+        return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,12 +240,54 @@ def _inspect(line):
     return reasons, sensitive, visible
 
 
+def _cross_boundary_risks(segments):
+    """Detect _RISK_WORDS signatures whose match spans across distinct lines."""
+    nonempty = [(idx, seg) for idx, seg in segments if seg]
+    if len(nonempty) < 2:
+        return set()
+    joined, owners = [], []
+    for idx, seg in nonempty:
+        joined.append(seg)
+        owners.extend([idx] * len(seg))
+    text = "".join(joined)
+    hits = set()
+    for name, pattern in _RISK_WORDS.items():
+        for match in pattern.finditer(text):
+            if owners[match.start()] != owners[match.end() - 1]:
+                hits.add(name)
+                break
+    return hits
+
+
+def _cross_boundary_pattern(segments, pattern):
+    nonempty = [(idx, seg) for idx, seg in segments if seg]
+    if len(nonempty) < 2:
+        return False
+    for sep in ("", " "):
+        joined, owners = [], []
+        for pos, (idx, seg) in enumerate(nonempty):
+            if pos > 0 and sep:
+                joined.append(sep)
+                owners.append(-1)
+            joined.append(seg)
+            owners.extend([idx] * len(seg))
+        text = "".join(joined)
+        for match in pattern.finditer(text):
+            covered = {owner for owner in owners[match.start():match.end()] if owner >= 0}
+            if len(covered) > 1:
+                return True
+    return False
+
+
 def _screen(lines, privileged, in_key):
     """Inspect before summarizing. A forged block can govern subsequent lines."""
     findings = []
+    line_compacts = []
+    claim_compacts = []
+    claim_values = []
     block = {"privileged_role"} if privileged else set()
     after_injection = False
-    for line in lines:
+    for idx, line in enumerate(lines):
         reasons, sensitive, visible = _inspect(line)
         if after_injection:
             reasons.add("injection_followup")
@@ -250,12 +299,21 @@ def _screen(lines, privileged, in_key):
         if markers:
             in_key = markers[-1][1].upper() == "BEGIN"
         findings.append((reasons, sensitive))
+        line_compacts.append((idx, "".join(c for c in visible.casefold() if c.isalnum())))
+        heading = _CLAIM.match(visible)
+        if heading:
+            val = heading["value"]
+            claim_values.append((idx, val))
+            claim_compacts.append((idx, "".join(c for c in val.casefold() if c.isalnum())))
     if len(lines) > 1:
-        # Reassemble tokens split over line breaks. Withhold the entire message
-        # on a split instruction signature.
-        joined, _, _ = _inspect("".join(lines))
-        split = joined.difference(*(reasons for reasons, _ in findings))
-        block.update(split & set(_RISK_WORDS))
+        # Reassemble tokens split over line breaks or across claim headings.
+        # Boundary-crossing matches cannot be cancelled by another flagged line.
+        block.update(_cross_boundary_risks(line_compacts))
+        block.update(_cross_boundary_risks(claim_compacts))
+        if _cross_boundary_pattern(claim_values, _ROLE):
+            block.add("role_spoof")
+        if _cross_boundary_pattern(claim_values, _PATH_ESCAPE):
+            block.add("out_of_scope")
     for reasons, _ in findings:
         reasons.update(block)
     return findings, in_key

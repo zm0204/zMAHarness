@@ -857,119 +857,6 @@ class JointLedgerAuthorizationTests(unittest.TestCase):
         service.decide(pair.worker.run_id, decision_path, accepted=True)
         decision_event = service.history(delivery["delivery_id"])[-1]["payload"]
 
-        # Seal integrated candidate-review-v1 and feed it directly into joint_report.
-        (pair.controller.workspace / "src/api.py").write_bytes(b"api = 2\n")
-        archives = self.root / "review-archives-apply"
-        sealed_review = seal_joint_review(self.manager, self.storage, grant_id=grant_id, archive_root=archives)
-        review_receipt = candidate_review.verify_candidate(sealed_review)
-        subject = joint_report.subject_from_review(
-            review_receipt,
-            candidate_sha256=sealed_review.receipt_sha256,
-            task_sha256=proposal.task_sha256,
-            source_sha256=pair.baseline,
-        )
-        subject_sha = joint_report.digest(subject)
-        spec = {
-            "test_id": "joint-smoke",
-            "argv": ["python", "-B", "-m", "unittest"],
-            "cwd_relative": ".",
-            "environment_policy_sha256": "a" * 64,
-        }
-        plan = {"joint-smoke": joint_report.test_spec_sha256(spec)}
-        gate = {
-            "check": {
-                "subject_sha256": subject_sha,
-                "check_id": delivery["check_id"],
-                "check_receipt_sha256": check_event["check_receipt_sha256"],
-                "validity": "valid",
-                "core_checks": check_event["core_checks"],
-                "verdict": "READY",
-                "category": None,
-                "finding_ids": [],
-            },
-            "override": None,
-        }
-        acceptance = {
-            "kind": "independent_acceptance",
-            "frozen": True,
-            "confirmed": True,
-            "verified_at": timestamp(self.now),
-            "expires_at": timestamp(self.now + timedelta(minutes=30)),
-            "subject_sha256": subject_sha,
-            "actual_manifest_sha256": subject["candidate_manifest_sha256"],
-            "actual_modes_sha256": subject["candidate_modes_sha256"],
-            "gate_sha256": joint_report.digest(gate),
-            "plan_sha256": joint_report.digest(plan),
-            "verification_receipt_sha256": verified_event["verification_receipt_sha256"],
-            "tests": [{
-                "test_id": "joint-smoke",
-                "spec_sha256": plan["joint-smoke"],
-                "status": "passed",
-                "exit_code": 0,
-                "stdout_sha256": "b" * 64,
-                "stderr_sha256": "c" * 64,
-            }],
-        }
-        summary = {
-            "goal": "同步更新 API 與 UI",
-            "controller": {
-                "goal": "更新 src/api.py",
-                "changes": ["修改 src/api.py"],
-                "self_tests": [{"test_id": "ctrl-unit", "status": "passed"}],
-                "duration_seconds": 10,
-                "total_tokens": None,
-                "cost_usd": None,
-            },
-            "worker": {
-                "goal": "更新 ui.py",
-                "changes": ["修改 ui.py"],
-                "self_tests": [],
-            },
-            "risks": [],
-            "objections": [],
-            "unknowns": ["尚未接入真實模型"],
-        }
-        report = joint_report.build_report(
-            subject=subject, summary=summary, acceptance_plan=plan,
-            gate=gate, acceptance=acceptance, reported_at=timestamp(self.now),
-        )
-        self.assertEqual(report["receipt"]["blockers"], [])
-        self.assertIn("未知", report["text"])
-        self.assertIn("開發自測（不列入驗收）", report["text"])
-        joint_report.verify_report(report)
-
-        user_reply = {
-            "kind": "joint_final_decision",
-            "actor": "user",
-            "task_id": pair.task_id,
-            "decision": "accept_and_apply",
-            "decision_ref": "final:accept-apply",
-            "decided_at": timestamp(self.now),
-            "report_sha256": report["report_sha256"],
-            "acceptance_sha256": report["receipt"]["acceptance_sha256"],
-        }
-        current_pins = {
-            "task_id": pair.task_id,
-            "report_sha256": report["report_sha256"],
-            "subject_sha256": report["receipt"]["subject_sha256"],
-            "plan_sha256": report["receipt"]["plan_sha256"],
-            "gate_sha256": report["receipt"]["gate_sha256"],
-            "acceptance_sha256": report["receipt"]["acceptance_sha256"],
-        }
-        validated = joint_report.validate_decision(
-            report, user_reply,
-            user_decision_sha256=joint_report.digest(user_reply),
-            current=current_pins, prior_decisions=[], now=timestamp(self.now),
-        )
-        self.assertTrue(validated["can_apply"])
-        self.assertEqual(validated["candidate_sha256"], sealed_review.receipt_sha256)
-        with self.assertRaises(joint_report.ReportError):
-            joint_report.validate_decision(
-                report, user_reply,
-                user_decision_sha256=joint_report.digest(user_reply),
-                current=current_pins, prior_decisions=[user_reply], now=timestamp(self.now),
-            )
-
         # Pre-integration Worker 'accept' (partial joint_task, empty acceptance_plan)
         # MUST NOT authorize safe_apply directly.
         partial_approval = safe_apply.ApplyDecision(
@@ -984,8 +871,14 @@ class JointLedgerAuthorizationTests(unittest.TestCase):
         self.assertEqual((self.repo / "ui.py").read_bytes(), b"ui = 1\n")
         self.assertEqual((self.repo / "src/api.py").read_bytes(), b"api = 1\n")
 
-        # Now gate, independently verify (with non-empty real test plan), and accept_and_apply
-        # the INTEGRATED Controller+Worker candidate so BOTH src/api.py and ui.py are written safely.
+        # Seal integrated candidate-review-v1.
+        (pair.controller.workspace / "src/api.py").write_bytes(b"api = 2\n")
+        archives = self.root / "review-archives-apply"
+        sealed_review = seal_joint_review(self.manager, self.storage, grant_id=grant_id, archive_root=archives)
+        review_receipt = candidate_review.verify_candidate(sealed_review)
+
+        # Gate and independently verify the INTEGRATED Controller+Worker candidate first,
+        # then build joint_report from its real gate & verification receipts.
         integrated_run_id = "integrated-" + uuid4().hex
         int_snapshot = dw.prepare_snapshot(
             self.repo, integrated_run_id, ["contract.txt"],
@@ -1019,6 +912,8 @@ class JointLedgerAuthorizationTests(unittest.TestCase):
                 "worker": {"write_scope": ["ui.py"]},
                 "integrated": True,
                 "integrated_review_sha256": sealed_review.receipt_sha256,
+                "integrated_task_sha256": sealed_review.task_sha256,
+                "integrated_review_path": str(sealed_review.path),
             },
         }
         int_card_id = "card-int-" + uuid4().hex[:12]
@@ -1123,8 +1018,115 @@ class JointLedgerAuthorizationTests(unittest.TestCase):
         }))
         self.now += timedelta(seconds=1)
         service.verify(integrated_run_id, int_ev_path)
-        int_verified = next(e["payload"] for e in reversed(service.history(int_delivery["delivery_id"]))
-                            if e["kind"] == "verified")
+        int_history = service.history(int_delivery["delivery_id"])
+        int_check_event = next(e["payload"] for e in reversed(int_history) if e["kind"] == "check_finished")
+        int_verified = next(e["payload"] for e in reversed(int_history) if e["kind"] == "verified")
+
+        # Build joint_report bound to the integrated candidate's real gate and verification receipts.
+        subject = joint_report.subject_from_review(
+            review_receipt,
+            candidate_sha256=sealed_review.receipt_sha256,
+            task_sha256=proposal.task_sha256,
+            source_sha256=pair.baseline,
+        )
+        subject_sha = joint_report.digest(subject)
+        plan = {"joint-smoke": joint_report.test_spec_sha256(int_plan[0])}
+        gate = {
+            "check": {
+                "subject_sha256": subject_sha,
+                "check_id": int_delivery["check_id"],
+                "check_receipt_sha256": int_check_event["check_receipt_sha256"],
+                "validity": "valid",
+                "core_checks": int_check_event["core_checks"],
+                "verdict": "READY",
+                "category": None,
+                "finding_ids": [],
+            },
+            "override": None,
+        }
+        acceptance = {
+            "kind": "independent_acceptance",
+            "frozen": True,
+            "confirmed": True,
+            "verified_at": timestamp(self.now),
+            "expires_at": timestamp(self.now + timedelta(minutes=30)),
+            "subject_sha256": subject_sha,
+            "actual_manifest_sha256": subject["candidate_manifest_sha256"],
+            "actual_modes_sha256": subject["candidate_modes_sha256"],
+            "gate_sha256": joint_report.digest(gate),
+            "plan_sha256": joint_report.digest(plan),
+            "verification_receipt_sha256": int_verified["verification_receipt_sha256"],
+            "tests": [{
+                "test_id": "joint-smoke",
+                "spec_sha256": plan["joint-smoke"],
+                "status": "passed",
+                "exit_code": test_run.returncode,
+                "stdout_sha256": sha256(test_run.stdout).hexdigest(),
+                "stderr_sha256": sha256(test_run.stderr).hexdigest(),
+            }],
+        }
+        summary = {
+            "goal": "同步更新 API 與 UI",
+            "controller": {
+                "goal": "更新 src/api.py",
+                "changes": ["修改 src/api.py"],
+                "self_tests": [{"test_id": "ctrl-unit", "status": "passed"}],
+                "duration_seconds": 10,
+                "total_tokens": None,
+                "cost_usd": None,
+            },
+            "worker": {
+                "goal": "更新 ui.py",
+                "changes": ["修改 ui.py"],
+                "self_tests": [],
+            },
+            "risks": [],
+            "objections": [],
+            "unknowns": ["尚未接入真實模型"],
+        }
+        report = joint_report.build_report(
+            subject=subject, summary=summary, acceptance_plan=plan,
+            gate=gate, acceptance=acceptance, reported_at=timestamp(self.now),
+        )
+        self.assertEqual(report["receipt"]["blockers"], [])
+        self.assertIn("未知", report["text"])
+        self.assertIn("開發自測（不列入驗收）", report["text"])
+        joint_report.verify_report(report)
+        (int_dir / "joint").mkdir(parents=True, exist_ok=True)
+        _publish(int_dir / "joint" / f"{report['report_sha256']}.json", dw.canonical(report))
+
+        user_reply = {
+            "kind": "joint_final_decision",
+            "actor": "user",
+            "task_id": pair.task_id,
+            "decision": "accept_and_apply",
+            "decision_ref": "final:accept-apply",
+            "decided_at": timestamp(self.now),
+            "report_sha256": report["report_sha256"],
+            "acceptance_sha256": report["receipt"]["acceptance_sha256"],
+        }
+        current_pins = {
+            "task_id": pair.task_id,
+            "report_sha256": report["report_sha256"],
+            "subject_sha256": report["receipt"]["subject_sha256"],
+            "plan_sha256": report["receipt"]["plan_sha256"],
+            "gate_sha256": report["receipt"]["gate_sha256"],
+            "acceptance_sha256": report["receipt"]["acceptance_sha256"],
+        }
+        validated = joint_report.validate_decision(
+            report, user_reply,
+            user_decision_sha256=joint_report.digest(user_reply),
+            current=current_pins, prior_decisions=[], now=timestamp(self.now),
+        )
+        self.assertTrue(validated["can_apply"])
+        self.assertEqual(validated["candidate_sha256"], sealed_review.receipt_sha256)
+        with self.assertRaises(joint_report.ReportError):
+            joint_report.validate_decision(
+                report, user_reply,
+                user_decision_sha256=joint_report.digest(user_reply),
+                current=current_pins, prior_decisions=[user_reply], now=timestamp(self.now),
+            )
+
         int_dec_path = self.root / "int-accept-apply.json"
         int_dec_path.write_bytes(dw.canonical({
             "operation_id": "accept-and-apply-integrated",
@@ -1164,6 +1166,210 @@ class JointLedgerAuthorizationTests(unittest.TestCase):
         safe_apply.verify_backup(service, integrated_run_id)
         self.assertEqual(safe_apply.verify_result(service, integrated_run_id)["phase"], "applied")
         self.assertEqual(self.ledger.get_run(integrated_run_id)["acceptance_status"], "ACCEPTED")
+
+    def test_redteam_joint_apply_rejects_swapped_candidate_and_extra_scope(self):
+        # Cross-module review #1: integrated_run cannot swap candidate bytes or smuggle extra write_scope files.
+        pair, proposal, grant_id = self.prepare_and_propose(shared_visibility=True, approve=True)
+        service = DeliveryService(self.manager)
+        dispatch_joint_worker(
+            self.manager, self.storage, grant_id=grant_id,
+            task=self.task, edits={"ui.py": "ui = 2\n"},
+        )
+        collected = service.collect(pair.worker.run_id)
+        delivery = collected["delivery"]
+        sealed_worker = self.manager.root / pair.worker.run_id / "delivery" / pair.worker.run_id
+        worker_receipt = json.loads((sealed_worker / "delivery.receipt.json").read_bytes())
+        w_accept = self.root / "swap-w-accept"
+        shutil.copytree(sealed_worker / "candidate", w_accept)
+        w_ev = self.root / "swap-w-verify.json"
+        w_ev.write_bytes(dw.canonical({
+            "run_id": pair.worker.run_id, "delivery_id": delivery["delivery_id"],
+            "check_id": delivery["check_id"], "task_sha256": proposal.task_sha256,
+            "result_sha256": worker_receipt["result_sha256"],
+            "delivery_receipt_sha256": delivery["receipt_sha256"],
+            "reviewed_patch_sha256": worker_receipt["patch_sha256"],
+            "apply_base_source_sha256": worker_receipt["source_manifest_sha256"],
+            "applied_manifest_sha256": worker_receipt["candidate_manifest_sha256"],
+            "applied_modes_sha256": worker_receipt["candidate_modes_sha256"],
+            "confirmed": True, "acceptance_root": str(w_accept), "tests": [],
+        }))
+        service.verify(pair.worker.run_id, w_ev)
+        w_ver = next(e["payload"] for e in reversed(service.history(delivery["delivery_id"])) if e["kind"] == "verified")
+        w_dec = self.root / "swap-w-dec.json"
+        w_dec.write_bytes(dw.canonical({
+            "operation_id": "swap-accept-w", "delivery_id": delivery["delivery_id"],
+            "decision": "accept", "reason": "Accept worker for integration",
+            "approved_via": "codex_prompt", "decision_ref": "user:swap-w",
+            "verification_receipt_sha256": w_ver["verification_receipt_sha256"],
+        }))
+        service.decide(pair.worker.run_id, w_dec, accepted=True)
+        (pair.controller.workspace / "src/api.py").write_bytes(b"api = 2\n")
+        sealed_review = seal_joint_review(
+            self.manager, self.storage, grant_id=grant_id, archive_root=self.root / "swap-archives",
+        )
+        review_receipt = candidate_review.verify_candidate(sealed_review)
+
+        for attack in ("swapped_bytes", "extra_scope"):
+            with self.subTest(attack=attack):
+                slug = attack.replace("_", "-")
+                int_run_id = f"int-{slug}-{uuid4().hex}"
+                writes = [{"path": "src/api.py", "action": "modify"}, {"path": "ui.py", "action": "modify"}]
+                if attack == "extra_scope":
+                    writes.append({"path": "extra.py", "action": "create"})
+                int_snap = dw.prepare_snapshot(
+                    self.repo, int_run_id, ["contract.txt"], writes,
+                    worktree_root=self.storage / f"work-{attack}", runs_root=self.manager.root,
+                )
+                int_task = b"Integrated attack test."
+                int_task_hash = sha256(int_task).hexdigest()
+                argv = [sys.executable, "-I", "-B", "-c", "pass"]
+                plan_list = [{"test_id": "smoke", "argv": argv, "cwd_relative": ".",
+                              "environment_policy_sha256": service_digest({})}]
+                int_policy = {"kind": "diff", "core_version": "directory-v1",
+                              "limits": vars(DeliveryLimits()), "modules": [], "module_roots": []}
+                int_scope = snapshot_scope(int_snap, int_policy, plan_list) | {
+                    "joint_task": {
+                        "version": 1, "task_id": pair.task_id, "baseline": pair.baseline,
+                        "shared": ["contract.txt"],
+                        "controller": {"write_scope": ["src/api.py"]},
+                        "worker": {"write_scope": ["ui.py"]},
+                        "integrated": True,
+                        "integrated_review_sha256": sealed_review.receipt_sha256,
+                        "integrated_task_sha256": sealed_review.task_sha256,
+                        "integrated_review_path": str(sealed_review.path),
+                    },
+                }
+                cid = f"card-{attack}-{uuid4().hex[:8]}"
+                csha = self.ledger.create_card(
+                    cid, repo_root=str(self.repo), task_key=pair.task_id,
+                    trigger_ids=["T5"], prepare_mode="explicit", allowed_templates=[DELEGATE_TEMPLATE],
+                    allowed_targets=[{"adapter": "fake", "model": "offline-double", "effort_max": "low"}],
+                    max_dispatches=1, ttl_minutes=60, timeout_seconds=60,
+                    workspace_path=str(int_snap.workspace), task_sha256=int_task_hash,
+                    delivery_scope=int_scope, override_suggestion_limit=True,
+                )
+                gid = self.ledger.approve(cid, csha, via="codex_prompt")
+                self.ledger.check_and_reserve(
+                    gid, int_run_id, repo_root=self.repo, template=DELEGATE_TEMPLATE,
+                    adapter="fake", model="offline-double", effort="low",
+                    workspace_kind="disposable_worktree", workspace_path=int_snap.workspace,
+                    task_sha256=int_task_hash, timeout_seconds=60,
+                )
+                run_row = self.ledger.get_run(int_run_id)
+                auth = artifact_authorization(
+                    dict(run_row) | {"card_sha256": csha, "permission_profile_sha256": dw._digest(int_scope["profile"]),
+                                     "delivery_limits": vars(DeliveryLimits())}, int_snap,
+                )
+                inv = dw.canonical({
+                    "run_id": int_run_id, "task_sha256": int_task_hash, "cwd": str(int_snap.workspace),
+                    "workspace_path": str(int_snap.workspace), "workspace_format": "directory-v1",
+                    "template": DELEGATE_TEMPLATE, "authorization_sha256": dw._digest(auth),
+                    "snapshot_receipt_sha256": int_snap.receipt_sha256, "timeout_s": 60, "synthetic": True,
+                })
+                self.manager.prepare(int_run_id, int_task)
+                self.manager.claim_launch(int_run_id, invocation=inv)
+                containment = "windows-job" if os.name == "nt" else "linux-subreaper"
+                owner = self.manager.mark_running(int_run_id, pid=os.getpid(), write_containment=containment)
+                (int_snap.workspace / "ui.py").write_bytes(b"ui = 2\n")
+                (int_snap.workspace / "src/api.py").write_bytes(b"api = 999\n" if attack == "swapped_bytes" else b"api = 2\n")
+                changed = ["src/api.py", "ui.py"]
+                if attack == "extra_scope":
+                    (int_snap.workspace / "extra.py").write_bytes(b"smuggled = 1\n")
+                    changed.append("extra.py")
+                res_raw = dw.canonical({
+                    "schema_version": "2.0", "run_id": int_run_id, "template": DELEGATE_TEMPLATE,
+                    "status": "completed", "summary": "Attack", "blocked_reason": None, "open_questions": [],
+                    "template_payload": {"changed_files": changed, "commands_run": []},
+                })
+                cap = {
+                    "run_id": int_run_id, "invocation_sha256": dw._hash(inv), "task_sha256": int_task_hash,
+                    "result_sha256": dw._hash(res_raw), "exit_code": 0, "termination": "exited",
+                    "capture_complete": True, "timed_out": False, "rate_limited": False,
+                    "cancelled": False, "partial": False, "truncated": False, "command_violation": False,
+                }
+                proc = {
+                    "run_id": int_run_id, "invocation_sha256": dw._hash(inv), "task_sha256": int_task_hash,
+                    "owner_identity": {"pid": owner["pid"], "creation_identity": owner["identity"]},
+                    "containment": containment, "tree_empty": True,
+                    "capture_complete": True, "capture_sha256": dw._digest(cap),
+                }
+                rdir = self.manager._directory(int_run_id)
+                _publish(rdir / "result.json", res_raw)
+                _publish(rdir / "capture.json", dw.canonical(cap))
+                _publish(rdir / "process.receipt.json", dw.canonical(proc))
+                _publish(rdir / "DONE", dw.canonical({
+                    "run_id": int_run_id, "result_sha256": dw._hash(res_raw), "capture_sha256": dw._digest(cap),
+                    "invocation_sha256": dw._hash(inv), "finished_at": timestamp(self.now),
+                }))
+                self.manager.record_exit(int_run_id, 0)
+                col = service.collect(int_run_id)
+                dlv = col["delivery"]
+                sdir = rdir / "delivery" / int_run_id
+                rec = json.loads((sdir / "delivery.receipt.json").read_bytes())
+                acc_dir = self.root / f"acc-{attack}"
+                shutil.copytree(sdir / "candidate", acc_dir)
+                out_f, err_f = self.root / f"{attack}.out", self.root / f"{attack}.err"
+                out_f.write_bytes(b"")
+                err_f.write_bytes(b"")
+                ev_p = self.root / f"ev-{attack}.json"
+                ev_p.write_bytes(dw.canonical({
+                    "run_id": int_run_id, "delivery_id": dlv["delivery_id"], "check_id": dlv["check_id"],
+                    "task_sha256": int_task_hash, "result_sha256": rec["result_sha256"],
+                    "delivery_receipt_sha256": dlv["receipt_sha256"], "reviewed_patch_sha256": rec["patch_sha256"],
+                    "apply_base_source_sha256": rec["source_manifest_sha256"],
+                    "applied_manifest_sha256": rec["candidate_manifest_sha256"],
+                    "applied_modes_sha256": rec["candidate_modes_sha256"],
+                    "confirmed": True, "acceptance_root": str(acc_dir),
+                    "tests": [plan_list[0] | {"exit_code": 0, "stdout_sha256": sha256(b"").hexdigest(),
+                                              "stderr_sha256": sha256(b"").hexdigest(),
+                                              "stdout_path": str(out_f), "stderr_path": str(err_f)}],
+                }))
+                service.verify(int_run_id, ev_p)
+                hist = service.history(dlv["delivery_id"])
+                chk = next(e["payload"] for e in reversed(hist) if e["kind"] == "check_finished")
+                ver = next(e["payload"] for e in reversed(hist) if e["kind"] == "verified")
+                subj = joint_report.subject_from_review(
+                    review_receipt, candidate_sha256=sealed_review.receipt_sha256,
+                    task_sha256=proposal.task_sha256, source_sha256=pair.baseline,
+                )
+                subj_sha = joint_report.digest(subj)
+                jp = {"smoke": joint_report.test_spec_sha256(plan_list[0])}
+                jg = {"check": {"subject_sha256": subj_sha, "check_id": dlv["check_id"],
+                                "check_receipt_sha256": chk["check_receipt_sha256"], "validity": "valid",
+                                "core_checks": chk["core_checks"], "verdict": "READY", "category": None,
+                                "finding_ids": []}, "override": None}
+                ja = {"kind": "independent_acceptance", "frozen": True, "confirmed": True,
+                      "verified_at": timestamp(self.now), "expires_at": timestamp(self.now + timedelta(minutes=30)),
+                      "subject_sha256": subj_sha, "actual_manifest_sha256": subj["candidate_manifest_sha256"],
+                      "actual_modes_sha256": subj["candidate_modes_sha256"], "gate_sha256": joint_report.digest(jg),
+                      "plan_sha256": joint_report.digest(jp),
+                      "verification_receipt_sha256": ver["verification_receipt_sha256"],
+                      "tests": [{"test_id": "smoke", "spec_sha256": jp["smoke"], "status": "passed",
+                                 "exit_code": 0, "stdout_sha256": sha256(b"").hexdigest(),
+                                 "stderr_sha256": sha256(b"").hexdigest()}]}
+                rep = joint_report.build_report(
+                    subject=subj,
+                    summary={"goal": "t", "controller": {"goal": "c", "changes": ["src/api.py"], "self_tests": []},
+                             "worker": {"goal": "w", "changes": ["ui.py"], "self_tests": []},
+                             "risks": [], "objections": [], "unknowns": []},
+                    acceptance_plan=jp, gate=jg, acceptance=ja, reported_at=timestamp(self.now),
+                )
+                (rdir / "joint").mkdir(parents=True, exist_ok=True)
+                _publish(rdir / "joint" / f"{rep['report_sha256']}.json", dw.canonical(rep))
+                dec_p = self.root / f"dec-{attack}.json"
+                dec_p.write_bytes(dw.canonical({
+                    "operation_id": f"op-{attack}", "delivery_id": dlv["delivery_id"],
+                    "decision": "accept_and_apply", "reason": "Try attack", "approved_via": "codex_prompt",
+                    "decision_ref": f"final:{attack}",
+                    "verification_receipt_sha256": ver["verification_receipt_sha256"],
+                    "expires_at": ja["expires_at"],
+                    "report_sha256": rep["report_sha256"],
+                    "acceptance_sha256": rep["receipt"]["acceptance_sha256"],
+                }))
+                with self.assertRaises(LedgerError):
+                    service.decide(int_run_id, dec_p, accepted=True)
+                self.assertFalse((self.repo / "extra.py").exists())
+                self.assertEqual((self.repo / "src/api.py").read_bytes(), b"api = 1\n")
 
     def test_redteam_delivery_rejection_gate_block_and_mutable_workspace_tamper(self):
         # Finding #1: rejected delivery, unverified delivery, and post-seal workspace tampering.

@@ -47,6 +47,68 @@ class ApplyDecision:
 
 
 @artifact._receipt_errors
+def verify_joint_apply_binding(binding, scope, snapshot, source, receipt, view, check, verified,
+                               report_sha256, acceptance_sha256, expires_at):
+    """Cryptographically bind a joint_task apply to its verified candidate review and joint report."""
+    from . import candidate_review, joint_report
+
+    joint = scope['joint_task']
+    _require(isinstance(joint, dict) and joint.get('integrated') is True
+             and isinstance(joint.get('task_id'), str)
+             and valid_id(SHA256, joint.get('integrated_review_sha256'))
+             and valid_id(SHA256, joint.get('integrated_task_sha256'))
+             and isinstance(joint.get('integrated_review_path'), str)
+             and bool(joint['integrated_review_path'].strip()),
+             'Joint task must gate, verify and accept the integrated candidate before apply')
+    _require(valid_id(SHA256, report_sha256) and valid_id(SHA256, acceptance_sha256),
+             'Joint task apply requires bound report and acceptance digests')
+    joint_writes = set(joint['controller']['write_scope']) | set(joint['worker']['write_scope'])
+    joint_shared = set(joint.get('shared', ()))
+    _require(set(snapshot['write_scope']) == joint_writes and set(snapshot['read_scope']) == joint_shared,
+             'Integrated joint scope must exactly match participant write scopes and shared files')
+    sealed_review = candidate_review.SealedCandidate(
+        joint['task_id'], joint['integrated_task_sha256'],
+        Path(joint['integrated_review_path']), joint['integrated_review_sha256'],
+    )
+    review = candidate_review.verify_candidate(sealed_review)
+    joint_dir = binding.control.parent / 'joint'
+    _require(os.path.lexists(joint_dir), 'Missing joint delivery report')
+    report_raw = dw._read(joint_dir, f'{report_sha256}.json', 32 * artifact.MIB, check_streams=True)
+    _require(report_raw is not None, 'Missing or corrupt joint delivery report')
+    report_doc = artifact._json(report_raw)
+    try:
+        verified_report = joint_report.verify_report(report_doc)
+    except joint_report.ReportError as exc:
+        raise LedgerError(20, 'Invalid joint delivery report: ' + str(exc)) from exc
+    subject = verified_report['subject']
+    report_gate = verified_report['gate']
+    report_acceptance = verified_report['acceptance']
+    _require(report_doc['report_sha256'] == report_sha256
+             and verified_report['acceptance_sha256'] == acceptance_sha256
+             and not verified_report['blockers']
+             and report_gate is not None and report_acceptance is not None,
+             'Joint delivery report does not authorize apply')
+    _require(subject['task_id'] == joint['task_id'] == review['task_id']
+             and subject['candidate_sha256'] == joint['integrated_review_sha256']
+             and subject['source_head'] == review['source_head'] == source['source_head']
+             and subject['base_manifest_sha256'] == review['base_manifest_sha256'] == receipt['base_manifest_sha256'],
+             'Joint report baseline or review receipt mismatch')
+    _require(subject['candidate_manifest_sha256'] == review['candidate']['manifest_sha256']
+             == receipt['candidate_manifest_sha256']
+             and subject['candidate_modes_sha256'] == joint_report.digest(review['candidate']['modes'])
+             == receipt['candidate_modes_sha256']
+             and subject['candidate_patch_sha256'] == review['candidate']['patch_sha256']
+             == receipt['patch_sha256'],
+             'Integrated candidate bytes, modes or patch differ from approved joint report')
+    _require(report_gate['check']['check_id'] == view['check_id'] == check['check_id']
+             and report_gate['check']['check_receipt_sha256'] == check['check_receipt_sha256']
+             and report_acceptance['verification_receipt_sha256'] == verified['verification_receipt_sha256']
+             and report_acceptance['expires_at'] == expires_at,
+             'Joint report gate or independent verification does not match integrated delivery')
+    return review, verified_report
+
+
+@artifact._receipt_errors
 def _authorized(service, run_id, approval):
     run, scope, binding, card = service.context(run_id)
     view = service.journal.show(approval.delivery_id)
@@ -116,11 +178,10 @@ def _authorized(service, run_id, approval):
              and artifact._modes(base_root, base['files'], snapshot['modes']) == snapshot['modes'],
              'Run, source, common base or scope mismatch')
     if 'joint_task' in scope:
-        joint = scope['joint_task']
-        joint_writes = set(joint['controller']['write_scope']) | set(joint['worker']['write_scope'])
-        joint_shared = set(joint.get('shared', ()))
-        _require(joint_writes <= set(snapshot['write_scope']) and joint_shared <= set(snapshot['read_scope']),
-                 'Integrated joint scope must cover all participant and shared files')
+        verify_joint_apply_binding(
+            binding, scope, snapshot, source, receipt, view, check, verified,
+            expected_report, expected_acceptance, payload['expires_at'],
+        )
     return view, sealed, receipt, snapshot, source, scope
 
 

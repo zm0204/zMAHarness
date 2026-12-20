@@ -43,6 +43,7 @@ GRANT_FIELDS = ("grant_id", "scope", "status", "used_dispatches", "remaining_mic
 EVIDENCE = ("exit_sha256", "receipt_sha256", "verification_sha256", "decision_sha256",
             "apply_sha256", "result_sha256", "tests_sha256", "meter_sha256", "cost_sha256")
 METRICS = ("wait_ms", "execution_ms", "input_tokens", "output_tokens", "cost_micros")
+OPTIONAL_METRICS = ("cached_tokens", "cache_hits")
 
 # All open strings, including aliases and file components, pass this filter.
 # Scan compatibility-normalized text too. Reject encoded/opaque blobs rather
@@ -63,8 +64,17 @@ _MARKER = re.compile(
     re.IGNORECASE,
 )
 _ALIAS = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
+_SCOPED_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}")
+_MODEL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}")
 _COMPONENT = re.compile(r"[\w.-]+")
 _OPAQUE = re.compile(r"[a-zA-Z0-9]{28,}")
+_PRIVATE_FILE_STEMS = frozenset({
+    "secret", "secrets", "credential", "credentials", "password", "passwd",
+    "apikey", "api_key", "access_token", "private_key",
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+})
+_PRIVATE_FILE_SUFFIXES = frozenset({".pem", ".key", ".p12", ".pfx", ".kdbx"})
+_FILE_OPAQUE = re.compile(r"(?=.*[0-9])(?=.*[a-zA-Z])[a-zA-Z0-9]{28,}|[0-9a-f]{32,}", re.I)
 
 
 def require(ok, message):
@@ -93,12 +103,26 @@ def _clean(value, *, alias=False):
     if _SENSITIVE.search(compact) or _MARKER.search(normalized):
         return False
     # Ledger identifiers often have a UUID suffix.
-    visible = re.sub(r"(?:^|-)[0-9a-f]{32}$", "", value) if alias else normalized
+    visible = re.sub(r"(?:^|[-:])[0-9a-f]{32}$", "", value) if alias else normalized
     return not _OPAQUE.search(visible)
 
 
 def identifier(value):
     return type(value) is str and bool(_ALIAS.fullmatch(value)) and _clean(value, alias=True)
+
+
+def scoped_identifier(value):
+    if (type(value) is not str or not _SCOPED_ID.fullmatch(value)
+            or value.endswith(":") or "::" in value or ".." in value):
+        return False
+    return _clean(value, alias=True)
+
+
+def model_identifier(value):
+    if (type(value) is not str or not _MODEL_ID.fullmatch(value)
+            or value.endswith(("/", ":")) or "://" in value or "//" in value or ".." in value):
+        return False
+    return _clean(value, alias=True)
 
 
 def _summary(value):
@@ -114,11 +138,21 @@ def _summary(value):
 def _file(value):
     if type(value) is not str or len(value) > 240 or value != unicodedata.normalize("NFKC", value):
         return False
+    if _MARKER.search(value):
+        return False
     parts = value.split("/")
-    return (all(_COMPONENT.fullmatch(p) and not p.endswith(".")
-                and p.casefold() not in {".git", ".ssh", ".aws", ".config", ".netrc"}
-                and not p.casefold().startswith(".env") and _clean(p) for p in parts)
-            and _clean(value))
+    for p in parts:
+        if not _COMPONENT.fullmatch(p) or p in (".", "..") or p.endswith("."):
+            return False
+        low = p.casefold()
+        stem = low.split(".", 1)[0]
+        if (low in {".git", ".ssh", ".aws", ".config", ".netrc", ".claude", ".codex", ".gemini", ".gnupg"}
+                or low.startswith(".env") or stem in _PRIVATE_FILE_STEMS or _FILE_OPAQUE.search(p)):
+            return False
+    _, dot, ext = parts[-1].rpartition(".")
+    if dot and ("." + ext.casefold()) in _PRIVATE_FILE_SUFFIXES:
+        return False
+    return True
 
 
 def sequence(items, *, nonempty=False):
@@ -143,8 +177,10 @@ def validate_grant(grant, *, live=False):
     scope = grant["scope"]
     fields(scope, ("participants", "models", "files", "recipients", "tools",
                    "expires_at", "max_dispatches", "budget_micros"))
-    for key in ("participants", "models", "recipients", "tools"):
-        _list(scope[key], identifier, nonempty=key in ("participants", "models"))
+    _list(scope["participants"], identifier, nonempty=True)
+    _list(scope["models"], model_identifier, nonempty=True)
+    _list(scope["recipients"], scoped_identifier)
+    _list(scope["tools"], identifier)
     _list(scope["files"], _file)
     for key in ("expires_at", "max_dispatches", "budget_micros"):
         require(scope[key] is None or uint(scope[key]), "Invalid grant limit")
@@ -155,7 +191,7 @@ def validate_grant(grant, *, live=False):
 def validate_worker(worker, *, live=False):
     extra = ("observed_at", "integrity") if live else ("assignment", "tests", "failure")
     fields(worker, (*OBSERVATION, *extra))
-    require(all(identifier(worker[k]) for k in IDENTITY)
+    require(all(model_identifier(worker[k]) if k == "model" else identifier(worker[k]) for k in IDENTITY)
             and worker["template"] in {"review", "second-opinion", "research", "delegate-implement"},
             "Invalid worker identity")
     require(_choice(worker["run"], RUN_STATES)
@@ -173,12 +209,16 @@ def validate_worker(worker, *, live=False):
         for name in ("tests", "failure"):
             require(worker[name] is None or _summary(worker[name]), "Invalid worker summary")
     metrics = worker["metrics"]
-    fields(metrics, METRICS)
+    require(type(metrics) is dict and all(type(k) is str for k in metrics)
+            and set(METRICS) <= metrics.keys() <= set(METRICS) | set(OPTIONAL_METRICS),
+            "Unexpected or missing fields")
     for name, value in metrics.items():
         if value is not None:
             require(uint(value), "Invalid measurement")
             proof = "cost_sha256" if name == "cost_micros" else "meter_sha256"
             require(evidence[proof] is not None, "Measurement requires evidence")
+    if metrics.get("input_tokens") is not None and metrics.get("cached_tokens") is not None:
+        require(metrics["cached_tokens"] <= metrics["input_tokens"], "Invalid measurement")
 
 
 def _validate(packet):
@@ -188,7 +228,8 @@ def _validate(packet):
                     "decisions", "open_objections", "next_steps"))
     require(type(packet["schema_version"]) is int and packet["schema_version"] == 1,
             "Unsupported packet version")
-    require(all(identifier(packet[k]) for k in ("task_id", "operation_id", "from_controller", "to_controller"))
+    require(all(identifier(packet[k]) for k in ("task_id", "from_controller", "to_controller"))
+            and scoped_identifier(packet["operation_id"])
             and packet["from_controller"] != packet["to_controller"], "Invalid handoff identity")
     epoch, previous = packet["handoff_epoch"], packet["previous_packet_sha256"]
     require(uint(epoch) and epoch > 0 and (previous is None if epoch == 1 else digest(previous)),

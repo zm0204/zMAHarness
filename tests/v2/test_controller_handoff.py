@@ -63,6 +63,8 @@ def advance(row, run="DELIVERED", delivery="ready"):
     row.update(process="exited", run=run, delivery=delivery, changed_files=["src/count.py"])
     proof = row["evidence"]
     proof["exit_sha256"] = EXIT
+    row["metrics"]["cost_micros"] = 100
+    proof["cost_sha256"] = OTHER
     if delivery not in {None, "none"}:
         row["delivery_id"] = "delivery-" + row["run_id"]
         proof["receipt_sha256"] = RECEIPT
@@ -416,6 +418,9 @@ class TakeoverTests(unittest.TestCase):
             self.live["workers"][0] = row
             advance(row, run, delivery)
             row["process"] = process
+            if process != "exited":
+                row["metrics"]["cost_micros"] = None
+                row["evidence"]["cost_sha256"] = None
             row["evidence"]["exit_sha256"] = EXIT if proof else None
             plan = self.plan()
             if plan.action in {"observe", "collect", "verify", "integrate", "continue_controller"}:
@@ -490,7 +495,7 @@ class TakeoverTests(unittest.TestCase):
             plan = self.plan()
             if safe != "idle":
                 self.assert_stop(plan, "recover")
-            elif status == "ACTIVE" and used == 1 and left == 100:
+            elif status == "ACTIVE" and used == 1 and left in (100, 0):
                 self.assertEqual(plan.action, "integrate")
             else:
                 self.assert_stop(plan)
@@ -537,7 +542,9 @@ class TakeoverTests(unittest.TestCase):
             self.live["safe_apply"] = invalid
             self.assert_stop(self.plan())
         self.live["safe_apply"] = "rolled_back"
-        self.assertEqual(self.plan().action, "integrate")
+        self.assert_stop(self.plan(), "reconcile")
+        self.live["safe_apply"] = "aborted"
+        self.assert_stop(self.plan(), "reconcile")
         advance(self.row, "SUCCEEDED", "integrated")
         self.live["safe_apply"] = "applied"
         self.assertEqual(self.plan().action, "continue_controller")
@@ -698,6 +705,45 @@ class TakeoverTests(unittest.TestCase):
             reconcile_takeover(self.raw, self.live, current=self.head, presented=self.head, now=False)
         self.live = None
         self.assert_stop(self.plan())
+
+    def test_redteam_single_dispatch_grant_scoped_ids_and_unknown_cost_block(self):
+        # Cross-module review #3 & #4:
+        # 1) Single-dispatch subscription grant (max=1, used=1, EXHAUSTED, budget=None) can continue.
+        pkt = record()
+        pkt["operation_id"] = "seal:run-" + "a" * 32
+        pkt["grants"][0]["scope"].update(
+            models=["lmstudio:qwen2.5"], recipients=["agy:gemini"],
+            files=["src/tokenizer.py", "src/secret_scanner.py", "src/cookie_jar.py",
+                   "TestControllerReconciliationFlow.py"],
+            max_dispatches=1, budget_micros=None,
+        )
+        pkt["grants"][0].update(status="EXHAUSTED", used_dispatches=1, remaining_micros=None)
+        pkt["workers"][0]["model"] = "lmstudio:qwen2.5"
+        pkt["workers"][0]["metrics"].update(input_tokens=100, output_tokens=20, cached_tokens=30, cache_hits=2)
+        raw, anchor = build_handoff_packet(pkt)
+        head = project((raw, anchor))
+        live = snapshot(pkt, anchor)
+        live["workers"][0].update(
+            process="exited", run="DELIVERED", delivery="ready",
+            delivery_id="delivery-run-one", changed_files=["src/tokenizer.py"],
+        )
+        live["workers"][0]["evidence"].update(exit_sha256=EXIT, receipt_sha256=RECEIPT)
+        plan = reconcile_takeover(raw, live, current=head, presented=head, now=NOW)
+        self.assertEqual(plan.action, "verify")
+        self.assertFalse(plan.requires_user_approval)
+
+        # 2) Metered budget with exited worker cost_micros=None and remaining==budget MUST block as cost_unknown.
+        metered = record()
+        metered["grants"][0]["remaining_micros"] = 300
+        raw2, anchor2 = build_handoff_packet(metered)
+        head2 = project((raw2, anchor2))
+        live2 = snapshot(metered, anchor2)
+        advance(live2["workers"][0], "SUCCEEDED", "accepted")
+        live2["workers"][0]["metrics"]["cost_micros"] = None
+        live2["workers"][0]["evidence"]["cost_sha256"] = None
+        blocked = reconcile_takeover(raw2, live2, current=head2, presented=head2, now=NOW)
+        self.assertEqual(blocked.action, "reconcile")
+        self.assertIn("cost_unknown", blocked.reasons)
 
 
 if __name__ == "__main__":

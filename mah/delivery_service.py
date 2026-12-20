@@ -561,6 +561,19 @@ class DeliveryService:
                     log = dw._read(folder, f'{index}.{stream}.log', 8 * artifact.MIB, check_streams=True)
                     _require(log is not None and sha256(log).hexdigest() == test[stream + '_sha256'], '封存測試 log 已損毀')
             self._observe(delivery_id, source=False)
+            if data['decision'] == 'accept_and_apply':
+                _, scope, binding, _ = self.context(run_id)
+                if 'joint_task' in scope:
+                    from .safe_apply import verify_joint_apply_binding
+                    sealed = self.journal._seal(view)
+                    receipt = artifact.verify_delivery(sealed)
+                    history = self.history(delivery_id)
+                    check = next(e['payload'] for e in reversed(history) if e['kind'] == 'check_finished')
+                    snapshot, source, _ = dw._load(binding, allow_missing=True)
+                    verify_joint_apply_binding(
+                        binding, scope, snapshot, source, receipt, view, check, verified,
+                        data.get('report_sha256'), data.get('acceptance_sha256'), data.get('expires_at'),
+                    )
         self._append(delivery_id, 'decision', data | dict(decision_sha256=decision_hash), actor='user', operation_id=operation)
         return self.result(run_id)
 

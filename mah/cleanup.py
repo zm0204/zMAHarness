@@ -180,6 +180,27 @@ def _check_options(config, older_than_days, apply):
     return retain
 
 
+def _writer_lock_busy(database):
+    """Non-blocking probe of safe-apply/writer.lock (called only when --apply is set)."""
+    lock = database.parent / "safe-apply" / "writer.lock"
+    if not os.path.lexists(lock):
+        return False
+    try:
+        with lock.open("r+b") as handle:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(handle, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return True
+
+
 class Cleanup:
     def __init__(self, manager, config, *, older_than_days=None, apply=False):
         retain = _check_options(config, older_than_days, apply)
@@ -194,7 +215,7 @@ class Cleanup:
         self.repos = {}
         self.removing = {}  # repo key -> worktrees this cleanup deletes (or would delete when listing)
         self.awaiting = (set(), set())  # bound workspace paths; repos of unscoped open cards or live Grants
-        self.delivery_pending, self.directory_bindings = set(), {}
+        self.delivery_pending, self.writeback_pending, self.directory_bindings = set(), set(), {}
 
     def remove(self, repo, path):
         self.repos.setdefault(normcase(str(repo)), repo)
@@ -249,6 +270,8 @@ class Cleanup:
             reason = "run_not_finished"
         elif run["acceptance_status"] == "PENDING" and run["state"] not in UNACCEPTED_CLEANABLE:
             reason = "acceptance_pending"
+        elif run_id in self.writeback_pending:
+            reason = "writeback_pending"
         elif run_id in self.delivery_pending:
             reason = 'delivery_pending'
         elif not self.expired(run["finished_at"]):
@@ -385,6 +408,8 @@ class Cleanup:
                 self.load_awaiting(db)
                 from . import delegate_workspace as dw
                 from .delivery_ledger import _events, project
+                writer_busy = self.apply and _writer_lock_busy(self.manager.database)
+                safe_apply_root = self.manager.database.parent / 'safe-apply'
                 for run in runs:
                     if run['template'] != 'delegate-implement':
                         continue
@@ -396,6 +421,26 @@ class Cleanup:
                             k: Path(v) if k in {'repo', 'worktree_root', 'runs_root'} else v for k, v in binding.items()})
                     except (KeyError, TypeError, ValueError):
                         self.delivery_pending.add(run['run_id'])
+                    sa_phase = None
+                    sa_corrupt = False
+                    for (detail_raw,) in db.execute(
+                        "SELECT detail_json FROM run_events WHERE run_id=? AND actor='mah' "
+                        "AND detail_json IS NOT NULL ORDER BY id DESC", (run['run_id'],)):
+                        try:
+                            detail = json.loads(detail_raw)
+                        except ValueError:
+                            sa_corrupt = True
+                            break
+                        if isinstance(detail, dict) and 'safe_apply' in detail:
+                            entry_sa = detail['safe_apply']
+                            sa_phase = entry_sa.get('phase') if isinstance(entry_sa, dict) else None
+                            if sa_phase is None:
+                                sa_corrupt = True
+                            break
+                    if (writer_busy or sa_corrupt or sa_phase in {'preparing', 'applying', 'recovery_required'}
+                            or (os.path.lexists(safe_apply_root / run['run_id'])
+                                and sa_phase not in {'applied', 'rolled_back', 'aborted'})):
+                        self.writeback_pending.add(run['run_id'])
                     delivery = db.execute('SELECT delivery_id FROM deliveries WHERE run_id=?', (run['run_id'],)).fetchone()
                     if delivery:
                         history = _events(db, delivery[0])
@@ -404,6 +449,17 @@ class Cleanup:
                         finished = max((e['seq'] for e in history if e['kind'] == 'check_finished'), default=0)
                         if started > finished or (view['validity'] == 'valid' and view['accepted'] == 'pending'):
                             self.delivery_pending.add(run['run_id'])
+                        last_decision = next((e['payload'] for e in reversed(history) if e['kind'] == 'decision'), None)
+                        if (view['validity'] == 'valid' and isinstance(last_decision, dict)
+                                and last_decision.get('decision') == 'accept_and_apply'
+                                and sa_phase not in {'applied', 'rolled_back', 'aborted'}):
+                            expires = last_decision.get('expires_at')
+                            try:
+                                unexpired = isinstance(expires, str) and self.now < datetime.fromisoformat(expires)
+                            except ValueError:
+                                unexpired = True
+                            if unexpired:
+                                self.writeback_pending.add(run['run_id'])
         entries = [entry for entry in (self.run_entry(run) for run in runs) if entry is not None]
         orphans = self.orphan_entries({run["run_id"] for run in runs})
         report = {

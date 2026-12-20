@@ -317,6 +317,32 @@ class DiscussionTests(unittest.TestCase):
         self.assertEqual(self.view("two")[-1]["kind"], "message")
         self.assertIsNone(self.plan().hold)
 
+    def test_redteam_invisible_chars_bidi_approval_namespace_and_rejected_cleanup(self):
+        # Cross-module review #9 & #10:
+        # 1) Soft hyphen / CGJ / variation selectors cannot bypass private/sensitive filters; BiDi rejected.
+        for bad in ("<thi\u00adnk>內部推理</thi\u00adnk>", "<thi\u034fnk>trace</thi\u034fnk>",
+                    "normal text \u202e spoofing", "hello \u2066bidi\u2069"):
+            with self.subTest(bad=ascii(bad)), self.assertRaises(DiscussionError):
+                self.post("one", "message", self.root, detail=bad)
+        masked_ref = self.post("one", "message", self.root, "金鑰測試", detail="sk-\ufe00proj-SecretToken123456")
+        self.assertNotIn("SecretToken123456", self.thread.detail(TASK, "two", masked_ref)["detail"])
+        self.assertIn("[REDACTED]", self.thread.detail(TASK, "two", masked_ref)["detail"])
+
+        # 2) approval_ref accepts final:/decision: while rejecting card:/grant:/override:/import:/32-hex IDs.
+        issue = self.post("one", "ambiguity", self.root, "保留空行？")
+        for bad_ref in ("e" * 32 + "-1", "e" * 32, "card:c1", "grant:g1", "override:ov-1", "import:imp-1"):
+            with self.subTest(bad_ref=bad_ref), self.assertRaises(DiscussionError):
+                self.thread.post(TASK, LEAD, AT, REQUIREMENT | dict(approval_ref=bad_ref))
+            with self.subTest(bad_ref=bad_ref), self.assertRaises(DiscussionError):
+                self.post("user", "user_decision", issue, "決定", approval_ref=bad_ref)
+        self.post("user", "user_decision", issue, "保留", approval_ref="final:dec-1")
+        self.assertEqual(self.thread.records[-1].approval_ref, "final:dec-1")
+
+        # 3) Explicitly rejected terminal task can become eligible after >30d (pending still held).
+        self.assertEqual(self.plan(accepted=False, rejected=False).hold, "acceptance_pending")
+        self.assertEqual(self.plan(accepted=True, rejected=True).hold, "acceptance_conflict")
+        self.assertIsNone(self.plan(accepted=False, rejected=True).hold)
+
 
 if __name__ == "__main__":
     unittest.main()

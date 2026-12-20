@@ -10,7 +10,7 @@ from mah.team_schedule import Denied, Dispatch, Grant, Limits, Schedule, Usage
 
 
 GOOD = Work(3, 60, 25, 5, 8)
-HOST = Offer("writer", "claude", "portable", "approved", "host", "claude",
+HOST = Offer("writer", "claude", "claude-print", "approved", "host", "claude",
              "subscription", "economy", EFFORTS, CAPABILITIES, ("helper",))
 OTHER = replace(HOST, family="gemini", model="analyst", aliases=("critic",), pool="agy:gemini",
                 provider="alternate", recipient="second", cost="premium")
@@ -62,14 +62,20 @@ class RoutingTests(unittest.TestCase):
                     self.assertEqual(result.choice is not None, possible, (req, subset, cost))
 
     def test_builtin_adapters_cannot_be_upgraded_by_offers(self):
-        for adapter in ("codex-exec", "agy-print", "openai-api", "gui-terra", "fake", "claude-print"):
+        for adapter in ("codex-exec", "agy-print", "openai-api", "gui-terra", "fake", "claude-print", "custom-cli"):
             offer = replace(HOST, adapter=adapter) if adapter != "openai-api" else replace(
                 HOST, adapter=adapter, model="host:writer", billing="local")
-            self.assertEqual(choose(READ, (offer,)).choice is not None, adapter not in ("fake", "gui-terra"))
+            self.assertEqual(choose(READ, (offer,)).choice is not None,
+                             adapter not in ("fake", "gui-terra", "custom-cli"))
             self.assertEqual(choose(DEV, (offer,)).choice is not None, adapter == "claude-print")
-            self.assertIsNone(choose(replace(DEV, isolated_test=True), (offer,)).choice)
+            self.assertEqual(choose(replace(DEV, isolated_test=True), (offer,)).choice is not None,
+                             adapter == "claude-print")
+        no_iso = replace(HOST, capabilities=CAPABILITIES - {"isolated_test"})
+        self.assertIsNone(choose(replace(DEV, isolated_test=True), (no_iso,)).choice)
         refused = replace(HOST, adapter="agy-print", model="Gemini-Pro-Orchestrator-next")
         self.assertIn("refused_model", choose(READ, (refused,)).reasons)
+        embed = replace(HOST, adapter="openai-api", model="host:text-embedding-3-small", billing="local")
+        self.assertIn("refused_model", choose(READ, (embed,)).reasons)
         self.assertIn("refused_model", choose(READ, (replace(HOST, status="refused"),)).reasons)
 
     def test_effort_levels_limits_and_no_downgrade(self):
@@ -176,7 +182,7 @@ class RoutingTests(unittest.TestCase):
         )
         for (token, clash), trigger, role, status in product(
                 cases, ("auto", "T4", "T5"), ("controller", "target"), ("refused", "recommended")):
-            req = replace(AUTO, trigger=trigger, allow_unknown_t5=True, adapter="portable",
+            req = replace(AUTO, trigger=trigger, allow_unknown_t5=True, adapter="claude-print",
                           provider="alternate", recipient="second", **{role: token})
             for offers in permutations((replace(clash, status=status, available=False), OTHER)):
                 result = choose(req, offers)
@@ -192,7 +198,7 @@ class RoutingTests(unittest.TestCase):
 
     def test_unknown_id_is_never_automatic_and_manual_exception_is_narrow(self):
         unknown = replace(HOST, model="experimental", family=None, status="unclassified", aliases=())
-        pinned = replace(READ, target=unknown.model, recipient="approved", provider="host", adapter="portable",
+        pinned = replace(READ, target=unknown.model, recipient="approved", provider="host", adapter="claude-print",
                          effort="low", trigger="T5", allow_unknown_t5=True)
         for trigger, allowed, role in product(("auto", "T4", "T5"), (False, True), ("controller", "target")):
             req = replace(pinned, controller="unknown" if role == "controller" else "codex",
@@ -214,6 +220,22 @@ class RoutingTests(unittest.TestCase):
         self.assertIsNone(choose(AUTO, (unknown,)).choice)
         self.assertIsNone(choose(replace(AUTO, controller="nobody", allow_unknown_t5=True)).choice)
         self.assertIsNone(choose(replace(pinned, controller="unknown", target="claude")).choice)
+        # Cross-module review #5: unclassified ID colliding with known alias or family MUST trigger ambiguous_family,
+        # and unknown controller with a known alias target (not family) still resolves.
+        known_sonnet = replace(HOST, model="claude-sonnet-5-5-low", aliases=("sonnet",), adapter="agy-print")
+        clash_sonnet = replace(known_sonnet, model="sonnet", family=None, status="unclassified", aliases=())
+        req_t5 = replace(READ, trigger="T5", allow_unknown_t5=True, target="sonnet",
+                         provider="host", recipient="approved", adapter="agy-print", effort="low")
+        res_clash = choose(req_t5, (known_sonnet, clash_sonnet))
+        self.assertEqual(res_clash.action, "clarify")
+        self.assertIn("target:ambiguous_family", res_clash.reasons)
+        clash_family = replace(HOST, model="claude", family=None, status="unclassified", available=False, aliases=())
+        res_fam = choose(replace(READ, controller="claude"), (clash_family, OTHER))
+        self.assertEqual(res_fam.action, "clarify")
+        self.assertIn("controller:ambiguous_family", res_fam.reasons)
+        res_alias = choose(replace(pinned, controller="unknown", target="helper"), (unknown, HOST))
+        self.assertEqual(res_alias.action, "propose")
+        self.assertEqual(res_alias.choice.offer, HOST)
 
     def test_automatic_or_alias_expansion_cannot_return_ambiguous_id(self):
         collision = replace(OTHER, aliases=("writer",), available=False)

@@ -218,3 +218,35 @@ class RetentionTests(unittest.TestCase):
                           "os.scandir", "subprocess.Popen", "socket.socket", "socket.create_connection"):
             self.enterContext(patch(operation, side_effect=AssertionError(operation)))
         self.assertTrue(verify_cleanup_plan(review(), TASK, INDEX, now=NOW))
+
+    def test_redteam_shared_discussion_ambiguity_decided_and_rejected_terminal_task(self):
+        # Cross-module review #10:
+        # 1) shared_discussion states ("pending_controller", "pending_user", "decided") align cleanly;
+        #    ambiguity dispute decided by user_decision (kind="decision", no "ruling") is NOT deadlocked.
+        for open_state in ("pending_controller", "pending_user"):
+            self.assert_protected(review(items=change("objection", state=open_state)), "unresolved_objection")
+        ambiguity_items = [
+            replace(item, state="decided") if item.kind == "objection" else item
+            for item in without("ruling")
+        ]
+        plan = review(items=ambiguity_items)
+        self.assertFalse(plan["protected"], plan["reasons"])
+        # Without either ruling or decision, decided objection stays locked.
+        no_outcome = [item for item in ambiguity_items if item.kind != "decision"]
+        self.assert_protected(review(items=no_outcome), "missing_ruling")
+
+        # 2) Terminally rejected task (accepted=False, rejected=True, writeback="not_applicable")
+        #    with acceptance_receipt(state="rejected") can clean details after >30 days.
+        rej_task = replace(TASK, accepted=False, rejected=True, writeback_state="not_applicable")
+        rej_items = [
+            replace(item, state="rejected") if item.kind == "acceptance_receipt" else item
+            for item in without("writeback_backup", "writeback_result", "ruling", "objection")
+        ]
+        rej_plan = review(rej_task, rej_items)
+        self.assertFalse(rej_plan["protected"], rej_plan["reasons"])
+        self.assert_protected(review(replace(TASK, accepted=True, rejected=True), rej_items),
+                              "acceptance_state_conflict")
+        # 3) safe_apply "aborted" terminal phase is recognized as settled.
+        aborted_task = replace(TASK, writeback_state="aborted")
+        aborted_plan = review(aborted_task, change("writeback_backup", state="aborted"))
+        self.assertFalse(aborted_plan["protected"], aborted_plan["reasons"])

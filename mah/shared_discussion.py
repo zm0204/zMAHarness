@@ -21,7 +21,7 @@ The reserved 'user' actor is solely for an independently verified user_decision.
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 import re
-from unicodedata import normalize
+from unicodedata import category, normalize
 
 
 _CONTEXT = frozenset({"requirement", "constraint", "contract"})
@@ -37,6 +37,16 @@ _POST_FIELDS = {
     "user_decision": {"parent", "approval_ref"},
 }
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+_APPROVAL_REF = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}|[A-Za-z0-9][A-Za-z0-9_-]{0,31}:[A-Za-z0-9][A-Za-z0-9_-]{0,95}"
+)
+_FORBIDDEN_APPROVAL_PREFIXES = ("card:", "grant:", "override:", "import:", "untrusted:")
+_IMPORT_OR_HASH_ID = re.compile(r"[0-9a-f]{32}(?:-[0-9]+)?|[0-9a-f]{64}", re.I)
+_BIDI = re.compile(r"[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+_INVISIBLE = re.compile(
+    "[\u00ad\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f"
+    "\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff\U000e0100-\U000e01ef]"
+)
 _PRIVATE = re.compile(
     r"<(?:think(?:ing)?|analysis|reasoning|scratchpad)\b|"
     r"\b(?:chain[ _-]of[ _-]thought|(?:private|internal|hidden)[ _-]"
@@ -75,14 +85,25 @@ def _identifier(value):
     return value
 
 
+def _approval_ref(value):
+    _require(type(value) is str and len(value) <= 128 and _APPROVAL_REF.fullmatch(value)
+             and not value.casefold().startswith(_FORBIDDEN_APPROVAL_PREFIXES)
+             and not _IMPORT_OR_HASH_ID.fullmatch(value)
+             and not _SENSITIVE.search(value),
+             "Invalid approval reference")
+    return value
+
+
 def _text(value, limit):
     _require(type(value) is str and 0 < len(value) <= limit and value.strip()
-             and not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]", value),
+             and not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]", value)
+             and not _BIDI.search(value),
              "Invalid discussion text")
-    inspected = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]", "", normalize("NFKC", value))
+    normalized = normalize("NFKC", value)
+    inspected = "".join(c for c in _INVISIBLE.sub("", normalized) if category(c) != "Cf")
     _require(not _PRIVATE.search(inspected), "Private material is not allowed")
     # Keep clean excerpts byte-for-byte. For disguised credentials (for
-    # instance a full-width separator), redact on the inspected form.
+    # instance a full-width separator or invisible joiner), redact on the inspected form.
     if inspected != value and _SENSITIVE.search(inspected):
         value = inspected
     cleaned = _SENSITIVE.sub("[REDACTED]", value)
@@ -213,7 +234,7 @@ class Discussion:
 
         if kind in _CONTEXT:
             _require(actor == self.controller and detail is not None, "Approved excerpt required")
-            approval_ref = _identifier(body.get("approval_ref"))
+            approval_ref = _approval_ref(body.get("approval_ref"))
             readers = body.get("readers", list(self.workers))
             _require(type(readers) is list and readers
                      and all(type(w) is str and w in self.workers for w in readers)
@@ -245,7 +266,7 @@ class Discussion:
                         reason = _text(body.get("reason"), 2048)
                         _require(reason.replace("[REDACTED]", "").strip(), "Public reason required")
                     else:
-                        approval_ref = _identifier(body.get("approval_ref"))
+                        approval_ref = _approval_ref(body.get("approval_ref"))
 
         record = Record(ref=f"{self.task_id}:{len(self.records) + 1}", actor=actor, at=at, kind=kind,
                         audience=audience, parent=parent, to=to, approval_ref=approval_ref,
@@ -278,7 +299,8 @@ class Discussion:
             _require(current.records[-1].partition() == (audit, temporary), "Inconsistent stored record")
         return current
 
-    def cleanup_plan(self, task_id, actor, *, now, finished_at, accepted, needs_handoff, recovery_pending):
+    def cleanup_plan(self, task_id, actor, *, now, finished_at, accepted, needs_handoff,
+                     recovery_pending, rejected=False):
         """Preview only. Re-evaluate against current task state before any removal.
 
         Require explicit evidence for every gate. As for Run cleanup, exactly
@@ -286,7 +308,11 @@ class Discussion:
         """
         self._member(task_id, actor)
         _require(actor == self.controller, "Controller only")
-        if accepted is not True:
+        if type(rejected) is not bool:
+            return CleanupPlan("acceptance_pending")
+        if accepted is True and rejected is True:
+            return CleanupPlan("acceptance_conflict")
+        if not (accepted is True or (accepted is False and rejected is True)):
             return CleanupPlan("acceptance_pending")
         if needs_handoff is not False:
             return CleanupPlan("handoff")

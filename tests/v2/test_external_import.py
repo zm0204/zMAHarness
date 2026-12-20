@@ -220,7 +220,13 @@ class ConfirmationTests(unittest.TestCase):
         ctx = self.review.approve(self.proposal, **self.args)
         self.assertEqual(ctx.retention.retention_days, 30)
         self.assertFalse(ctx.retention.cleanup_due("2026-03-31T07:59:59+08:00"))
-        self.assertTrue(ctx.retention.cleanup_due("2026-03-31T08:00:00+08:00"))
+        # Strictly > 30 days (aligned with task_retention & shared_discussion).
+        self.assertFalse(ctx.retention.cleanup_due("2026-03-31T08:00:00+08:00"))
+        self.assertTrue(ctx.retention.cleanup_due("2026-03-31T08:00:01+08:00"))
+        self.assertFalse(ctx.retention.cleanup_due("2026-03-31T08:00:01+08:00",
+                                                   task_finished_at="2026-03-05T00:00:00Z"))
+        self.assertTrue(ctx.retention.cleanup_due("2026-04-04T00:00:01Z",
+                                                  task_finished_at="2026-03-05T00:00:00Z"))
         review = ImportReview()
         locked = draft(review=review, protected=True)
         ctx = review.approve(locked, **consent(locked))

@@ -64,7 +64,7 @@ def _digest(value):
 
 def _overlap(left, right):
     def key(path):
-        return PurePosixPath(unicodedata.normalize("NFC", path).casefold())
+        return PurePosixPath(unicodedata.normalize("NFC", unicodedata.normalize("NFC", path).casefold()))
     a, b = key(left), key(right)
     return a.is_relative_to(b) or b.is_relative_to(a)
 
@@ -294,7 +294,8 @@ class IsolatedRunner:
     Only the selected development test is staged alongside its dependencies.
     """
 
-    def __init__(self, snapshot, *, acceptance_plan, acceptance_paths, inputs, tests, image_id=None):
+    def __init__(self, snapshot, *, acceptance_plan, acceptance_paths, inputs, tests,
+                 image_id=None, staging_root=None):
         self._snapshot = snapshot
         if isinstance(acceptance_paths, str) or isinstance(inputs, str):
             raise ValueError("Expected sequences of file paths")
@@ -302,6 +303,7 @@ class IsolatedRunner:
         self._protected = tuple(acceptance_paths)
         self._tests = tuple(tests)
         self._image = image_id
+        self._staging_root = staging_root
         self._acceptance = acceptance_plan
         self._frozen = _digest(acceptance_plan)
 
@@ -318,7 +320,20 @@ class IsolatedRunner:
                       cleanup="not_needed", evidence=None)
         try:
             _require(_digest(self._acceptance) == self._frozen, "acceptance_changed")
-            reserved = {entry["test_id"] for entry in self._acceptance}
+            if type(self._acceptance) is dict:
+                _require(bool(self._acceptance) and all(
+                    type(k) is str and bool(k.strip())
+                    and type(v) is str and bool(re.fullmatch("[0-9a-f]{64}", v))
+                    for k, v in self._acceptance.items()), "invalid_acceptance_plan")
+                reserved = set(self._acceptance)
+            elif isinstance(self._acceptance, (list, tuple)):
+                _require(bool(self._acceptance) and all(
+                    type(entry) is dict and type(entry.get("test_id")) is str and bool(entry["test_id"].strip())
+                    for entry in self._acceptance), "invalid_acceptance_plan")
+                reserved = {entry["test_id"] for entry in self._acceptance}
+            else:
+                _require(False, "invalid_acceptance_plan")
+            _require(bool(self._protected), "acceptance_paths_required")
             receipt, base, allowed = _scope(self._snapshot, self._protected)
             report["scope_safe"] = True
             report["snapshot_sha256"] = self._snapshot.receipt_sha256
@@ -346,21 +361,50 @@ class IsolatedRunner:
             _require(selected, "unsupported_platform")
             paths = dw._paths(self._inputs + selected)
             _require(set(paths) <= allowed, "input_outside_scope")
-            with TemporaryDirectory(dir=self._snapshot.control.parent) as folder:
-                root = dw._directory(folder)
+            staging_parent = (
+                Path(self._staging_root) if self._staging_root is not None
+                else self._snapshot.runs_root / ".isolated-staging"
+            )
+            staging_parent = dw._outside(staging_parent)
+            staging_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            staging_parent = dw._directory(staging_parent)
+            run_dir = self._snapshot.control.parent
+            _require(not staging_parent.is_relative_to(run_dir)
+                     and not run_dir.is_relative_to(staging_parent)
+                     and not staging_parent.is_relative_to(self._snapshot.repo)
+                     and not staging_parent.is_relative_to(self._snapshot.workspace),
+                     "unsafe_staging_root")
+            tmp = TemporaryDirectory(dir=staging_parent)
+            cleanup_error = None
+            try:
+                root = dw._directory(tmp.name)
                 inputs = _stage(self._snapshot, receipt, base, paths, root / "work")
                 _Docker(root, self._snapshot).execute(self._image, inputs, test, report)
                 _require(report["cleanup"] == "removed", "cleanup_unconfirmed")
+            finally:
+                try:
+                    tmp.cleanup()
+                except OSError as exc:
+                    cleanup_error = exc
+            if cleanup_error is not None:
+                raise cleanup_error
             report["mode"] = ISOLATED
         except _Blocked as exc:
             report["reason"] = str(exc)
         except (ValueError, OSError, TypeError, KeyError, AttributeError, RuntimeError):
             report["reason"] = "invalid_snapshot_or_evidence"
-        if report["mode"] == RESTRICTED and report["status"] == "ready":
-            report["status"] = "not_run"
-        if report["status"] == "unknown":
-            report["not_run"][test_id] = "execution_unconfirmed"
-        elif report["platform"] == "linux":
+        if report["mode"] == RESTRICTED:
+            if report["status"] == "ready":
+                report["status"] = "not_run"
+            elif report["status"] != "not_run":
+                report["status"] = "unknown"
+                report["platform"] = None
+                report["uncovered_platforms"] = ["linux", "windows"]
+        if report["status"] == "unknown" and requested and "not_run" in report and test_id in report["not_run"]:
+            report["not_run"][test_id] = (
+                "cleanup_unconfirmed" if report["reason"] == "cleanup_unconfirmed" else "execution_unconfirmed"
+            )
+        elif report["mode"] == ISOLATED and report["platform"] == "linux":
             report["uncovered_platforms"] = ["windows"]
             del report["not_run"][test_id]
         return report

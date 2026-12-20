@@ -26,7 +26,7 @@ _BUILTIN = {
     "codex-exec": {"read", "bundle"},
     "agy-print": {"read", "bundle"},
     "openai-api": {"read", "bundle"},
-    "claude-print": {"read", "write", "bundle", "directory-v1"},
+    "claude-print": {"read", "write", "isolated_test", "bundle", "directory-v1"},
     "gui-terra": set(),
     "fake": set(),
 }
@@ -259,6 +259,9 @@ def _resolve(token, offers):
     if len(families) > 1:
         return None, (), "ambiguous_family"
     if named:
+        if any(not o.known for o in named) and (
+                families or any(o.known for o in named) or len({_key(o.model) for o in named}) > 1):
+            return None, (), "ambiguous_family"
         # Exact IDs take precedence over same-family aliases, never over ambiguity.
         exact = [o for o in named if _key(o.model) == key]
         hits = exact or named
@@ -317,8 +320,11 @@ def _t4(req, controller, quotas, now):
 
 def _assess(req, controller, offer, quotas, now):
     gaps = []
-    if offer.status == "refused" or (offer.adapter == "agy-print"
-                                     and _key(offer.model).startswith("gemini-pro-orchestrator")):
+    if (offer.status == "refused"
+            or (offer.adapter == "agy-print" and _key(offer.model).startswith("gemini-pro-orchestrator"))
+            or (offer.adapter == "openai-api"
+                and re.search(r"(?:^|[-_/])(?:embed|embeddings?)(?:$|[-_/:])",
+                              offer.model.split(":", 1)[-1], re.IGNORECASE))):
         gaps.append("refused_model")
     manual = req.target is not None and _key(req.target) in offer.names
     if not offer.available or (not manual and offer.status != "recommended"):
@@ -335,7 +341,7 @@ def _assess(req, controller, offer, quotas, now):
         gaps.append("unknown_cost")
     elif COSTS.index(offer.cost) > COSTS.index(req.max_cost):
         gaps.append("cost_limit")
-    effective = offer.capabilities & _BUILTIN.get(offer.adapter, CAPABILITIES)
+    effective = offer.capabilities & _BUILTIN.get(offer.adapter, frozenset())
     gaps.extend("missing:" + cap for cap in sorted(req.required - effective))
     if req.workspace == "bundle" and ("write" in req.required or req.isolated_test):
         gaps.append("requires_directory")
@@ -391,8 +397,10 @@ def route(req, work, offers, quotas, *, now):
         return Decision("clarify", ambiguous)
     if (error or target_error) and not _manual_unknown(req):
         return Decision("clarify", ("controller:unknown_id" if error else "target:unknown_id",))
-    if error or target_error:
+    if target_error:
         candidates = [o for o in candidates if o.model == req.target]
+    elif error:
+        candidates = [o for o in candidates if _key(req.target) in o.names]
     if req.target is not None:
         pinned = [o for o in candidates if _pinned(req, o)]
         if not pinned:
