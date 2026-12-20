@@ -285,3 +285,8 @@
 !/tests/v2/test_external_source.py
 !/tests/v2/test_external_import.py
 !/tests/v2/test_external_quarantine.py
+!/mah/provider_capabilities.py
+!/mah/task_retention.py
+!/tests/v2/test_provider_capabilities.py
+!/tests/v2/test_provider_usage.py
+!/tests/v2/test_task_retention.py
