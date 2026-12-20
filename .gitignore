@@ -247,8 +247,10 @@
 !/tests/delivery_protocol/test_delivery_check.py
 !/mah/delegate_workspace.py
 !/mah/collaboration.py
+!/mah/joint_service.py
 !/tests/v2/test_delegate_workspace.py
 !/tests/v2/test_collaboration.py
+!/tests/v2/test_joint_service.py
 !/docs/v2/PHASE5B_C1.md
 !/mah/delivery_artifact.py
 !/tests/v2/test_delivery_artifact.py

@@ -650,7 +650,7 @@ def _snapshot_dict(binding):
 
 def propose_joint_task(manager, pair, *, task, model="offline-double", effort="low",
                        timeout_seconds=60, ttl_minutes=60, card_id=None, adapter="fake",
-                       acceptance_plan=()):
+                       acceptance_plan=(), integration_plan=None):
     """Persist a joint task proposal in GrantLedger. Does not approve or dispatch anything."""
     _require(adapter == "fake", "Joint collaboration currently allows offline fake adapter only", code=10)
     _require(isinstance(pair, Pair), "A prepared Pair is required")
@@ -709,6 +709,12 @@ def propose_joint_task(manager, pair, *, task, model="offline-double", effort="l
             },
         },
     }
+    if integration_plan is not None:
+        _require(isinstance(integration_plan, (list, tuple)) and integration_plan
+                 and all(isinstance(item, dict) for item in integration_plan),
+                 "integration_plan must be a non-empty sequence of test specifications", code=2)
+        # Frozen at approval: the integrated candidate is accepted only against this plan.
+        delivery_scope["joint_task"]["integration_acceptance_plan"] = list(integration_plan)
     task_hash = sha256(task).hexdigest()
     cid = f"joint-{uuid4().hex[:16]}" if card_id is None else card_id
     card_sha = manager.ledger.create_card(
