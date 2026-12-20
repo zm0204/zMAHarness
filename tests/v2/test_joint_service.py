@@ -1,4 +1,6 @@
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -8,6 +10,7 @@ import unittest
 from uuid import uuid4
 
 from mah import joint_report, joint_service
+from mah.cli import main
 from mah.delivery_service import DeliveryService
 from mah.ledger import GrantLedger, LedgerError
 from mah.run_manager import RunManager
@@ -174,6 +177,75 @@ class JointServiceTests(unittest.TestCase):
                      [{"test_id": "a", "argv": ["x"], "env": {}}]):
             with self.subTest(plan=plan), self.assertRaises(LedgerError):
                 joint_service.normalize_plan(plan)
+
+
+class JointCliTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.repo = self.root / "source"
+        (self.repo / "src").mkdir(parents=True)
+        for args in (("init", "-q"), ("config", "core.autocrlf", "false"),
+                     ("config", "core.hooksPath", str(self.root / "no-hooks"))):
+            subprocess.check_output(["git", "-C", self.repo, *args], timeout=20)
+        for name, raw in {"src/api.py": b"api = 1\n", "ui.py": b"ui = 1\n", "contract.txt": b"v1\n"}.items():
+            (self.repo / name).write_bytes(raw)
+        subprocess.check_output(["git", "-C", self.repo, "add", "."], timeout=20)
+        subprocess.check_output(["git", "-C", self.repo, "-c", "user.name=Fixture", "-c", "user.email=test@example.com",
+                                 "-c", "commit.gpgSign=false", "commit", "-qm", "base"], timeout=20)
+        self.config = self.root / "harness.local.toml"
+        self.config.write_text('[paths]\nstate_dir = "state"\n[approval]\nmode = "codex_prompt"\n', encoding="utf-8")
+        self.files = self.root / "inputs"
+        self.files.mkdir()
+
+    def write(self, name, value):
+        path = self.files / name
+        path.write_bytes(value if isinstance(value, bytes) else json.dumps(value).encode("utf-8"))
+        return str(path)
+
+    def mah(self, *args, expect=0):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main(["--config", str(self.config), *args])
+        self.assertEqual(code, expect, err.getvalue())
+        return json.loads(out.getvalue()) if out.getvalue().strip() else None
+
+    def test_cli_runs_the_joint_path_and_writes_only_after_apply(self):
+        task = self.write("task.md", "更新 ui.py 以配合新介面".encode("utf-8"))
+        plan = self.write("plan.json", [{"test_id": "joint-smoke",
+                                         "argv": [sys.executable, "-I", "-B", "-c", CHECK_BOTH]}])
+        prepared = self.mah("joint", "prepare", "--repo", str(self.repo), "--task-id", "cli-task",
+                            "--task-file", task, "--controller-file", "src/api.py", "--worker-file", "ui.py",
+                            "--shared-file", "contract.txt", "--plan-file", plan)
+        self.assertIn("採納並套用", prepared["card_text"])
+        self.assertEqual(self.mah("joint", "status", "--task-id", "cli-task")["next"], "await_user_approval")
+        self.mah("grant", "approve", prepared["card_id"], "--sha", prepared["card_sha256"], "--via", "codex_prompt")
+        self.mah("joint", "dispatch", "--task-id", "cli-task", "--task-file", task,
+                 "--edits-file", self.write("edits.json", {"ui.py": "ui = 2\n"}))
+        (Path(prepared["controller_workspace"]) / "src/api.py").write_bytes(b"api = 2\n")
+        self.mah("joint", "accept-worker", "--task-id", "cli-task")
+        self.assertEqual(self.mah("joint", "integrate", "--task-id", "cli-task")["gate"], "ready")
+        self.assertEqual([t["status"] for t in self.mah("joint", "accept", "--task-id", "cli-task")["tests"]],
+                         ["passed"])
+        report = self.mah("joint", "report", "--task-id", "cli-task")
+        self.assertEqual(report["blockers"], [])
+        self.assertIn("未知", report["text"])
+        self.assertEqual((self.repo / "ui.py").read_bytes(), b"ui = 1\n")
+        self.assertEqual(self.mah("joint", "status", "--task-id", "cli-task")["next"], "await_user_decision")
+        applied = self.mah("joint", "apply", "--task-id", "cli-task", "--decision-ref", "final:cli-1",
+                           "--reason", "作者確認採納並套用")
+        self.assertEqual(applied["phase"], "applied")
+        self.assertEqual((self.repo / "ui.py").read_bytes(), b"ui = 2\n")
+        self.assertEqual((self.repo / "src/api.py").read_bytes(), b"api = 2\n")
+        self.assertEqual(self.mah("joint", "status", "--task-id", "cli-task")["next"], "done")
+
+    def test_cli_rejects_bad_plan_file_before_reserving(self):
+        task = self.write("task.md", b"task")
+        self.mah("joint", "prepare", "--repo", str(self.repo), "--task-id", "bad-plan", "--task-file", task,
+                 "--controller-file", "src/api.py", "--worker-file", "ui.py",
+                 "--plan-file", self.write("plan.json", []), expect=2)
+        self.assertFalse((self.root / "state" / "joint" / "pair-bad-plan").exists())
 
 
 if __name__ == "__main__":

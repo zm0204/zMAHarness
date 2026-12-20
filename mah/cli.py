@@ -46,6 +46,35 @@ def parser():
     worktree_create = worktree.add_parser("create", help="建立包含目前未提交內容的分離審查快照")
     worktree_create.add_argument("--repo", type=Path, required=True)
     worktree_create.add_argument("--run-id", required=True)
+    joint = groups.add_parser("joint", help="主控與 Worker 共同開發（最後由使用者一次採納並套用）").add_subparsers(
+        dest="action", required=True)
+    joint_prepare = joint.add_parser("prepare", help="建立雙方工作副本與共同開發卡（不核准、不派工）")
+    joint_prepare.add_argument("--repo", type=Path, required=True)
+    joint_prepare.add_argument("--task-id", required=True)
+    joint_prepare.add_argument("--task-file", type=Path, required=True)
+    joint_prepare.add_argument("--controller-file", action="append", required=True, help="主控負責修改的檔案，可重複")
+    joint_prepare.add_argument("--worker-file", action="append", required=True, help="Worker 負責修改的檔案，可重複")
+    joint_prepare.add_argument("--shared-file", action="append", default=[], help="雙方共用的唯讀檔案，可重複")
+    joint_prepare.add_argument("--plan-file", type=Path, required=True,
+                               help="整合後獨立驗收的測試 JSON：[{test_id, argv, cwd_relative?}]")
+    joint_prepare.add_argument("--ttl-minutes", type=int, default=120)
+    for action, text in (("status", "目前狀態與下一步"), ("accept-worker", "主控驗收 Worker 的部分"),
+                         ("integrate", "封存並由 mah 確定性整合，過安全閘門"),
+                         ("accept", "依核准時凍結的計畫做獨立驗收"), ("recover", "寫回中斷時復原")):
+        joint.add_parser(action, help=text).add_argument("--task-id", required=True)
+    joint_dispatch = joint.add_parser("dispatch", help="依已核准的共同開發卡派 Worker 一次")
+    joint_dispatch.add_argument("--task-id", required=True)
+    joint_dispatch.add_argument("--task-file", type=Path, required=True)
+    joint_dispatch.add_argument("--edits-file", type=Path, required=True,
+                                help="離線替身 Worker 的修改內容 JSON：{相對路徑: 文字}")
+    joint_report = joint.add_parser("report", help="產生交給使用者決定的報告")
+    joint_report.add_argument("--task-id", required=True)
+    joint_report.add_argument("--summary-file", type=Path, help="選填，報告摘要 JSON")
+    for action, text in (("apply", "使用者明確「採納並套用」後寫回"), ("reject", "使用者拒絕，不寫回")):
+        decide = joint.add_parser(action, help=text)
+        decide.add_argument("--task-id", required=True)
+        decide.add_argument("--decision-ref", required=True, help="指向這次使用者決定的識別碼，例如 final:20261220-1")
+        decide.add_argument("--reason", required=True)
     delegate = groups.add_parser("delegate", help="準備委派實作").add_subparsers(dest="action", required=True)
     prepare = delegate.add_parser("prepare", help="建立純目錄快照及派工卡輸入檔")
     prepare.add_argument("--repo", type=Path, required=True)
@@ -524,6 +553,51 @@ def run_exit_code(run):
     return 0 if run["state"] == "SUCCEEDED" else 30
 
 
+JOINT_RUN_ACTIONS = {"dispatch", "accept-worker", "integrate", "accept", "apply", "recover"}
+
+
+def _json_file(path, kind):
+    try:
+        return json.loads(Path(path).read_bytes().decode("utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise LedgerError(2, f"無法讀取{kind} JSON：{path}") from exc
+
+
+def joint_command(manager, config, args):
+    from . import joint_service as js
+
+    storage = config.database.parent / "joint"
+    task_id = args.task_id
+    if args.action == "prepare":
+        plan = _json_file(args.plan_file, "驗收計畫")
+        return js.prepare(manager, storage, args.repo, task_id=task_id, task=args.task_file.read_bytes(),
+                          controller_files=args.controller_file, worker_files=args.worker_file,
+                          shared=args.shared_file, acceptance_plan=plan, ttl_minutes=args.ttl_minutes)
+    if args.action == "status":
+        result = js.status(manager, storage, task_id)
+    elif args.action == "dispatch":
+        edits = _json_file(args.edits_file, "Worker 修改")
+        result = js.dispatch_worker(manager, storage, task_id, task=args.task_file.read_bytes(), edits=edits)
+    elif args.action == "accept-worker":
+        result = js.accept_worker(manager, storage, task_id)
+    elif args.action == "integrate":
+        result = js.integrate(manager, storage, task_id)
+    elif args.action == "accept":
+        result = {"tests": js.accept(manager, storage, task_id)}
+    elif args.action == "report":
+        summary = _json_file(args.summary_file, "報告摘要") if args.summary_file else None
+        built = js.report(manager, storage, task_id, summary=summary)
+        result = {"report_sha256": built["report_sha256"], "blockers": built["receipt"]["blockers"],
+                  "text": built["text"]}
+    elif args.action == "apply":
+        result = js.apply(manager, storage, task_id, decision_ref=args.decision_ref, reason=args.reason)
+    elif args.action == "reject":
+        result = js.reject(manager, storage, task_id, decision_ref=args.decision_ref, reason=args.reason)
+    else:
+        result = js.recover(manager, task_id, storage)
+    return json.loads(json.dumps(result, ensure_ascii=False, default=str))
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -568,7 +642,7 @@ def main(argv=None):
                 recheck_t4_card(card_content, config)
             elif any(target["adapter"] == "claude-print" for target in card_content["allowed_targets"]):
                 check_t5_cooldown(config)
-        if args.group == "dispatch":
+        if args.group == "dispatch" or (args.group == "joint" and args.action in JOINT_RUN_ACTIONS):
             # Before the ledger is opened, so no Run is created and no Grant is consumed.
             require_unsandboxed_dispatch(config.database.parent)
         if args.group == "cleanup":
@@ -593,6 +667,9 @@ def main(argv=None):
         config.database.parent.mkdir(parents=True, exist_ok=True)
         ledger = GrantLedger(config.database, limits=config.ledger_limits)
         manager = RunManager(ledger, max_summary_chars=config.values["limits"]["max_result_summary_chars"])
+        if args.group == "joint":
+            output(joint_command(manager, config, args))
+            return 0
         run = ledger.get_run(args.run_id) if getattr(args, 'run_id', None) else None
         if args.group == 'delivery' or (run is not None and run['template'] == 'delegate-implement'
                 and args.group in {'collect', 'verify', 'accept', 'reject', 'reject-result', 'resolve'}):
