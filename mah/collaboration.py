@@ -1310,22 +1310,35 @@ def dispatch_joint_worker(manager, storage, *, grant_id, task, edits=None, scena
             manager.cancel(pair.worker.run_id)
         raise
 
+    _run_offline_writer(
+        manager, run_id=pair.worker.run_id, workspace=pair.worker.workspace,
+        task_sha256=record.task_sha256, timeout_seconds=record.timeout_seconds,
+        invocation_hash=invocation_hash, edits=edit_map, scenario=scenario,
+        summary="Offline joint test double completed",
+    )
+
+    return inspect_joint_task(manager, storage, grant_id=grant_id)
+
+
+def _run_offline_writer(manager, *, run_id, workspace, task_sha256, timeout_seconds,
+                        invocation_hash, edits, scenario, summary):
+    """Run the deterministic offline writer once for an already claimed Run and publish its evidence."""
     result_template = {
         "schema_version": "2.0",
-        "run_id": pair.worker.run_id,
+        "run_id": run_id,
         "template": DELEGATE_TEMPLATE,
         "status": "completed",
-        "summary": "Offline joint test double completed",
+        "summary": summary,
         "blocked_reason": None,
         "open_questions": [],
         "template_payload": {
-            "changed_files": sorted(edit_map),
+            "changed_files": sorted(edits),
             "commands_run": [],
         },
     }
     worker_input = json.dumps({
-        "workspace": str(pair.worker.workspace),
-        "edits": edit_map,
+        "workspace": str(workspace),
+        "edits": edits,
         "result": result_template,
     }, ensure_ascii=False).encode("utf-8")
     environment = {key: os.environ[key] for key in ("SystemRoot",) if key in os.environ}
@@ -1334,23 +1347,23 @@ def dispatch_joint_worker(manager, storage, *, grant_id, task, edits=None, scena
     try:
         process = subprocess.Popen(
             [sys.executable, "-I", "-B", "-c", _OFFLINE_JOINT_WORKER, scenario],
-            cwd=pair.worker.workspace,
+            cwd=workspace,
             env=environment,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        owner = manager.mark_running(pair.worker.run_id, pid=process.pid, write_containment=containment)
-        wait_limit = 0.2 if scenario == "timeout" else record.timeout_seconds
+        owner = manager.mark_running(run_id, pid=process.pid, write_containment=containment)
+        wait_limit = 0.2 if scenario == "timeout" else timeout_seconds
         try:
             stdout, _stderr = process.communicate(worker_input, timeout=wait_limit)
         except subprocess.TimeoutExpired:
             process.kill()
             process.communicate()
             timeout_capture = {
-                "run_id": pair.worker.run_id,
+                "run_id": run_id,
                 "invocation_sha256": invocation_hash,
-                "task_sha256": record.task_sha256,
+                "task_sha256": task_sha256,
                 "result_sha256": None,
                 "exit_code": None,
                 "termination": "timeout",
@@ -1364,44 +1377,44 @@ def dispatch_joint_worker(manager, storage, *, grant_id, task, edits=None, scena
             }
             timeout_capture_raw = dw.canonical(timeout_capture)
             timeout_receipt = {
-                "run_id": pair.worker.run_id,
+                "run_id": run_id,
                 "invocation_sha256": invocation_hash,
-                "task_sha256": record.task_sha256,
+                "task_sha256": task_sha256,
                 "owner_identity": {"pid": owner["pid"], "creation_identity": owner["identity"]},
                 "containment": containment,
                 "tree_empty": True,
                 "capture_complete": False,
                 "capture_sha256": dw._hash(timeout_capture_raw),
             }
-            run_dir = manager._directory(pair.worker.run_id)
+            run_dir = manager._directory(run_id)
             _publish(run_dir / "capture.json", timeout_capture_raw)
             _publish(run_dir / "process.receipt.json", dw.canonical(timeout_receipt))
-            manager.timeout(pair.worker.run_id)
-            return inspect_joint_task(manager, storage, grant_id=grant_id)
+            manager.timeout(run_id)
+            return
 
         if scenario == "interrupted" or process.returncode == 73:
-            manager.mark_write_submission_unknown(pair.worker.run_id)
-            return inspect_joint_task(manager, storage, grant_id=grant_id)
+            manager.mark_write_submission_unknown(run_id)
+            return
         if process.returncode != 0:
-            manager.record_write_exit(pair.worker.run_id, process.returncode, "exited", "worker_exited_nonzero")
-            return inspect_joint_task(manager, storage, grant_id=grant_id)
+            manager.record_write_exit(run_id, process.returncode, "exited", "worker_exited_nonzero")
+            return
         try:
             parsed = json.loads(stdout.decode("utf-8"))
         except (UnicodeError, ValueError):
             parsed = None
-        current_run = manager.ledger.get_run(pair.worker.run_id)
+        current_run = manager.ledger.get_run(run_id)
         if parsed is None:
-            manager.record_exit(pair.worker.run_id, 0, malformed_output=True)
-            return inspect_joint_task(manager, storage, grant_id=grant_id)
+            manager.record_exit(run_id, 0, malformed_output=True)
+            return
         raw_result = dw.canonical(parsed)
         if _result_document(raw_result, current_run, manager.max_summary_chars) is None:
-            manager.record_exit(pair.worker.run_id, 0, malformed_output=True)
-            return inspect_joint_task(manager, storage, grant_id=grant_id)
+            manager.record_exit(run_id, 0, malformed_output=True)
+            return
         result_hash = dw._hash(raw_result)
         capture = {
-            "run_id": pair.worker.run_id,
+            "run_id": run_id,
             "invocation_sha256": invocation_hash,
-            "task_sha256": record.task_sha256,
+            "task_sha256": task_sha256,
             "result_sha256": result_hash,
             "exit_code": 0,
             "termination": "exited",
@@ -1414,9 +1427,9 @@ def dispatch_joint_worker(manager, storage, *, grant_id, task, edits=None, scena
             "command_violation": False,
         }
         process_receipt = {
-            "run_id": pair.worker.run_id,
+            "run_id": run_id,
             "invocation_sha256": invocation_hash,
-            "task_sha256": record.task_sha256,
+            "task_sha256": task_sha256,
             "owner_identity": {"pid": owner["pid"], "creation_identity": owner["identity"]},
             "containment": containment,
             "tree_empty": True,
@@ -1424,30 +1437,28 @@ def dispatch_joint_worker(manager, storage, *, grant_id, task, edits=None, scena
             "capture_sha256": dw._digest(capture),
         }
         done = {
-            "run_id": pair.worker.run_id,
+            "run_id": run_id,
             "result_sha256": result_hash,
             "capture_sha256": dw._digest(capture),
             "invocation_sha256": invocation_hash,
             "finished_at": timestamp(manager.ledger.clock()),
         }
-        run_dir = manager._directory(pair.worker.run_id)
+        run_dir = manager._directory(run_id)
         _publish(run_dir / "result.json", raw_result)
         _publish(run_dir / "capture.json", dw.canonical(capture))
         _publish(run_dir / "process.receipt.json", dw.canonical(process_receipt))
         _publish(run_dir / "DONE", dw.canonical(done))
-        manager.record_exit(pair.worker.run_id, 0)
+        manager.record_exit(run_id, 0)
     except (OSError, ValueError, KeyboardInterrupt):
         if process is not None and process.poll() is None:
             process.kill()
             process.communicate()
-        manager.mark_write_submission_unknown(pair.worker.run_id)
+        manager.mark_write_submission_unknown(run_id)
         raise
     finally:
         if process is not None and process.poll() is None:
             process.kill()
             process.communicate()
-
-    return inspect_joint_task(manager, storage, grant_id=grant_id)
 
 
 @contextmanager
