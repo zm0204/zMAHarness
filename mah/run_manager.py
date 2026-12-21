@@ -412,13 +412,14 @@ class RunManager:
                 evidence = None
                 if tree_empty:
                     detail = self._last_event_detail(db, run, "RUNNING")
-                    launch = detail.get("write_launch", {})
+                    process = detail.get("process")
+                    launch = self._write_launch_detail(db, run, process)
                     if (run["template"] != "delegate-implement" or run["state"] != "RUNNING"
-                            or not isinstance(detail.get("process"), dict)
+                            or not isinstance(process, dict)
                             or launch.get("containment") not in {"windows-job", "linux-subreaper"}
                             or launch.get("stage") not in {"waiting", "release_pending"}):
                         raise LedgerError(20, "Invalid confirmed write tree-empty state")
-                    evidence = {"process": detail["process"], "write_launch": launch, "tree_empty": True}
+                    evidence = {"process": process, "write_launch": launch, "tree_empty": True}
                 run = self._change(db, run, "SUBMISSION_UNKNOWN", reason="process_observation_unsealed",
                                    evidence=evidence)
             return run["state"]
@@ -447,7 +448,7 @@ class RunManager:
         with transaction(self.database) as db:
             run = self._run(db, run_id)
             detail = self._last_event_detail(db, run, "RUNNING")
-            launch = detail.get("write_launch", {})
+            launch = self._write_launch_detail(db, run, process) if detail.get("process") == process else {}
             if (run["state"] != "RUNNING" or launch.get("stage") != "waiting"
                     or detail.get("process") != process):
                 raise LedgerError(20, "Release requires the recorded waiting launcher")
@@ -562,6 +563,25 @@ class RunManager:
         ).fetchone()
         return json.loads(event["detail_json"] or "{}") if event else {}
 
+    @staticmethod
+    def _write_launch_detail(db, run, process):
+        if not isinstance(process, dict):
+            return {}
+        rows = db.execute(
+            "SELECT detail_json FROM run_events WHERE run_id = ? AND to_state = 'RUNNING' ORDER BY id DESC",
+            (run["run_id"],),
+        ).fetchall()
+        for row in rows:
+            detail = json.loads(row["detail_json"] or "{}")
+            if detail.get("process") != process:
+                return {}
+            launch = detail.get("write_launch")
+            if isinstance(launch, dict):
+                return launch
+            if detail.get("reason") != "reattached_observation":
+                return {}
+        return {}
+
     def _last_process(self, db, run, state):
         evidence = self._last_event_detail(db, run, state).get("process")
         if evidence is None:
@@ -600,7 +620,7 @@ class RunManager:
             raise LedgerError(20, "缺少 launcher 建立身分，主控程序消失無法證明 launcher 已結束")
         if status != "gone":
             raise LedgerError(20, "啟動程序仍存在或無法確認已結束，不能標記失敗")
-        launch = self._last_event_detail(db, run, "RUNNING").get("write_launch", {})
+        launch = self._write_launch_detail(db, run, process)
         stage, containment = launch.get("stage"), launch.get("containment")
         if stage == "waiting" and containment in {"windows-job", "linux-subreaper"}:
             return {"process": process, "write_launch": launch}
@@ -632,8 +652,166 @@ class RunManager:
                 return None
             return run, worker
 
-    def _reconcile(self, db, run, *, resume_observation=False):
+    def _delegate_takeover_closeout(self, db, run):
+        """Atomically close out a delegate Run only when the original controller and tree have ended
+        and the full execution exit evidence on disk is verified inside the caller's writer transaction."""
+        from . import delegate_workspace as dw
+
+        if run["template"] != "delegate-implement" or run["state"] not in ("RUNNING", "TIMED_OUT", "SUBMISSION_UNKNOWN"):
+            return None
+        owner_status, owner = self._last_process(db, run, "LAUNCHING")
+        if owner_status != "gone":
+            return None
+        try:
+            launch_evidence = self.write_launch_end_evidence(db, run)
+        except LedgerError:
+            return None
+        if "process" not in launch_evidence or "write_launch" not in launch_evidence:
+            return None
+        if self._task_evidence(run) != "verified":
+            return None
+        run_id = run["run_id"]
+        directory = self._directory(run_id)
+        try:
+            invocation_raw = dw._read(directory, "invocation.json", 8 * 1024 * 1024, check_streams=True)
+            capture_raw = dw._read(directory, "capture.json", 8 * 1024 * 1024, check_streams=True)
+            process_raw = dw._read(directory, "process.receipt.json", 8 * 1024 * 1024, check_streams=True)
+            if None in (invocation_raw, capture_raw, process_raw):
+                return None
+            invocation = json.loads(invocation_raw)
+            capture = json.loads(capture_raw)
+            process_receipt = json.loads(process_raw)
+        except (LedgerError, OSError, ValueError):
+            return None
+        if not all(isinstance(doc, dict) for doc in (invocation, capture, process_receipt)):
+            return None
+        cwd = invocation.get("cwd")
+        try:
+            cwd_ok = isinstance(cwd, str) and bool(cwd.strip()) and path_identity(cwd) == run["workspace_path"]
+        except (OSError, TypeError, ValueError):
+            cwd_ok = False
+        invocation_hash = sha256(invocation_raw).hexdigest()
+        capture_hash = sha256(capture_raw).hexdigest()
+        process_hash = sha256(process_raw).hexdigest()
+        recorded_process = launch_evidence["process"]
+        expected_owner_identity = {
+            "pid": recorded_process["pid"],
+            "creation_identity": recorded_process["identity"],
+        }
+        common_ok = (
+            cwd_ok
+            and invocation.get("run_id") == run_id
+            and invocation.get("task_sha256") == run["task_sha256"]
+            and capture.get("run_id") == run_id
+            and capture.get("task_sha256") == run["task_sha256"]
+            and capture.get("invocation_sha256") == invocation_hash
+            and process_receipt.get("run_id") == run_id
+            and process_receipt.get("task_sha256") == run["task_sha256"]
+            and process_receipt.get("invocation_sha256") == invocation_hash
+            and process_receipt.get("capture_sha256") == capture_hash
+            and process_receipt.get("tree_empty") is True
+            and process_receipt.get("containment") == launch_evidence["write_launch"]["containment"]
+            and process_receipt.get("owner_identity") == expected_owner_identity
+        )
+        if not common_ok:
+            return None
+        completion, result_hash, result_raw = self._completion(run)
+        if completion == "verified":
+            try:
+                done_raw = dw._read(directory, "DONE", 8 * 1024 * 1024, check_streams=True)
+                done = json.loads(done_raw) if done_raw is not None else None
+            except (LedgerError, OSError, ValueError):
+                return None
+            if _result_document(result_raw, run, self.max_summary_chars) is None or not isinstance(done, dict):
+                return None
+            completed_ok = (
+                type(capture.get("exit_code")) is int
+                and capture["exit_code"] == 0
+                and capture.get("termination") == "exited"
+                and capture.get("capture_complete") is True
+                and capture.get("result_sha256") == result_hash
+                and all(
+                    capture.get(flag) is False
+                    for flag in ("timed_out", "rate_limited", "cancelled", "partial", "truncated", "command_violation")
+                )
+                and process_receipt.get("capture_complete") is True
+                and done.get("run_id") == run_id
+                and done.get("result_sha256") == result_hash
+                and done.get("capture_sha256") == capture_hash
+                and done.get("invocation_sha256") == invocation_hash
+            )
+            if not completed_ok:
+                return None
+            return self._change(
+                db,
+                run,
+                "COLLECTING",
+                reason="process_exited",
+                exit_code=capture["exit_code"],
+                result_sha256=result_hash,
+                evidence=launch_evidence | {
+                    "job_owner": owner,
+                    "invocation_sha256": invocation_hash,
+                    "capture_sha256": capture_hash,
+                    "process_receipt_sha256": process_hash,
+                    "done_sha256": sha256(done_raw).hexdigest(),
+                },
+            )
+        if (completion == "missing"
+                and not lexists(directory / "DONE")
+                and not lexists(directory / "result.json")
+                and not db.execute("SELECT 1 FROM deliveries WHERE run_id=?", (run_id,)).fetchone()
+                and not lexists(directory / "delivery" / run_id)
+                and not lexists(directory / ".pending" / ("delivery-" + run_id) / "SEALED")
+                and capture.get("termination") == "exited"
+                and type(capture.get("exit_code")) is int
+                and capture.get("result_sha256") is None):
+            failure = capture.get("failure_reason")
+            reason = (failure if isinstance(failure, str) and failure.strip()
+                      else ("worker_exited_nonzero" if capture["exit_code"] != 0 else None))
+            if reason is not None:
+                return self._change(
+                    db,
+                    run,
+                    "FAILED",
+                    reason=reason,
+                    exit_code=capture["exit_code"],
+                    evidence=launch_evidence | {
+                        "job_owner": owner,
+                        "invocation_sha256": invocation_hash,
+                        "capture_sha256": capture_hash,
+                        "process_receipt_sha256": process_hash,
+                    },
+                )
+        return None
+
+    def _reconcile(self, db, run, *, resume_observation=False, for_scan=False):
         state = run["state"]
+        if run["template"] == "delegate-implement":
+            if for_scan and state in ("RESERVED", "PREPARED"):
+                return run
+            if state in ("LAUNCHING", "RUNNING", "TIMED_OUT", "SUBMISSION_UNKNOWN"):
+                owner_status, _ = self._last_process(db, run, "LAUNCHING")
+                worker_status, worker = (self._last_process(db, run, "RUNNING")
+                                         if state != "LAUNCHING" else ("missing", None))
+                if for_scan and (owner_status in ("alive", "unknown")
+                                 or (state == "RUNNING" and worker_status in ("alive", "unknown"))):
+                    return run
+                closed_out = self._delegate_takeover_closeout(db, run)
+                if closed_out is not None:
+                    return closed_out
+                if for_scan:
+                    if state in ("LAUNCHING", "RUNNING"):
+                        status, process = (
+                            (owner_status, self._last_event_detail(db, run, "LAUNCHING").get("process"))
+                            if state == "LAUNCHING"
+                            else (worker_status, worker)
+                        )
+                        if status in ("gone", "reused") or (state == "LAUNCHING" and status == "missing"):
+                            completion, _, _ = self._completion(run)
+                            return self._change(db, run, "SUBMISSION_UNKNOWN", reason="process_" + status,
+                                                evidence={"process": process, "completion": completion})
+                    return run
         if state == "RESERVED" and self._task_evidence(run) == "verified":
             return self._change(db, run, "PREPARED", reason="recovered_task")
         if state not in ("LAUNCHING", "RUNNING", "TIMED_OUT", "SUBMISSION_UNKNOWN"):
@@ -651,8 +829,12 @@ class RunManager:
         elif resume_observation:
             status, process = self._last_process(db, run, "RUNNING")
             if status == "alive":
+                evidence = {"process": process}
+                launch = self._write_launch_detail(db, run, process)
+                if launch:
+                    evidence["write_launch"] = launch
                 return self._change(db, run, "RUNNING", reason="reattached_observation",
-                                    evidence={"process": process})
+                                    evidence=evidence)
         return run
 
     def _summary(self, db, run):
@@ -683,7 +865,8 @@ class RunManager:
     def scan(self):
         with transaction(self.database) as db:
             runs = db.execute(BUSY_QUERY.replace("SELECT 1", "SELECT *"), TERMINAL_STATES).fetchall()
-            return [self._summary(db, self._reconcile(db, run)) for run in runs]
+            return [self._summary(db, self._reconcile(db, self._run(db, run["run_id"]), for_scan=True))
+                    for run in runs]
 
     def _verified_by_report(self, run):
         """True when verify.json already records a verified decision for the current result."""

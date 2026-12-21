@@ -490,8 +490,13 @@ class CliWorkerAdapter:
                 if manager.mark_write_submission_unknown(run_id) == "FAILED":
                     return service.result(run_id) | audit.counts()
                 raise LedgerError(21, "無法封存 Claude 執行證據，請保留 Run 檢查") from exc
-        manager.record_write_exit(run_id, exit_code, termination, failure)
-        report = service.collect(run_id) if raw is not None else service.result(run_id)
+        if raw is not None:
+            with service.collect_lock(run_id):
+                manager.record_write_exit(run_id, exit_code, termination, failure)
+                report = service.collect(run_id, _locked=True)
+        else:
+            manager.record_write_exit(run_id, exit_code, termination, failure)
+            report = service.result(run_id)
         report.update(audit.counts())
         if audit.boundary_attempts and not audit.unconfirmed_boundary and failure != "boundary_breach":
             report["notice"] = f"Worker 嘗試存取範圍外 {audit.boundary_attempts} 次，皆被擋下"

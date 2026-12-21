@@ -1,12 +1,13 @@
 """Offline directory delivery orchestration. Files/Git/checkers run outside SQL locks."""
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict
 from hashlib import sha256
 import os
-from os.path import lexists
+from os.path import lexists, normcase
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from threading import Lock
 from uuid import uuid4
 
 from . import delegate_workspace as dw, delivery_artifact as artifact
@@ -47,6 +48,48 @@ def _timeout_evidence(folder, run):
 
 
 _UNCERTAIN_CHECK = '舊 checker 的程序樹尚未確認結束'
+_COLLECT_IN_PROGRESS = '收集進行中，請稍後再查狀態'
+_COLLECT_GUARD = Lock()
+_ACTIVE_COLLECTS = set()
+
+
+@contextmanager
+def _collect_lock(parent):
+    # Combine an in-process guard (for same-thread or multi-thread re-entry) with
+    # a non-inherited OS lock that releases automatically when the process exits.
+    parent.mkdir(parents=True, exist_ok=True)
+    lock_path = parent / '.collect.lock'
+    key = normcase(str(lock_path.resolve()))
+    with _COLLECT_GUARD:
+        if key in _ACTIVE_COLLECTS:
+            raise LedgerError(30, _COLLECT_IN_PROGRESS)
+        _ACTIVE_COLLECTS.add(key)
+    try:
+        with lock_path.open('a+b') as lock:
+            locked = False
+            try:
+                if os.name == 'nt':
+                    import msvcrt
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except OSError as exc:
+                raise LedgerError(30, _COLLECT_IN_PROGRESS) from exc
+            try:
+                yield
+            finally:
+                if locked and os.name == 'nt':
+                    try:
+                        lock.seek(0)
+                        msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+    finally:
+        with _COLLECT_GUARD:
+            _ACTIVE_COLLECTS.discard(key)
 
 
 @contextmanager
@@ -272,36 +315,86 @@ class DeliveryService:
         return dict(self.ledger.get_run(run_id)) | dict(delivery=view, execution_complete=view is not None,
             gate=view['gate'] if view else 'pending', verification_pending=not view or not view['verified'])
 
-    def collect(self, run_id, *, replay_output=False):
-        _require(not replay_output, '實作交付不接受 --replay-output')
-        run, scope, snapshot, card_hash = self.context(run_id)
-        existing = self._find(run_id)
-        if existing:
-            self._observe(existing, source=False)
-            return self.result(run_id)
-        _require(run['state'] == 'COLLECTING', '需要已完成執行的 COLLECTING Run')
-        authorization = run | dict(card_sha256=card_hash, permission_profile_sha256=digest(scope['profile']),
-                                   delivery_limits=scope['limits'])
+    @contextmanager
+    def collect_lock(self, run_id):
+        with _collect_lock(self.manager._directory(run_id)):
+            yield
+
+    def _pending_collection_active(self, run_dir, run_id):
+        pending = run_dir / '.pending' / ('delivery-' + run_id)
+        if not lexists(pending) or lexists(pending / 'SEALED'):
+            return False
+        owner_path = run_dir / '.collect.owner'
+        if not lexists(owner_path):
+            return False
         try:
-            raw = [dw._read(snapshot.control.parent, name, 8 * artifact.MIB) for name in artifact.EVIDENCE_FILES[:-1]]
-            _require(all(isinstance(b, bytes) for b in raw), '缺少執行證據')
-            _require(_result_document(raw[2], run, self.manager.max_summary_chars) is not None,
-                     '執行結果不符合共通 schema')
-            binding = artifact.ExecutionBinding(*(sha256(b).hexdigest() for b in raw))
-            sealed = artifact.collect_candidate(authorization, snapshot, binding)
-        except (LedgerError, OSError, ValueError) as exc:
-            with transaction(self.manager.database) as db:
-                current = self.manager._run(db, run_id)
-                if current['state'] == 'COLLECTING':
-                    self.manager._change(db, current, 'FAILED', reason='delivery_collection_failed',
-                                         evidence={'diagnostic_sha256': digest(str(exc))})
-            raise LedgerError(30, '交付收集失敗，診斷證據已保留') from exc
-        modules = [dict(name=m.identity[0], version=m.identity[1], ruleset_sha256=m.identity[2],
-                        config_sha256=m.config_sha256) for m in runner.parse_modules(scope['policy']['modules'])]
-        self.journal.seal(sealed, delivery_id=run_id, operation_id='seal:' + run_id,
-                          policy_sha256=digest(scope['policy']), modules=modules)
-        self.check(run_id)
-        return self.result(run_id)
+            raw = dw._read(run_dir, '.collect.owner', 65536, check_streams=True)
+            record = validator.decode_json(raw) if raw is not None else None
+            owner = record.get('owner') if isinstance(record, dict) and record.get('run_id') == run_id else None
+            pid = owner.get('pid') if isinstance(owner, dict) else None
+            identity = owner.get('identity') if isinstance(owner, dict) else None
+            if (type(pid) is not int or not 0 < pid <= 0xFFFFFFFF
+                    or not isinstance(identity, str) or not identity.strip()):
+                return True
+            status, actual = probe_process(pid)
+        except (LedgerError, OSError, ValueError, TypeError):
+            return True
+        if actual and actual != identity:
+            return False
+        return status != 'gone'
+
+    def collect(self, run_id, *, replay_output=False, _locked=False):
+        _require(not replay_output, '實作交付不接受 --replay-output')
+        self.context(run_id)
+        guard = nullcontext() if _locked else self.collect_lock(run_id)
+        with guard:
+            run, scope, snapshot, card_hash = self.context(run_id)
+            run_dir = snapshot.control.parent
+            owner_path = run_dir / '.collect.owner'
+            existing = self._find(run_id)
+            if existing:
+                owner_path.unlink(missing_ok=True)
+                self._observe(existing, source=False)
+                return self.result(run_id)
+            _require(run['state'] == 'COLLECTING', '需要已完成執行的 COLLECTING Run')
+            if self._pending_collection_active(run_dir, run_id):
+                raise LedgerError(30, _COLLECT_IN_PROGRESS)
+            pending_path = run_dir / '.pending' / ('delivery-' + run_id)
+            wrote_owner = False
+            if not lexists(pending_path):
+                status, identity = probe_process(os.getpid())
+                if status != 'alive' or not identity:
+                    raise LedgerError(30, _COLLECT_IN_PROGRESS)
+                atomic_write(owner_path, dw.canonical({
+                    'run_id': run_id,
+                    'owner': {'pid': os.getpid(), 'identity': identity},
+                }))
+                wrote_owner = True
+            authorization = run | dict(card_sha256=card_hash, permission_profile_sha256=digest(scope['profile']),
+                                       delivery_limits=scope['limits'])
+            try:
+                raw = [dw._read(run_dir, name, 8 * artifact.MIB) for name in artifact.EVIDENCE_FILES[:-1]]
+                _require(all(isinstance(b, bytes) for b in raw), '缺少執行證據')
+                _require(_result_document(raw[2], run, self.manager.max_summary_chars) is not None,
+                         '執行結果不符合共通 schema')
+                binding = artifact.ExecutionBinding(*(sha256(b).hexdigest() for b in raw))
+                sealed = artifact.collect_candidate(authorization, snapshot, binding)
+            except (LedgerError, OSError, ValueError) as exc:
+                if wrote_owner:
+                    owner_path.unlink(missing_ok=True)
+                with transaction(self.manager.database) as db:
+                    current = self.manager._run(db, run_id)
+                    if current['state'] == 'COLLECTING':
+                        self.manager._change(db, current, 'FAILED', reason='delivery_collection_failed',
+                                             evidence={'diagnostic_sha256': digest(str(exc))})
+                raise LedgerError(30, '交付收集失敗，診斷證據已保留') from exc
+            owner_path.unlink(missing_ok=True)
+            modules = [dict(name=m.identity[0], version=m.identity[1], ruleset_sha256=m.identity[2],
+                            config_sha256=m.config_sha256) for m in runner.parse_modules(scope['policy']['modules'])]
+            self.journal.seal(sealed, delivery_id=run_id, operation_id='seal:' + run_id,
+                              policy_sha256=digest(scope['policy']), modules=modules)
+            self.check(run_id)
+            return self.result(run_id)
 
     def check(self, delivery_id, *, resume=False):
         run_id = self.journal.show(delivery_id)['run_id']

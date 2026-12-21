@@ -296,3 +296,4 @@
 !/tests/v2/test_provider_usage.py
 !/tests/v2/test_task_retention.py
 !/tests/v2/test_writer_containment.py
+!/tests/v2/test_joint_evidence_fixes.py
