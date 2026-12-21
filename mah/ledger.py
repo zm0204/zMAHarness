@@ -178,15 +178,25 @@ def require_dispatch_scope(db, grant, adapter, *, workspace_path, task_sha256, t
     elif policy.attended_approval_only and (
             via != "manual_cli" or evidence not in (None, "interactive_terminal_confirmation")):
         raise LedgerError(10, f"Unsupported {adapter} approval source; local window interaction is synthetic-only")
-    saved = grant["dispatch_scope_json"]
-    if saved is None:
+    if grant["dispatch_scope_json"] is None:
         if policy.requires_dispatch_scope or via == "codex_prompt":
             raise LedgerError(10, "This grant lacks dispatch scope; create and approve a new card")
         return None
+    scope, _ = _approved_scope(db, grant)
+    if type(timeout_seconds) is not int or timeout_seconds != scope["timeout_seconds"]:
+        raise LedgerError(10, "Timeout differs from the approved scope")
+    if not valid_id(SHA256, task_sha256) or not compare_digest(task_sha256, scope["task_sha256"]):
+        raise LedgerError(10, "Task SHA-256 differs from the approved scope")
+    require_bound_workspace(workspace_path, scope)
+    return scope
+
+
+def _approved_scope(db, grant):
+    """Recheck the saved scope against the approved card without touching the filesystem."""
     card = db.execute("SELECT status, content_json, content_sha256 FROM cards WHERE card_id = ?",
                       (grant["card_id"],)).fetchone()
     try:
-        scope = json.loads(saved)
+        scope = json.loads(grant["dispatch_scope_json"])
         content = json.loads(card["content_json"])
         expected_scope = bound_scope(content, card["content_sha256"])
         if (card["status"] != "APPROVED" or digest(card["content_json"]) != card["content_sha256"]
@@ -198,12 +208,84 @@ def require_dispatch_scope(db, grant, adapter, *, workspace_path, task_sha256, t
             raise ValueError("Grant differs from the approved card")
     except (KeyError, TypeError, ValueError) as exc:
         raise LedgerError(10, "Grant scope no longer matches its approved card") from exc
-    if type(timeout_seconds) is not int or timeout_seconds != scope["timeout_seconds"]:
-        raise LedgerError(10, "Timeout differs from the approved scope")
-    if not valid_id(SHA256, task_sha256) or not compare_digest(task_sha256, scope["task_sha256"]):
-        raise LedgerError(10, "Task SHA-256 differs from the approved scope")
-    require_bound_workspace(workspace_path, scope)
-    return scope
+    return scope, content
+
+
+def _joint_worker_grant(db, grant_id, card_sha256, now, *, verifying_run=None):
+    """Validate the original, already spent authorization inside the caller's write transaction."""
+    grant = db.execute("SELECT * FROM grants WHERE grant_id=?", (grant_id,)).fetchone()
+    if not grant:
+        raise LedgerError(10, "Missing original joint grant")
+    # DELIVERED marks the single-use grant exhausted. Reservation already charged the dispatch.
+    if grant["status"] != "EXHAUSTED" or grant["superseded_by"] or grant["expires_at"] <= now:
+        raise LedgerError(12, "Joint approval expired or closed")
+    scope, content = _approved_scope(db, grant)
+    try:
+        joint = scope["delivery_scope"]["joint_task"]
+        run_id = joint["worker"]["run_id"]
+        worker = db.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        deadline = datetime.fromisoformat(grant["approved_at"]) + timedelta(minutes=content["ttl_minutes"])
+        if (scope["card_sha256"] != card_sha256 or grant["card_id"] != content["card_id"]
+                or grant["max_dispatches"] != 1 or grant["used_dispatches"] != 1
+                or grant["expires_at"] != timestamp(deadline)
+                or joint["task_id"] != content["task_key"] or not worker or worker["grant_id"] != grant_id
+                or worker["repo_root"] != grant["repo_root"] or worker["task_sha256"] != scope["task_sha256"]
+                or worker["workspace_path"] != scope["workspace_path"] or not worker["dispatch_consumed"]
+                or worker["state"] != ("DELIVERED" if verifying_run else "SUCCEEDED")
+                or (verifying_run and run_id != verifying_run) or worker["template"] != DELEGATE_TEMPLATE
+                or content["allowed_targets"] != [dict(adapter=worker["adapter"], model=worker["model_requested"],
+                                                       effort_max=worker["effort_requested"])]):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise LedgerError(10, "Worker Run or grant differs from the joint approval") from exc
+    return grant, joint, scope["task_sha256"]
+
+
+def _integration_origin(db, scope, repo, now, *, run_id=None):
+    """A derived integration card never outlives or widens its Worker's authorization."""
+    joint = scope.get("joint_task", {})
+    if not {"joint_grant_id", "joint_card_id", "joint_card_sha256"}.intersection(joint):
+        return
+    grant, original, task_sha = _joint_worker_grant(
+        db, joint.get("joint_grant_id"), joint.get("joint_card_sha256"), now,
+    )
+    try:
+        writes = original["controller"]["write_scope"] + original["worker"]["write_scope"]
+        if (joint["integrated"] is not True or grant["card_id"] != joint["joint_card_id"]
+                or joint["integrated_task_sha256"] != task_sha or grant["repo_root"] != repo
+                or (run_id and scope["snapshot"]["run_id"] != run_id)
+                or any(joint[k] != original[k] for k in ("task_id", "baseline", "shared"))
+                or any(joint[k]["write_scope"] != original[k]["write_scope"] for k in ("controller", "worker"))
+                or scope["write_scope"] != dict.fromkeys(writes, "modify")
+                or sorted(scope["read_scope"]) != sorted(original["shared"])
+                or scope["acceptance_plan"] != original["integration_acceptance_plan"]):
+            raise ValueError
+    except (KeyError, TypeError, ValueError) as exc:
+        raise LedgerError(10, "Integration scope differs from the joint approval") from exc
+    return grant
+
+
+def _require_joint_verification(db, run, evidence, now):
+    """The same transaction already checked this Run and inserted its first verification."""
+    row = db.execute("SELECT payload_json FROM delivery_events WHERE delivery_id=? AND seq=1 AND kind='sealed'",
+                     (evidence["delivery_id"],)).fetchone()
+    try:
+        sealed = json.loads(row["payload_json"])
+        if (sealed["receipt_sha256"] != evidence["receipt_sha256"] or sealed["grant_id"] != run["grant_id"]
+                or sealed["task_sha256"] != run["task_sha256"] or not valid_id(SHA256, sealed["card_sha256"])):
+            raise ValueError
+    except (KeyError, TypeError, ValueError) as exc:
+        raise LedgerError(10, "Missing or inconsistent delivery seal") from exc
+    card = db.execute("SELECT content_json FROM cards JOIN grants USING(card_id) "
+                      "WHERE grant_id=? AND content_sha256=?", (sealed["grant_id"], sealed["card_sha256"])).fetchone()
+    if not card or digest(card["content_json"]) != sealed["card_sha256"]:
+        raise LedgerError(10, "Delivery no longer matches its approved card")
+    scope = json.loads(card["content_json"]).get("delivery_scope", {})
+    joint = scope.get("joint_task")
+    if joint and not joint.get("integrated"):
+        _joint_worker_grant(db, sealed["grant_id"], sealed["card_sha256"], now, verifying_run=run["run_id"])
+    elif joint:
+        _integration_origin(db, scope, run["repo_root"], now, run_id=run["run_id"])
 
 
 def valid_id(pattern, value):
@@ -450,6 +532,9 @@ class GrantLedger:
             expires = timestamp(now + timedelta(minutes=content["ttl_minutes"]))
             grant_id = uuid4().hex
             expire_grants(db, approved)
+            original = _integration_origin(db, content.get("delivery_scope", {}), content["repo_root"], approved)
+            if original:
+                expires = min(expires, original["expires_at"])
             db.execute(
                 """UPDATE grants SET status = 'SUPERSEDED', superseded_by = ?
                    WHERE repo_root = ? AND status = 'ACTIVE'""",
@@ -503,8 +588,10 @@ class GrantLedger:
             failure = self._reservation_failure(db, grant, now, run_id, repo, template, adapter, model, effort)
             if failure is None:
                 try:
-                    require_dispatch_scope(db, grant, adapter, workspace_path=workspace_path,
-                                           task_sha256=task_sha256, timeout_seconds=timeout_seconds)
+                    scope = require_dispatch_scope(db, grant, adapter, workspace_path=workspace_path,
+                                                   task_sha256=task_sha256, timeout_seconds=timeout_seconds)
+                    if scope:
+                        _integration_origin(db, scope.get("delivery_scope", {}), repo, now, run_id=run_id)
                 except LedgerError as exc:
                     failure = exc
             if failure is None:
@@ -595,6 +682,9 @@ class GrantLedger:
             raise LedgerError(20, "Run debit was already returned")
         now = timestamp(self.clock())
         run_id = run["run_id"]
+        if expected == "DELIVERED" and state == "SUCCEEDED":
+            # Failure rolls back both the verified event and the Run. Local renewals leave SUCCEEDED intact.
+            _require_joint_verification(db, run, evidence, now)
         changed = db.execute(
             """UPDATE runs SET state = ?, state_reason = ?,
                launched_at = COALESCE(?, launched_at),
