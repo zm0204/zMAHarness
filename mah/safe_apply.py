@@ -47,7 +47,7 @@ class ApplyDecision:
 
 
 @artifact._receipt_errors
-def verify_joint_apply_binding(binding, scope, snapshot, source, receipt, view, check, verified,
+def verify_joint_apply_binding(binding, scope, snapshot, source, receipt, view, check, verified, tests,
                                report_sha256, acceptance_sha256, expires_at):
     """Cryptographically bind a joint_task apply to its verified candidate review and joint report."""
     from . import candidate_review, joint_report
@@ -106,6 +106,7 @@ def verify_joint_apply_binding(binding, scope, snapshot, source, receipt, view, 
              and report_acceptance['verification_receipt_sha256'] == verified['verification_receipt_sha256']
              and report_acceptance['verified_at'] == verified['verified_at']
              and report_acceptance['expires_at'] == expires_at == joint_expiry(verified['verified_at'])
+             and report_acceptance['tests'] == joint_report.project_tests(tests)
              and verified_report['acceptance_plan'] == {
                  test['test_id']: joint_report.test_spec_sha256(test) for test in scope['acceptance_plan']},
              'Joint report gate or independent verification does not match integrated delivery')
@@ -183,7 +184,7 @@ def _authorized(service, run_id, approval):
              'Run, source, common base or scope mismatch')
     if 'joint_task' in scope:
         verify_joint_apply_binding(
-            binding, scope, snapshot, source, receipt, view, check, verified,
+            binding, scope, snapshot, source, receipt, view, check, verified, tests,
             expected_report, expected_acceptance, payload['expires_at'],
         )
     return view, sealed, receipt, snapshot, source, scope

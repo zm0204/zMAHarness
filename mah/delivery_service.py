@@ -206,7 +206,10 @@ def _verify_document(data):
                          for key in ('cwd_relative', 'stdout_path', 'stderr_path'))
                  and all(valid_id(SHA256, test.get(key))
                          for key in ('environment_policy_sha256', 'stdout_sha256', 'stderr_sha256'))
-                 and type(test.get('exit_code')) is int, '測試證據缺少必要欄位或欄位格式錯誤')
+                 and ((type(test.get('exit_code')) is int and 'execution_error' not in test)
+                      or ('exit_code' in test and test['exit_code'] is None
+                          and test.get('execution_error') in ('timed_out', 'error'))),
+                 '測試證據缺少必要欄位或欄位格式錯誤')
 
 
 class DeliveryService:
@@ -577,7 +580,7 @@ class DeliveryService:
             _require(view['verified'] and self.ledger.get_run(run_id)['state'] == 'SUCCEEDED', '需要已凍結且成功的驗收收據')
             verified = next(e['payload'] for e in reversed(self.history(delivery_id)) if e['kind'] == 'verified')
             _require(verification_hash == verified['verification_receipt_sha256'], '決定檔的驗收收據雜湊不符')
-            self.verified_tests(run_id, verified)
+            tests = self.verified_tests(run_id, verified)
             self._observe(delivery_id, source=False)
             if data['decision'] == 'accept_and_apply':
                 _, scope, binding, _ = self.context(run_id)
@@ -589,7 +592,7 @@ class DeliveryService:
                     check = next(e['payload'] for e in reversed(history) if e['kind'] == 'check_finished')
                     snapshot, source, _ = dw._load(binding, allow_missing=True)
                     verify_joint_apply_binding(
-                        binding, scope, snapshot, source, receipt, view, check, verified,
+                        binding, scope, snapshot, source, receipt, view, check, verified, tests,
                         data.get('report_sha256'), data.get('acceptance_sha256'), data.get('expires_at'),
                     )
         self._append(delivery_id, 'decision', data | dict(decision_sha256=decision_hash), actor='user', operation_id=operation)

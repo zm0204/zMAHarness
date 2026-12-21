@@ -207,6 +207,13 @@ def _check_gate(gate, subject_sha256):
     return []
 
 
+def project_tests(tests):
+    """Only project checked verification receipts, without paths or log contents."""
+    return [dict(test_id=t["test_id"], spec_sha256=test_spec_sha256(t),
+                 status="passed" if t["exit_code"] == 0 else "failed", exit_code=t["exit_code"],
+                 stdout_sha256=t["stdout_sha256"], stderr_sha256=t["stderr_sha256"]) for t in tests]
+
+
 def _check_acceptance(evidence, plan, subject, gate, when):
     _require(type(plan) is dict and all(_text(k) and _hash(v) for k, v in plan.items()), "無效的驗收計畫")
     if evidence is None:

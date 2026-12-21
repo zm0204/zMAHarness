@@ -86,7 +86,7 @@ def parser():
         decide.add_argument("--decision-ref", required=True, help="指向這次使用者決定的識別碼，例如 final:20261220-1")
         decide.add_argument("--reason", required=True)
         if action == "apply":
-            decide.add_argument("--report-sha256", help="使用者看過的報告雜湊，重驗或更換報告後必填")
+            decide.add_argument("--report-sha256", help="必填，使用者看過的最新報告完整 SHA-256")
     delegate = groups.add_parser("delegate", help="準備委派實作").add_subparsers(dest="action", required=True)
     prepare = delegate.add_parser("prepare", help="建立純目錄快照及派工卡輸入檔")
     prepare.add_argument("--repo", type=Path, required=True)
@@ -424,6 +424,32 @@ MANUAL_APPROVAL_REQUIRED = ("本機設定 approval.mode = \"manual_cli\"：只�
                             "--via manual_cli，不接受主控寫入的 codex_prompt")
 
 
+def _require_terminal():
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise LedgerError(10, "manual_cli 需要使用者直接操作互動終端")
+
+
+def _confirm(prompt, action, identifier):
+    confirmation = f"{action} {identifier} {secrets.token_hex(4).upper()}"
+    try:
+        answer = input(f"{prompt}後，請親自輸入 {confirmation}：")
+    except (EOFError, KeyboardInterrupt):
+        raise LedgerError(10, "使用者未確認核准") from None
+    if answer != confirmation:
+        raise LedgerError(10, "使用者未確認核准")
+
+
+def _confirm_joint(action, task_id, repo, report):
+    print(f"【共同開發】{task_id}\n【專案】{repo}")
+    if report:
+        print(report["text"])
+        print("報告 SHA-256 " + report["report_sha256"])
+    if action == "apply":
+        _confirm("確認採納這份報告並寫回專案", "APPLY", task_id)
+    else:
+        _confirm("確認拒絕這項交付、不寫回專案", "REJECT", task_id)
+
+
 def approve(ledger, args, mode):
     # Asymmetric: manual_cli mode refuses Controller-recorded consent; the default codex_prompt mode
     # also accepts manual_cli, which is the stronger, human-typed confirmation.
@@ -432,18 +458,11 @@ def approve(ledger, args, mode):
     evidence = None
     if args.via == "manual_cli":
         card = ledger.approval_candidate(args.card_id, args.sha, via=args.via)
-        if not sys.stdin.isatty() or not sys.stdout.isatty():
-            raise LedgerError(10, "manual_cli 需要使用者直接操作互動終端")
+        _require_terminal()
         show_card(card)
-        confirmation = f"APPROVE {card['card_id']} {secrets.token_hex(4).upper()}"
         details = json.loads(card["content_json"])
         prompt = "確認卡片與範圍" if "delivery_scope" in details else "確認卡片、範圍與完整雜湊"
-        try:
-            answer = input(f"{prompt}後，請親自輸入 {confirmation}：")
-        except (EOFError, KeyboardInterrupt):
-            raise LedgerError(10, "使用者未確認核准") from None
-        if answer != confirmation:
-            raise LedgerError(10, "使用者未確認核准")
+        _confirm(prompt, "APPROVE", card["card_id"])
         evidence = "interactive_terminal_confirmation"
     grant_id = ledger.approve(args.card_id, args.sha, via=args.via, evidence=evidence)
     output(grant_view(ledger.get_grant(grant_id)))
@@ -558,6 +577,7 @@ def joint_command(manager, config, args):
 
     storage = config.database.parent / "joint"
     task_id = args.task_id
+    mode = config.values["approval"]["mode"]
     if args.action == "prepare":
         plan = _json_file(args.plan_file, "驗收計畫")
         return js.prepare(manager, storage, args.repo, task_id=task_id, task=args.task_file.read_bytes(),
@@ -578,7 +598,7 @@ def joint_command(manager, config, args):
     elif args.action == "accept-worker":
         result = js.accept_worker(manager, storage, task_id)
     elif args.action == "integrate":
-        result = js.integrate(manager, storage, task_id)
+        result = js.integrate(manager, storage, task_id, approval_mode=mode)
     elif args.action == "accept":
         result = {"tests": js.accept(manager, storage, task_id)}
     elif args.action == "report":
@@ -586,11 +606,16 @@ def joint_command(manager, config, args):
         built = js.report(manager, storage, task_id, summary=summary)
         result = {"report_sha256": built["report_sha256"], "blockers": built["receipt"]["blockers"],
                   "text": built["text"]}
-    elif args.action == "apply":
-        result = js.apply(manager, storage, task_id, decision_ref=args.decision_ref, reason=args.reason,
-                          report_sha256=args.report_sha256)
-    elif args.action == "reject":
-        result = js.reject(manager, storage, task_id, decision_ref=args.decision_ref, reason=args.reason)
+    elif args.action in ("apply", "reject"):
+        if mode == "manual_cli":
+            _require_terminal()
+        decision = dict(decision_ref=args.decision_ref, reason=args.reason, approved_via=mode, confirm=_confirm_joint)
+        if args.action == "apply":
+            if not valid_id(SHA256, args.report_sha256):
+                raise LedgerError(10, "請用 --report-sha256 指定使用者看過的完整報告雜湊")
+            result = js.apply(manager, storage, task_id, report_sha256=args.report_sha256, **decision)
+        else:
+            result = js.reject(manager, storage, task_id, **decision)
     else:
         result = js.recover(manager, task_id, storage)
     return json.loads(json.dumps(result, ensure_ascii=False, default=str))

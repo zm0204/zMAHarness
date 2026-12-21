@@ -368,6 +368,14 @@ class GrantLedger:
                 and compare_digest(digest(card["content_json"]), content_sha256)):
             raise LedgerError(10, "Card hash does not match")
         content = json.loads(card["content_json"])
+        joint = content.get("delivery_scope", {}).get("joint_task", {})
+        if isinstance(joint, dict) and joint.get("integrated") and "joint_grant_id" in joint:
+            original = db.execute("SELECT approved_via, card_id FROM grants WHERE grant_id=?",
+                                  (joint["joint_grant_id"],)).fetchone()
+            if not original or original["card_id"] != joint.get("joint_card_id"):
+                raise LedgerError(10, "整合卡與原共同開發授權不符")
+            if original["approved_via"] != "codex_prompt" and via != "manual_cli":
+                raise LedgerError(10, "原共同開發卡由終端核准，整合卡也必須使用 manual_cli")
         # A card stored before delegate-implement was deferred is refused at approval.
         if delegate_deferred(content["allowed_templates"], [target["adapter"] for target in content["allowed_targets"]]):
             raise LedgerError(10, DELEGATE_DEFERRED)

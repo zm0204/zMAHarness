@@ -384,7 +384,6 @@ class DeliveryLedger:
                        verification_receipt_sha256=latest['payload']['verification_receipt_sha256'])
             if previous and previous['report_sha256'] == report['report_sha256']:
                 return
-            pin['requires_pin'] = bool(previous or 'previous_verification_sha256' in latest['payload'])
             event(db, view['run_id'], now, 'SUCCEEDED', 'JOINT_REPORTED', pin)
 
     @staticmethod

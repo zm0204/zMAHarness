@@ -255,6 +255,7 @@
 !/tests/v2/test_collaboration.py
 !/tests/v2/test_joint_service.py
 !/tests/v2/test_joint_usability.py
+!/tests/v2/test_joint_review.py
 !/docs/v2/PHASE5B_C1.md
 !/mah/delivery_artifact.py
 !/tests/v2/test_delivery_artifact.py
