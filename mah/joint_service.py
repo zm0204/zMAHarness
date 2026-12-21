@@ -27,7 +27,7 @@ from .atomic_io import atomic_write
 from .delegate_card import delegate_card_text
 from .delegate_prepare import check_t5_cooldown, check_write_version, claude_write_adapter
 from .delivery_artifact import DeliveryLimits, _authorization as artifact_authorization
-from .delivery_ledger import joint_expiry
+from .delivery_ledger import bind_joint_verification, joint_expiry
 from .delivery_service import DeliveryService, digest as service_digest, snapshot_scope
 from .joint_integration_recovery import pending_proposal
 from .ledger import DELEGATE_TEMPLATE, IDENTIFIER, SHA256, TEMPLATE_TIMEOUTS, LedgerError, timestamp, valid_id
@@ -215,6 +215,17 @@ def status(manager, storage, task_id, *, include_checkpoint=False):
     return out
 
 
+def _writeback_step(accepted, applied):
+    if accepted == "rejected":
+        return "rejected"
+    if accepted == "accepted":
+        if applied and applied["phase"] == "aborted" and applied.get("failure") == "acceptance_expired":
+            return "expired_unapplied"
+        if not applied or applied["phase"] in ("aborted", "rolled_back"):
+            return "writeback_stopped"
+        return "done" if applied["phase"] == "applied" else "recover_apply"
+
+
 def _next_step(out):
     joint, integration, applied = out["joint"], out["integration"], out["applied"]
     worker = joint["worker_run"]
@@ -226,14 +237,9 @@ def _next_step(out):
         if joint["can_stage"]:
             return "integrate" if worker["state"] == "SUCCEEDED" else "accept_worker"
         return "controller_edit_then_accept_worker_and_integrate"
-    if integration["accepted"] == "rejected":
-        return "rejected"
-    if integration["accepted"] == "accepted":
-        if applied and applied["phase"] == "aborted" and applied.get("failure") == "acceptance_expired":
-            return "expired_unapplied"
-        if not applied or applied["phase"] in ("aborted", "rolled_back"):
-            return "writeback_stopped"
-        return "done" if applied.get("phase") == "applied" else "recover_apply"
+    writeback = _writeback_step(integration["accepted"], applied)
+    if writeback:
+        return writeback
     # The sealed candidate may be retested after the dispatch grant expires.
     if joint["baseline_state"] != "fresh":
         return "stop_and_inspect"
@@ -334,7 +340,8 @@ def _verify(manager, storage, task_id, run_id, *, task_sha256, plan, renew_joint
                   | ({"execution_error": t["status"]} if t["exit_code"] is None else {}) for t in tests],
     })
     evidence.write_bytes(executed)
-    service.verify(run_id, evidence, renew_joint=renew_joint, executed=executed)
+    with bind_joint_verification(run_id, executed):
+        service.verify(run_id, evidence, renew_joint=renew_joint, executed=executed)
     # Project exactly the submitted records, including timeouts and launch errors.
     return [dict(t, status=t.get("execution_error", "passed" if t["exit_code"] == 0 else "failed"))
             for t in json.loads(executed)["tests"]]
@@ -834,14 +841,15 @@ def reject(manager, storage, task_id, *, decision_ref, reason, approved_via="cod
     return service.result(run_id)
 
 
-def _apply_recorded(service, view, *, report_sha256=None, resume_joint=False):
+def _apply_recorded(service, view, *, report_sha256=None, recovery_sha256=None):
     """Only the final ledger decision and its pinned report may authorize a write."""
     run_id = view["run_id"]
     decision = service.history(view["delivery_id"])[-1]
     payload = decision["payload"]
     pin = service.journal.latest_joint_report(run_id)
-    _require(decision["kind"] == "decision" and payload["decision"] == "accept_and_apply"
-             and (resume_joint or payload["report_sha256"] == report_sha256)
+    _require(decision["kind"] == "decision" and decision["actor"] == "user"
+             and payload["decision"] == "accept_and_apply" and payload["receipt_sha256"] == view["receipt_sha256"]
+             and (recovery_sha256 is not None or payload["report_sha256"] == report_sha256)
              and pin and all(pin[k] == payload.get(k) for k in (
                  "report_sha256", "acceptance_sha256", "verification_receipt_sha256")),
              "決定與帳本最新報告不符，請重新出卡")
@@ -851,25 +859,21 @@ def _apply_recorded(service, view, *, report_sha256=None, resume_joint=False):
         decision_sha256=payload["decision_sha256"], report_sha256=payload["report_sha256"],
         acceptance_sha256=payload["acceptance_sha256"],
     )
-    if resume_joint:
-        return safe_apply.apply_accepted(service, run_id, approval=approval, resume_joint=True)
+    if recovery_sha256 is not None:
+        return safe_apply.apply_accepted(service, run_id, approval=approval, recovery_sha256=recovery_sha256)
     return safe_apply.apply_accepted(service, run_id, approval=approval)
 
 
-def _recover_unstarted(manager, task_id, state):
-    """Resume the original decision even if saving service.json was interrupted."""
-    service = DeliveryService(manager)
-    run_id = state["integration_run_id"]
-    _integrated_scope(service, state, _record(manager, state), task_id)
+def _recover_unstarted(service, run_id, recovery_sha256):
+    """Use the Run checked under the task lock, never the cached report or decision."""
     view = service.result(run_id)["delivery"]
     if view["validity"] != "valid":
-        return safe_apply.recover(service, run_id)
-    return _apply_recorded(service, view, resume_joint=True)
+        return safe_apply.recover(service, run_id, recovery_sha256=recovery_sha256)
+    return _apply_recorded(service, view, recovery_sha256=recovery_sha256)
 
 
 def recover(manager, task_id, storage):
-    state = _load(storage, task_id)
-    _require(state.get("integration_run_id"), "Nothing to recover", 10)
-    if safe_apply.joint_awaiting_write(DeliveryService(manager), state["integration_run_id"]):
-        return _recover_unstarted(manager, task_id, state)
-    return safe_apply.recover(DeliveryService(manager), state["integration_run_id"])
+    """Service callers without a lease can recover only tasks with no handoff history."""
+    from .joint_handoff import recover as recover_task
+
+    return recover_task(manager, storage, task_id, allow_terminal=True)

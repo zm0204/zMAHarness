@@ -1,6 +1,7 @@
 """Offline directory delivery orchestration. Files/Git/checkers run outside SQL locks."""
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict
+import errno
 from hashlib import sha256
 import os
 from os.path import lexists, normcase
@@ -53,19 +54,25 @@ _COLLECT_GUARD = Lock()
 _ACTIVE_COLLECTS = set()
 
 
+class CollectionInProgress(LedgerError):
+    def __init__(self, hint=''):
+        super().__init__(30, _COLLECT_IN_PROGRESS + hint)
+
+
 @contextmanager
-def _collect_lock(parent):
+def _collect_lock(parent, *, probe=False):
     # Combine an in-process guard (for same-thread or multi-thread re-entry) with
     # a non-inherited OS lock that releases automatically when the process exits.
-    parent.mkdir(parents=True, exist_ok=True)
+    if not probe:
+        parent.mkdir(parents=True, exist_ok=True)
     lock_path = parent / '.collect.lock'
     key = normcase(str(lock_path.resolve()))
     with _COLLECT_GUARD:
         if key in _ACTIVE_COLLECTS:
-            raise LedgerError(30, _COLLECT_IN_PROGRESS)
+            raise CollectionInProgress()
         _ACTIVE_COLLECTS.add(key)
     try:
-        with lock_path.open('a+b') as lock:
+        with lock_path.open('rb' if probe else 'a+b') as lock:
             locked = False
             try:
                 if os.name == 'nt':
@@ -77,7 +84,9 @@ def _collect_lock(parent):
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 locked = True
             except OSError as exc:
-                raise LedgerError(30, _COLLECT_IN_PROGRESS) from exc
+                if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+                raise CollectionInProgress() from exc
             try:
                 yield
             finally:
@@ -320,13 +329,24 @@ class DeliveryService:
             gate=view['gate'] if view else 'pending', verification_pending=not view or not view['verified'])
 
     @contextmanager
-    def collect_lock(self, run_id):
-        with _collect_lock(self.manager._directory(run_id)):
+    def collect_lock(self, run_id, *, probe=False):
+        with _collect_lock(self.manager._directory(run_id), probe=probe):
             yield
 
+    def collection_pending(self, run_id):
+        """Read-only hint. Only collect() can decide from fresh evidence under the lock."""
+        run_dir = self.manager._directory(run_id)
+        try:
+            guard = self.collect_lock(run_id, probe=True) if lexists(run_dir / '.collect.lock') else nullcontext()
+            with guard:
+                return self._pending_collection_active(run_dir, run_id)
+        except CollectionInProgress:
+            return True
+
     def _pending_collection_active(self, run_dir, run_id):
+        # The owner is published before staging, so it can outlive an early interruption.
         pending = run_dir / '.pending' / ('delivery-' + run_id)
-        if not lexists(pending) or lexists(pending / 'SEALED'):
+        if lexists(pending / 'SEALED'):
             return False
         owner_path = run_dir / '.collect.owner'
         if not lexists(owner_path):
@@ -362,13 +382,13 @@ class DeliveryService:
                 return self.result(run_id)
             _require(run['state'] == 'COLLECTING', '需要已完成執行的 COLLECTING Run')
             if self._pending_collection_active(run_dir, run_id):
-                raise LedgerError(30, _COLLECT_IN_PROGRESS)
+                raise CollectionInProgress()
             pending_path = run_dir / '.pending' / ('delivery-' + run_id)
             wrote_owner = False
             if not lexists(pending_path):
                 status, identity = probe_process(os.getpid())
                 if status != 'alive' or not identity:
-                    raise LedgerError(30, _COLLECT_IN_PROGRESS)
+                    raise CollectionInProgress()
                 atomic_write(owner_path, dw.canonical({
                     'run_id': run_id,
                     'owner': {'pid': os.getpid(), 'identity': identity},

@@ -4,7 +4,6 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from hashlib import sha256
 import json
-from os.path import lexists
 import re
 
 from . import collaboration, delegate_workspace as dw, delivery_artifact as artifact
@@ -337,11 +336,8 @@ def observe(manager, storage, task_id, saved):
     phase = (status["applied"] or {}).get("phase", "idle")
     scope = joint_service._scope(manager, record.card_id)
     worker, check_id = _worker(manager, record, status["joint"], scope)
-    # The managed dispatcher automatically collects after exit. Never race
-    # it, even in the gap before the staging directory has been created.
-    rid = record.worker_run_id
     collecting = (worker["run"] == "COLLECTING" and worker["delivery"] == "none"
-                  and (record.adapter != "fake" or lexists(manager.root / rid / ".pending" / ("delivery-" + rid))))
+                  and DeliveryService(manager).collection_pending(record.worker_run_id))
     require(not status.get("integration_conflict"), "Missing or conflicting integration state. Inspect the ledger")
     state = state | status.get("pending_integration", {})
     _integration(manager, state, record, status, worker)

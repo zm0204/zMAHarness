@@ -1,4 +1,4 @@
-"""Read the rollback authority independently of artifacts required to start a new apply."""
+"""Bind recovery to the recorded Run, then resume before the first write or roll back."""
 from contextlib import closing
 import json
 
@@ -12,16 +12,17 @@ from .ledger import path_identity
 
 def _journal(service, run_id, result):
     """Bind the pending prefix to the existing user decision, never to a cached report."""
-    view = service.journal.show(result["approval"]["delivery_id"])
+    view = service.result(run_id)["delivery"]
+    require(view and view["run_id"] == run_id and view["accepted"] == "accepted"
+            and result["run_id"] == run_id and type(result["delivery_seq"]) is int, "Foreign writeback")
     event = next((e for e in service.history(view["delivery_id"]) if e["seq"] == result["delivery_seq"]), None)
-    require(view["run_id"] == run_id and event and event["kind"] == "decision" and event["actor"] == "user",
-            "Missing writeback decision")
+    require(event and event["kind"] == "decision" and event["actor"] == "user", "Missing writeback decision")
     decision = event["payload"]
     approval = dict(action="accept_and_apply", delivery_id=view["delivery_id"], receipt_sha256=view["receipt_sha256"])
     for key in ("decision_sha256", "verification_receipt_sha256", "report_sha256", "acceptance_sha256"):
         approval[key] = decision[key]
-    require(decision["decision"] == approval["action"] and decision["receipt_sha256"] == view["receipt_sha256"]
-            and approval == result["approval"], "Writeback decision mismatch")
+    require(decision["decision"] == approval["action"] and decision["receipt_sha256"] == view["receipt_sha256"],
+            "Writeback decision mismatch")
 
     # A rolled-back or completed attempt cannot acquire a new pending tail.
     with closing(connect_read_only(service.manager.database)) as db:
@@ -29,7 +30,17 @@ def _journal(service, run_id, result):
                           "AND detail_json IS NOT NULL ORDER BY id", (run_id,))
         details = (json.loads(row[0]) for row in rows)
         entries = [entry["safe_apply"] for entry in details if "safe_apply" in entry]
-    require(entries and entries[-1] == result, "Missing writeback journal")
+        if result.get("joint_writeback_pending"):
+            # A decision with no journal is resumable only with the unique marker
+            # committed alongside it. A later copy must never mask prior writes.
+            rows = db.execute("SELECT detail_json FROM run_events WHERE run_id=? AND actor='user' "
+                              "AND to_state='ACCEPTED'", (run_id,))
+            marker = dict(delivery_id=view["delivery_id"], receipt_sha256=view["receipt_sha256"],
+                          delivery_seq=event["seq"], joint_writeback_pending=True)
+            require(not entries and [json.loads(row[0]) for row in rows] == [marker]
+                    and result["phase"] == "preparing" and result["started"] == 0, "Invalid writeback marker")
+            return
+    require(entries and entries[-1] == result and approval == result.get("approval"), "Missing writeback journal")
     started = 0
     previous = None
     for entry in entries:
@@ -104,12 +115,15 @@ def transfer_observation(manager, storage, task_id, saved, last):
                                    int(manager.ledger.clock().timestamp()), worker_check_id=last.get("worker_check_id"))
 
 
-def recover(manager, checked):
+def _recover(manager, checked):
     """Never reread mutable service state after the joint fence has bound the Run."""
     service = DeliveryService(manager)
     run_id = checked["integration"]["run_id"]
+    if checked["safe_apply"] == "preparing":
+        return joint_service._recover_unstarted(service, run_id, checked["recovery_sha256"])
     with safe_apply._locked(service, run_id) as folder:
         result = safe_apply.status(service, run_id)
-        require(result and result["phase"] in safe_apply._PENDING and digest(result) == checked["recovery_sha256"],
+        require(result and result["phase"] in {"applying", "recovery_required"}
+                and digest(result) == checked["recovery_sha256"],
                 "Pending writeback changed before recovery")
         return safe_apply._rollback(service, folder, result, result.get("failure", "interrupted"))
