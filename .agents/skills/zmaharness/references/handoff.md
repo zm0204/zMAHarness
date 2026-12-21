@@ -36,11 +36,21 @@
 | `accept_worker` | 用 `joint accept-worker` 收集既有結果並驗收 Worker。 |
 | `controller_edit` | 在 `status` 的 `controller_workspace` 只完成卡上主控負責的部分。 |
 | `integrate` | 用 `joint integrate` 在本機整合並過閘門。 |
-| `accept` | 用 `joint accept` 執行已凍結的獨立驗收。 |
-| `report` | 用 `joint report` 產生一份報告。 |
-| `await_user_decision` | 用 `joint report` 讀回同一份報告，完整呈現 `text`。等作者明確決定後，依原流程執行 `joint apply` 或 `joint reject`，附上 `--decision-ref` 和 `--reason`。 |
+| `accept` | 用 `joint accept` 執行已凍結的獨立驗收。若 `integration.acceptance_expired` 為真，同一指令會在同一封存候選的新副本重驗。不得重派、重新整合或沿用舊報告。 |
+| `report` | 用 `joint report` 產生最新報告。重驗已入帳但程序中斷時，也從這一步繼續。 |
+| `await_user_decision` | 用 `joint report` 讀回同一份報告，完整呈現 `text` 並保存該次的 `report_sha256`。不可替換摘要。只在作者明確決定後執行下方的套用或拒絕指令。 |
+| `acceptance_failed`、`inspect_integration_gate`、`stop_and_inspect`、`reconcile` | 停止並檢查失敗、來源或證據，不能寫回。 |
 | `recover_apply` | 只用 `joint recover` 復原中斷的寫回。不得再次套用。 |
 | `done`、`rejected` | 已結束。 |
 | 其他狀態 | 停止推進，核對 `reasons`、閘門、驗收與寫回紀錄。`SUBMISSION_UNKNOWN` 不得當成未派工。 |
 
-一次派工已用盡的 Grant 只能核對既有工作。不得用它再派 Worker。若過期、範圍不符或 `requires_user_approval` 為真，停止並告知作者。重派、換模型、增加費用或擴權一律需要另外同意。可用 `takeover --intent retry` 查核限制，這不會執行重試或取得授權。
+驗收自通過起有效 30 分鐘，期限見 `integration.acceptance_expires_at`。換手與讀回報告都不延長效期。過期後依序重驗、出新報告，再請作者決定。每次套用都要帶作者看過的那一份報告的完整雜湊。若設定為 `manual_cli`，由作者在互動終端核對並親自輸入確認碼。
+
+```text
+python -B -m mah joint apply --task-id <任務> --controller bravo --lease <當前租約> --report-sha256 <作者看過的報告雜湊> --decision-ref final:<識別碼> --reason <理由>
+python -B -m mah joint reject --task-id <任務> --controller bravo --lease <當前租約> --decision-ref final:<識別碼> --reason <理由>
+```
+
+Worker Grant 過期時，尚未整合或從未通過驗收的任務必須停止。已整合、封存且曾通過獨立驗收的候選，只要租約有效、來源、候選雜湊與凍結計畫都沒變，仍可依 `next` 本機重驗、出報告並等作者做最終決定。重驗不呼叫模型、不新增 Run、不消耗 Grant。舊報告一律不能寫回。
+
+範圍不符或 `requires_user_approval` 為真時，停止並告知作者。重派、換模型、增加費用或擴權一律需要另外同意。可用 `takeover --intent retry` 查核限制，這不會執行重試或取得授權。

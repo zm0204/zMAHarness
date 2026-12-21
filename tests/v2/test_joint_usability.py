@@ -185,6 +185,21 @@ class JointRenewalTests(unittest.TestCase):
         self.assertEqual(before, self.counts())
         f.assert_source_untouched()
 
+    def test_expired_grant_stops_before_integration_without_handoff(self):
+        f = self.case
+        card = f.prepare(task_id="renew")
+        f.ledger.approve(card["card_id"], card["card_sha256"], via="codex_prompt")
+        joint.dispatch_worker(*self.args, task=f.task, edits={"ui.py": "ui = 2\n"})
+        f.now += timedelta(hours=6)
+        before = self.counts()
+        self.assertEqual(joint.status(*self.args)["next"], "blocked")
+        with self.assertRaises(LedgerError):
+            joint.accept_worker(*self.args)
+        with self.assertRaises(LedgerError):
+            joint.integrate(*self.args)
+        self.assertEqual(self.counts(), before)
+        f.assert_source_untouched()
+
     def test_replaced_report_cannot_be_restored_even_before_expiry(self):
         f = self.case
         first = self.start()

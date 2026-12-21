@@ -213,16 +213,22 @@ def _snapshot(packet, anchor, live, now):
     return workers, grants
 
 
-def _grant_issue(old, live, workers, observations, now):
+def _grant_issue(old, live, workers, observations, now, local_review_run_id):
     scope = old["scope"]
     if scope != live["scope"]:
         return "scope_changed"
     maximum, expiry, budget = scope["max_dispatches"], scope["expires_at"], scope["budget_micros"]
     if None in (maximum, expiry):
         return "unknown_limit"
-    if expiry <= now:
-        return "expired"
     assigned = [w for w in workers if w["grant_id"] == old["grant_id"]]
+    if expiry <= now:
+        # Only a completed single-use Worker can have a sealed local review.
+        # Its Grant stays exhausted. All scope and debit checks still apply.
+        row = observations.get(local_review_run_id)
+        if not (row and len(assigned) == 1 and assigned[0]["run_id"] == local_review_run_id
+                and maximum == 1 and live["status"] == "EXHAUSTED" and row["run"] == "SUCCEEDED"
+                and row["delivery"] == "integrated" and row["evidence"]["tests_sha256"]):
+            return "expired"
     for grant, rows in ((old, assigned), (live, [observations[w["run_id"]] for w in assigned])):
         used, left = grant["used_dispatches"], grant["remaining_micros"]
         if grant["status"] is None or used is None:
@@ -336,7 +342,8 @@ def _step(old, live, scope):
 
 
 def reconcile_takeover(raw: bytes, snapshot: dict, *, current: ControllerLease,
-                       presented: ControllerLease, now: int, intent: str | None = None) -> Takeover:
+                       presented: ControllerLease, now: int, intent: str | None = None,
+                       local_review_run_id: str | None = None) -> Takeover:
     """Plan from a trusted current head and a fresh host snapshot.
 
     Snapshot keys are packet_sha256, baseline_sha256, observed_at, safe_apply,
@@ -349,6 +356,8 @@ def reconcile_takeover(raw: bytes, snapshot: dict, *, current: ControllerLease,
     Unknown submissions in the packet stay on hold until an independently
     reconciled state is anchored. No free-text summary can resolve a hold.
     Each timestamp must be at/after transfer and within 60 seconds of now.
+    Only a host that rechecked an already verified, sealed joint integration
+    may name its original Worker for local review after dispatch expiry.
 
     Null intent selects the next safe step. An explicit intent can narrow
     that plan, never promote it. Any other request, including retry, funding,
@@ -377,10 +386,12 @@ def reconcile_takeover(raw: bytes, snapshot: dict, *, current: ControllerLease,
     else:
         scopes = {}
         stop = None
+        if intent is not None or writeback != "idle" or len(workers) != 1:
+            local_review_run_id = None
         for old in packet["grants"]:
             key = old["grant_id"]
             scopes[key] = old["scope"]
-            issue = _grant_issue(old, grants[key], packet["workers"], workers, now)
+            issue = _grant_issue(old, grants[key], packet["workers"], workers, now, local_review_run_id)
             if issue:
                 stop = "reconcile"
                 reasons.add(issue)
