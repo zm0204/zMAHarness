@@ -191,6 +191,10 @@ def status(manager, storage, task_id):
     if out["next"] in ("accept", "report", "await_user_decision") and not _can_continue(
             _record(manager, state), timestamp(_now(manager)), verified=out["integration"]["verified"]):
         out["next"] = "blocked"
+    if out["next"] == "expired_unapplied":
+        out["next_instruction"] = "首次寫回前驗收已過期。未寫回，任務已結束。如要繼續，請重新出卡。"
+    if out["next"] == "writeback_stopped" and not out["applied"]:
+        out["next_instruction"] = "舊決定缺少共同開發確認紀錄，請重新出卡。"
     if out["next"] == "accept" and out["integration"]["acceptance_expired"]:
         out["next_instruction"] = (f"獨立驗收已過期。執行 mah joint accept --task-id {task_id} 重驗封存候選，"
                                    f"再執行 mah joint report --task-id {task_id}。不需重新派工、整合或核准卡片。")
@@ -211,7 +215,11 @@ def _next_step(out):
     if integration["accepted"] == "rejected":
         return "rejected"
     if integration["accepted"] == "accepted":
-        return "done" if applied and applied.get("phase") == "applied" else "recover_apply"
+        if applied and applied["phase"] == "aborted" and applied.get("failure") == "acceptance_expired":
+            return "expired_unapplied"
+        if not applied or applied["phase"] in ("aborted", "rolled_back"):
+            return "writeback_stopped"
+        return "done" if applied.get("phase") == "applied" else "recover_apply"
     # The sealed candidate may be retested after the dispatch grant expires.
     if joint["baseline_state"] != "fresh":
         return "stop_and_inspect"
@@ -295,7 +303,7 @@ def _verify(manager, storage, task_id, run_id, *, task_sha256, plan, renew_joint
     shutil.copytree(sealed.path / "candidate", copy)
     tests = _run_tests(copy, plan, logs)
     evidence = work / "evidence.json"
-    evidence.write_bytes(dw.canonical({
+    executed = dw.canonical({
         "run_id": run_id,
         "delivery_id": view["delivery_id"],
         "check_id": view["check_id"],
@@ -310,9 +318,12 @@ def _verify(manager, storage, task_id, run_id, *, task_sha256, plan, renew_joint
         "acceptance_root": str(copy),
         "tests": [{k: v for k, v in t.items() if k != "status"}
                   | ({"execution_error": t["status"]} if t["exit_code"] is None else {}) for t in tests],
-    }))
-    service.verify(run_id, evidence, renew_joint=renew_joint)
-    return tests
+    })
+    evidence.write_bytes(executed)
+    service.verify(run_id, evidence, renew_joint=renew_joint, executed=executed)
+    # Project exactly the submitted records, including timeouts and launch errors.
+    return [dict(t, status=t.get("execution_error", "passed" if t["exit_code"] == 0 else "failed"))
+            for t in json.loads(executed)["tests"]]
 
 
 def accept_worker(manager, storage, task_id):
@@ -527,13 +538,14 @@ def accept(manager, storage, task_id):
         renew = evidence["acceptance"]["verification_receipt_sha256"]
     tests = _verify(manager, storage, task_id, run_id, task_sha256=run["task_sha256"],
                     plan=scope["acceptance_plan"], renew_joint=renew)
-    if tests is not None:
-        for key in ("report_sha256", "report_acceptance_sha256", "report_expires_at"):
-            state.pop(key, None)
-        state["acceptance_tests"] = _test_results(tests)
-        state["accepted_at"] = timestamp(_now(manager))
-        _save(storage, task_id, state)
-    return state.get("acceptance_tests")
+    if tests is None:
+        return _verified_results(service, run_id, view)[1]
+    for key in ("report_sha256", "report_acceptance_sha256", "report_expires_at"):
+        state.pop(key, None)
+    state["acceptance_tests"] = _test_results(tests)
+    state["accepted_at"] = timestamp(_now(manager))
+    _save(storage, task_id, state)
+    return state["acceptance_tests"]
 
 
 def _default_summary(record, joint):
@@ -569,7 +581,7 @@ def _measured_summary(manager, record, run, sealed, summary):
             metrics[key] = capture.get(key)
     return summary | {
         "controller": summary["controller"] | dict.fromkeys(metrics),
-        "worker": summary["worker"] | metrics,
+        "worker": summary["worker"] | metrics | {"duration_basis": "launch_to_delivery"},
         "integration": {"duration_seconds": _elapsed(run["launched_at"], run["finished_at"])},
         "duration_seconds": _elapsed(worker["launched_at"], run["finished_at"]),
         "total_tokens": None, "cost_usd": None,
@@ -692,12 +704,23 @@ def _decision_file(storage, task_id, payload):
     return path
 
 
-def _confirm_manual(approved_via, confirm, action, task_id, record, document):
-    if approved_via == "codex_prompt":
-        return
-    _require(approved_via == "manual_cli" and confirm is not None and record.task_id == task_id,
-             "必須由使用者在互動終端確認", 10)
-    confirm(action, task_id, record.repo, document)
+def _confirm_manual(service, state, approved_via, confirm, action, task_id, record, document):
+    from .delivery_ledger import JointConfirmation, TERMINAL_EVIDENCE
+    from .ledger import DESKTOP_APPROVAL_EVIDENCE
+
+    run, _ = _integrated_scope(service, state, record, task_id)
+    _require(approved_via in ("codex_prompt", "manual_cli"), "未知的共同開發核准方式", 10)
+    evidence = DESKTOP_APPROVAL_EVIDENCE
+    if service.journal.joint_requires_manual(run["run_id"]) or approved_via == "manual_cli":
+        approved_via = "manual_cli"
+        _require(confirm is not None and confirm(action, task_id, record.repo, document) == TERMINAL_EVIDENCE,
+                 "必須由使用者在互動終端確認", 10)
+        evidence = TERMINAL_EVIDENCE
+    return JointConfirmation(
+        run["run_id"], "accept_and_apply" if action == "apply" else "reject", approved_via, evidence,
+        document["report_sha256"] if document else None,
+        document["receipt"]["acceptance_sha256"] if document else None,
+    )
 
 
 def apply(manager, storage, task_id, *, decision_ref, reason, approved_via="codex_prompt", report_sha256=None,
@@ -712,7 +735,7 @@ def apply(manager, storage, task_id, *, decision_ref, reason, approved_via="code
              "請用 --report-sha256 指定使用者已確認的最新報告", 10)
     report_doc = _report(manager, state)
     record = _record(manager, state)
-    _confirm_manual(approved_via, confirm, "apply", task_id, record, report_doc)
+    consent = _confirm_manual(service, state, approved_via, confirm, "apply", task_id, record, report_doc)
     view, _, evidence = _current_evidence(service, state, record, task_id)
     acceptance = evidence["acceptance"]
     now = timestamp(_now(manager))
@@ -730,20 +753,14 @@ def apply(manager, storage, task_id, *, decision_ref, reason, approved_via="code
     operation_id = "joint-apply-" + uuid4().hex[:16]
     service.decide(run_id, _decision_file(storage, task_id, {
         "operation_id": operation_id, "delivery_id": view["delivery_id"], "decision": "accept_and_apply",
-        "reason": reason, "approved_via": approved_via, "decision_ref": decision_ref,
+        "reason": reason, "approved_via": consent.approved_via, "decision_ref": decision_ref,
         "verification_receipt_sha256": acceptance["verification_receipt_sha256"],
         "expires_at": acceptance["expires_at"],
         "report_sha256": validated["report_sha256"], "acceptance_sha256": validated["acceptance_sha256"],
-    }), accepted=True)
+    }), accepted=True, joint_confirmation=consent)
     state.setdefault("decisions", []).append(reply)
     _save(storage, task_id, state)
-    decision = service.history(view["delivery_id"])[-1]["payload"]
-    return safe_apply.apply_accepted(service, run_id, approval=safe_apply.ApplyDecision(
-        action="accept_and_apply", delivery_id=view["delivery_id"], receipt_sha256=view["receipt_sha256"],
-        verification_receipt_sha256=acceptance["verification_receipt_sha256"],
-        decision_sha256=decision["decision_sha256"], report_sha256=validated["report_sha256"],
-        acceptance_sha256=validated["acceptance_sha256"],
-    ))
+    return _apply_recorded(service, view, report_sha256=validated["report_sha256"])
 
 
 def reject(manager, storage, task_id, *, decision_ref, reason, approved_via="codex_prompt", confirm=None):
@@ -754,20 +771,65 @@ def reject(manager, storage, task_id, *, decision_ref, reason, approved_via="cod
     service = DeliveryService(manager)
     view = service.result(run_id)["delivery"]
     _require(view is not None, "Integrated delivery not collected", 10)
-    if approved_via != "codex_prompt":
-        record = _record(manager, state)
-        _integrated_scope(service, state, record, task_id)
-        document = _report(manager, state) if state.get("report_sha256") else None
-        _confirm_manual(approved_via, confirm, "reject", task_id, record, document)
+    record = _record(manager, state)
+    pin = service.journal.latest_joint_report(run_id)
+    message = "請重新查看最新報告，再確認拒絕"
+    _require((pin or {}).get("report_sha256") == state.get("report_sha256"), message, 10)
+    document = _report(manager, state) if pin else None
+    if pin:
+        receipt = document["receipt"]
+        verified = next((e["payload"] for e in reversed(service.history(view["delivery_id"]))
+                         if e["kind"] == "verified"), None)
+        _require(verified and all(pin[k] == receipt[k] for k in
+                                  ("acceptance_sha256", "subject_sha256", "plan_sha256", "gate_sha256"))
+                 and pin["acceptance_sha256"] == state.get("report_acceptance_sha256")
+                 and pin["verification_receipt_sha256"] == verified["verification_receipt_sha256"]
+                 == receipt["acceptance"]["verification_receipt_sha256"], message, 10)
+    consent = _confirm_manual(service, state, approved_via, confirm, "reject", task_id, record, document)
     service.decide(run_id, _decision_file(storage, task_id, {
         "operation_id": "joint-reject-" + uuid4().hex[:16], "delivery_id": view["delivery_id"],
-        "decision": "reject", "reason": reason, "approved_via": approved_via, "decision_ref": decision_ref,
+        "decision": "reject", "reason": reason, "approved_via": consent.approved_via, "decision_ref": decision_ref,
         "verification_receipt_sha256": None,
-    }), accepted=False)
+    }), accepted=False, joint_confirmation=consent)
     return service.result(run_id)
+
+
+def _apply_recorded(service, view, *, report_sha256=None, resume_joint=False):
+    """Only the final ledger decision and its pinned report may authorize a write."""
+    run_id = view["run_id"]
+    decision = service.history(view["delivery_id"])[-1]
+    payload = decision["payload"]
+    pin = service.journal.latest_joint_report(run_id)
+    _require(decision["kind"] == "decision" and payload["decision"] == "accept_and_apply"
+             and (resume_joint or payload["report_sha256"] == report_sha256)
+             and pin and all(pin[k] == payload.get(k) for k in (
+                 "report_sha256", "acceptance_sha256", "verification_receipt_sha256")),
+             "決定與帳本最新報告不符，請重新出卡")
+    approval = safe_apply.ApplyDecision(
+        action=payload["decision"], delivery_id=view["delivery_id"], receipt_sha256=view["receipt_sha256"],
+        verification_receipt_sha256=payload["verification_receipt_sha256"],
+        decision_sha256=payload["decision_sha256"], report_sha256=payload["report_sha256"],
+        acceptance_sha256=payload["acceptance_sha256"],
+    )
+    if resume_joint:
+        return safe_apply.apply_accepted(service, run_id, approval=approval, resume_joint=True)
+    return safe_apply.apply_accepted(service, run_id, approval=approval)
+
+
+def _recover_unstarted(manager, task_id, state):
+    """Resume the original decision even if saving service.json was interrupted."""
+    service = DeliveryService(manager)
+    run_id = state["integration_run_id"]
+    _integrated_scope(service, state, _record(manager, state), task_id)
+    view = service.result(run_id)["delivery"]
+    if view["validity"] != "valid":
+        return safe_apply.recover(service, run_id)
+    return _apply_recorded(service, view, resume_joint=True)
 
 
 def recover(manager, task_id, storage):
     state = _load(storage, task_id)
     _require(state.get("integration_run_id"), "Nothing to recover", 10)
+    if safe_apply.joint_awaiting_write(DeliveryService(manager), state["integration_run_id"]):
+        return _recover_unstarted(manager, task_id, state)
     return safe_apply.recover(DeliveryService(manager), state["integration_run_id"])

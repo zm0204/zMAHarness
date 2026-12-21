@@ -25,6 +25,7 @@ import os
 from pathlib import Path
 import stat
 import sys
+from uuid import uuid4
 
 from . import delegate_workspace as dw, delivery_artifact as artifact
 from .atomic_io import atomic_write
@@ -113,6 +114,12 @@ def verify_joint_apply_binding(binding, scope, snapshot, source, receipt, view, 
     return review, verified_report
 
 
+class _JointExpired(LedgerError):
+    def __init__(self, seq):
+        super().__init__(10, '首次寫回前驗收已過期。未寫回，任務已結束。請重新出卡。')
+        self.seq = seq
+
+
 @artifact._receipt_errors
 def _authorized(service, run_id, approval):
     run, scope, binding, card = service.context(run_id)
@@ -129,12 +136,12 @@ def _authorized(service, run_id, approval):
     _require(decision['seq'] == view['seq'] and decision['kind'] == 'decision'
              and decision['actor'] == 'user' and payload['decision'] == 'accept_and_apply'
              and isinstance(payload.get('expires_at'), str)
-             and datetime.fromisoformat(timestamp(service.ledger.clock())) < datetime.fromisoformat(payload['expires_at'])
              and approval == ApplyDecision('accept_and_apply', view['delivery_id'], view['receipt_sha256'],
                                            payload['verification_receipt_sha256'],
                                            payload['decision_sha256'],
                                            expected_report, expected_acceptance),
              'Explicit, unexpired accept_and_apply for this delivery and verification is required')
+    deadline = None
     if 'joint_task' in scope:
         joint = scope['joint_task']
         _require(isinstance(joint, dict) and joint.get('integrated') is True
@@ -142,6 +149,13 @@ def _authorized(service, run_id, approval):
                  'Joint task must gate, verify and accept the integrated candidate before apply')
         _require(expected_report is not None and expected_acceptance is not None,
                  'Joint task apply requires bound report and acceptance digests')
+        if 'joint_card_id' in joint:
+            service.journal.require_joint_approval(run_id, payload)
+            deadline = payload['expires_at']
+    if datetime.fromisoformat(timestamp(service.ledger.clock())) >= datetime.fromisoformat(payload['expires_at']):
+        if deadline:
+            raise _JointExpired(view['seq'])
+        raise LedgerError(20, 'Explicit, unexpired accept_and_apply for this delivery and verification is required')
     sealed = service.journal._seal(view)
     receipt = artifact.verify_delivery(sealed)
     check = next(e['payload'] for e in reversed(history) if e['kind'] == 'check_finished')
@@ -187,7 +201,7 @@ def _authorized(service, run_id, approval):
             binding, scope, snapshot, source, receipt, view, check, verified, tests,
             expected_report, expected_acceptance, payload['expires_at'],
         )
-    return view, sealed, receipt, snapshot, source, scope
+    return view, sealed, receipt, snapshot, source, scope, deadline
 
 
 def _document(folder, name, expected):
@@ -223,15 +237,29 @@ def _locked(service, run_id):
 def status(service, run_id):
     """Last durable result, separate from the immutable acceptance decision."""
     with closing(connect_read_only(service.manager.database)) as db:
-        for row in db.execute("SELECT detail_json FROM run_events WHERE run_id=? AND actor='mah' "
+        for row in db.execute("SELECT detail_json FROM run_events WHERE run_id=? "
+                              "AND (actor='mah' OR (actor='user' AND to_state='ACCEPTED')) "
                               "AND detail_json IS NOT NULL ORDER BY id DESC", (run_id,)):
             detail = json.loads(row[0])
             if 'safe_apply' in detail:
                 return detail['safe_apply']
+            if detail.get('joint_writeback_pending'):
+                # The decision transaction committed, but no preparatory work was journaled.
+                return dict(run_id=run_id, phase='preparing', started=0, joint_writeback_pending=True,
+                            delivery_seq=detail['delivery_seq'])
     return None
 
 
-def _record(service, result, phase, **fields):
+def joint_awaiting_write(service, run_id):
+    result = status(service, run_id)
+    if not result:
+        run = service.ledger.get_run(run_id)
+        _require(not run or run['acceptance_status'] != 'ACCEPTED', '舊決定缺少共同開發確認紀錄，請重新出卡')
+        return False
+    return result['phase'] == 'preparing' and result['started'] == 0
+
+
+def _record(service, result, phase, *, first_write_deadline=None, **fields):
     result = result | dict(phase=phase) | fields
     run_id = result['run_id']
     with transaction(service.manager.database) as db:
@@ -254,8 +282,10 @@ def _record(service, result, phase, **fields):
                              (result['approval']['delivery_id'],)).fetchone()
             _require(row[0] == result['delivery_seq'] and run['state'] == 'SUCCEEDED'
                      and run['acceptance_status'] == 'ACCEPTED', 'Delivery changed during apply')
-        event(db, run_id, timestamp(service.ledger.clock()), run['state'], run['state'],
-              {'safe_apply': result})
+        now = timestamp(service.ledger.clock())
+        if first_write_deadline and now >= first_write_deadline:
+            raise _JointExpired(result['delivery_seq'])
+        event(db, run_id, now, run['state'], run['state'], {'safe_apply': result})
     return result
 
 
@@ -679,29 +709,49 @@ def recover(service, run_id):
     """Undo only outstanding writes. Safe to repeat, including after a second interruption."""
     with _locked(service, run_id) as folder:
         result = status(service, run_id)
+        if result and result.get('joint_writeback_pending'):
+            view = service.result(run_id)['delivery']
+            if view['validity'] != 'valid':
+                return _record(service, dict(run_id=run_id, started=0, delivery_seq=view['seq']),
+                               'aborted', failure='delivery_invalidated')
+            return result
         if result and result['phase'] in _PENDING:
             return _rollback(service, folder, result, result.get('failure', 'interrupted'))
         return result
 
 
-def apply_accepted(service, run_id, *, approval):
+def apply_accepted(service, run_id, *, approval, resume_joint=False):
     """Apply once. Only phase='applied' indicates success; failures raise.
 
     Pass the existing DeliveryService and a controller-issued ApplyDecision.
-    Call status after failure and recover on restart, never retry the writes.
+    Only joint recovery may rebuild interrupted staging before any applying event.
+    Once writing has started, use recover to undo outstanding work.
     """
     _require(isinstance(approval, ApplyDecision) and approval.action == 'accept_and_apply',
              'Explicit accept_and_apply required')
     with _locked(service, run_id) as folder:
         previous = status(service, run_id)
-        if previous:
-            _require(previous['approval'] == asdict(approval) and previous['phase'] == 'applied',
+        pending = previous and previous.get('joint_writeback_pending')
+        restarting = (resume_joint and previous and previous['phase'] == 'preparing'
+                      and previous['started'] == 0 and not pending)
+        if previous and not pending and not restarting:
+            _require(previous['phase'] == 'applied' and previous['approval'] == asdict(approval),
                      'Attempt already recorded; inspect status or recover')
             return previous
-        view, sealed, receipt, snapshot, source, scope = _authorized(service, run_id, approval)
-        result = _record(service, dict(run_id=run_id, approval=asdict(approval), delivery_seq=view['seq'],
-                                       started=0), 'preparing')
+        result = dict(run_id=run_id, approval=asdict(approval), started=0)
+        deadline = None
         try:
+            view, sealed, receipt, snapshot, source, scope, deadline = _authorized(service, run_id, approval)
+            result['delivery_seq'] = view['seq']
+            if restarting:
+                _require(deadline and previous['approval'] == result['approval']
+                         and previous['delivery_seq'] == view['seq'], 'Interrupted preparation changed')
+                # No applying event exists. Preserve incomplete staging and rebuild from the seal.
+                if os.path.lexists(folder):
+                    dw._directory(folder)
+                    _move(folder, folder.with_name(run_id + '.interrupted-' + uuid4().hex))
+            else:
+                result = _record(service, result, 'preparing')
             plan = _prepare(folder, sealed, receipt, snapshot, source, scope)
             result = result | dict(plan_sha256=digest(plan))
             _backup(folder, result)
@@ -710,7 +760,8 @@ def apply_accepted(service, run_id, *, approval):
             _source(_target(plan), snapshot, source, scope=scope)
             for number in range(len(plan['files'])):
                 _guard(plan, source, number)
-                result = _record(service, result, 'applying', started=number + 1)
+                result = _record(service, result, 'applying', started=number + 1,
+                                 first_write_deadline=deadline if number == 0 else None)
                 _install(folder, plan, number)
             _guard(plan, source, len(plan['files']))
             for number, item in enumerate(plan['files']):
@@ -718,9 +769,19 @@ def apply_accepted(service, run_id, *, approval):
                     _expect(folder, f'old-{number}', item['before'])
             _backup(folder, result)
             return _record(service, result, 'applied')
+        except _JointExpired as exc:
+            expired = _record(service, result, 'aborted', delivery_seq=exc.seq,
+                              failure='acceptance_expired', message=str(exc))
+            if resume_joint:
+                return expired
+            raise
         except BaseException as exc:
             # Re-read the commit point even on an ambiguous SQLite error.
             current = status(service, run_id)
-            if current and current['phase'] in _PENDING:
+            if (deadline and isinstance(exc, (KeyboardInterrupt, SystemExit))
+                    and current and current['phase'] == 'preparing'):
+                # Same recovery path as process death before the first project write.
+                raise
+            if current and current['phase'] in _PENDING and not current.get('joint_writeback_pending'):
                 _rollback(service, folder, current, type(exc).__name__)
             raise

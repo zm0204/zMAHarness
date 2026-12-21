@@ -445,6 +445,7 @@ def _confirm(prompt, action, identifier):
 
 
 def _confirm_joint(action, task_id, repo, report):
+    _require_terminal()
     print(f"【共同開發】{task_id}\n【專案】{repo}")
     if report:
         print(report["text"])
@@ -453,6 +454,7 @@ def _confirm_joint(action, task_id, repo, report):
         _confirm("確認採納這份報告並寫回專案", "APPLY", task_id)
     else:
         _confirm("確認拒絕這項交付、不寫回專案", "REJECT", task_id)
+    return "interactive_terminal_confirmation"
 
 
 def approve(ledger, args, mode):
@@ -619,8 +621,6 @@ def _joint_action(manager, config, args):
         result = {"report_sha256": built["report_sha256"], "blockers": built["receipt"]["blockers"],
                   "text": built["text"]}
     elif args.action in ("apply", "reject"):
-        if mode == "manual_cli":
-            _require_terminal()
         decision = dict(decision_ref=args.decision_ref, reason=args.reason, approved_via=mode, confirm=_confirm_joint)
         if args.action == "apply":
             if not valid_id(SHA256, args.report_sha256):
