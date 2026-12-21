@@ -294,6 +294,7 @@
 !/mah/external_source.py
 !/mah/external_import.py
 !/mah/external_cli.py
+!/mah/external_paths.py
 !/mah/external_store.py
 !/tests/v2/test_external_cli.py
 !/tests/v2/test_external_source.py

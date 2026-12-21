@@ -10,7 +10,8 @@ in a singleton list). The portable shape is
 {"provider":"gemini","conversation_id":"sample","messages":[
     {"role":"user","text":"Goal: shorter builds","timestamp":"2026-01-01T00:00:00Z"}]}.
 Also accepts Claude uuid/chat_messages and ChatGPT current_node/mapping text
-exports. Tree indices follow the selected ancestry, skipping empty root nodes.
+exports. Indices count visible messages on the selected branch. Explicitly hidden
+nodes are represented only by their source positions in whole-conversation review.
 The caller supplies only the designated export or excerpt and reports any access
 failure via unavailable. Binding the locator to the envelope checks consistency,
 never provenance or authorization at the provider.
@@ -187,6 +188,55 @@ class _Message:
     index: int
     text: str = field(repr=False)
     privileged: bool
+    hidden_at: int | None = None
+
+
+_HIDDEN_FLAGS = ("is_visually_hidden_from_conversation", "is_visually_hidden", "is_hidden", "hidden", "is_internal",
+                 "is_reasoning", "is_analysis", "is_thinking", "is_private")
+_PRIVATE_TYPES = {"analysis", "reasoning", "reasoning_content", "thinking", "redacted_thinking",
+                  "thoughts", "thought", "chain_of_thought", "internal", "hidden", "private"}
+
+
+def _nonpublic(row, shape, *, indexed):
+    """Only consult envelope markers when deriving visible indices, never scan unselected text."""
+    if type(row) is not dict:
+        raise _Invalid("invalid_message", "message_object")
+    author = row.get("author", {}) if shape == "mapping" else {}
+    role = author.get("role") if isinstance(author, dict) else None
+    if shape != "mapping":
+        role = row.get("sender" if shape == "chat_messages" else "role")
+    if isinstance(role, str) and role not in ("user", "assistant", "human"):
+        if indexed and role not in ("system", "developer", "tool", "function", "analysis", "reasoning"):
+            raise _Invalid("ambiguous_visibility", "visible_messages")
+        return True
+    content = row.get("content")
+    fields = [row, row.get("metadata", {}), author]
+    if isinstance(content, dict):
+        fields.append(content)
+    elif isinstance(content, list):
+        fields.extend(part for part in content if isinstance(part, dict))
+    for field in fields:
+        if not isinstance(field, dict):
+            raise _Invalid("ambiguous_visibility", "visible_messages")
+        if any(field.get(k) for k in ("analysis", "reasoning", "thinking", "reasoning_content")):
+            return True
+        for name in (*_HIDDEN_FLAGS, "visible", "is_visible"):
+            if name in field:
+                if type(field[name]) is not bool:
+                    raise _Invalid("ambiguous_visibility", "visible_messages")
+                if field[name] == (name in _HIDDEN_FLAGS):
+                    return True
+        if "recipient" in field and field["recipient"] != "all":
+            return True
+        for name in ("type", "content_type", "channel", "visibility"):
+            if name not in field:
+                continue
+            value = field[name]
+            if isinstance(value, str) and value.casefold() in _PRIVATE_TYPES:
+                return True
+            if name in ("visibility", "channel") and value not in ("visible", "public", "all", "final"):
+                raise _Invalid("ambiguous_visibility", "visible_messages")
+    return False
 
 
 def _message(row, index, shape):
@@ -259,18 +309,34 @@ def _select(source, remaining):
     shape, rows = _rows(source, conversation_id)
     if type(rows) is not list or len(rows) > _MAX_MESSAGES:
         raise _Invalid("invalid_messages", "bounded_message_list")
-    if indices and max(indices) >= len(rows):
-        raise _Invalid("index_unavailable", "requested_message")
     selected = []
-    for index, row in enumerate(rows):
+    visible = 0
+    last = max(indices) if indices else None
+    for raw_index, row in enumerate(rows):
+        if last is not None and visible > last:
+            break
+        if _nonpublic(row, shape, indexed=bool(indices)):
+            if indices or (interval and not interval[0] <= _timestamp(row, shape) < interval[1]):
+                continue
+            # Preserve the native parser's private tool-text representation for
+            # callers inspecting a branch. The summary never sees its text.
+            text = ""
+            if shape == "mapping" and row.get("recipient", "all") != "all":
+                content = row.get("content")
+                if isinstance(content, dict) and content.get("content_type") == "text":
+                    text = _message(row, raw_index, shape).text
+            selected.append(_Message(raw_index, text, True, hidden_at=raw_index))
+            continue
+        index = visible
+        visible += 1
         if indices and index not in indices:
             continue
-        if type(row) is not dict:
-            raise _Invalid("invalid_message", "message_object")
         if interval and not interval[0] <= _timestamp(row, shape) < interval[1]:
             continue
         selected.append(_message(row, index, shape))
-    if not selected or not any(m.text.strip() for m in selected):
+    if last is not None and visible <= last:
+        raise _Invalid("index_unavailable", "requested_message")
+    if not selected or not any(m.hidden_at is not None or m.text.strip() for m in selected):
         raise _Invalid("empty_scope", "in_scope_text")
     # The caller can resolve source ordinal + index in its own read-only input.
     # Never surface an arbitrary ID, title, author name or original URL.

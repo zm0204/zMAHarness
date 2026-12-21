@@ -13,10 +13,11 @@ import re
 import secrets
 import sqlite3
 import stat
+import sys
 
 from .context_bundle import _is_link
 from .external_import import ImportProposal, ImportReview, Retention, ReviewError
-from .ledger import digest, dump, utc_now
+from .ledger import LedgerError, digest, dump, utc_now
 
 
 _INVALID = "匯入紀錄完整性檢查失敗"
@@ -36,11 +37,14 @@ def _regular(path):
 @contextmanager
 def _transaction(state: Path, *, create=False):
     directory = state / "external-import"
-    if create:
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        if not create:
+            raise ReviewError(_UNKNOWN) from None
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if not directory.exists():
-        raise ReviewError(_UNKNOWN)
-    if _is_link(directory.lstat()) or not directory.is_dir():
+        info = directory.lstat()
+    if _is_link(info) or not stat.S_ISDIR(info.st_mode):
         raise ReviewError("不安全的匯入狀態目錄")
     path = directory / "reviews.sqlite3"
     if not _regular(path) and not create:
@@ -63,6 +67,15 @@ def _transaction(state: Path, *, create=False):
         row = db.execute("SELECT seed FROM store WHERE id=1").fetchone()
         if not row or type(row[0]) is not bytes or len(row[0]) != 32:
             raise ReviewError(_INVALID)
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version == 0:
+            # One-time upgrade of stores created before the independent receipt.
+            # Never recreate a missing receipt from a review after this migration.
+            db.execute("CREATE TABLE consumed (review_id TEXT PRIMARY KEY, seal BLOB NOT NULL)")
+            db.execute("INSERT INTO consumed SELECT review_id, seal FROM reviews WHERE approval IS NOT NULL")
+            db.execute("PRAGMA user_version=1")
+        elif version != 1:
+            raise ReviewError(_INVALID)
         yield db, row[0]
 
 
@@ -73,6 +86,8 @@ def _seal(seed, review_id, sha, approval, context):
 def save_proposal(state, proposal):
     review_id = proposal.preview["review_id"]
     with _transaction(state, create=True) as (db, seed):
+        if db.execute("SELECT 1 FROM consumed WHERE review_id=?", (review_id,)).fetchone():
+            raise ReviewError(_INVALID)
         seal = _seal(seed, review_id, proposal.sha256, None, None)
         db.execute("INSERT INTO reviews VALUES (?, ?, ?, NULL, NULL, ?)",
                    (review_id, proposal.canonical_json, proposal.sha256, seal))
@@ -94,17 +109,51 @@ def _load(db, seed, review_id):
             or (approval is None) != (context is None)
             or not hmac.compare_digest(seal, _seal(seed, review_id, sha, approval, context))):
         raise ReviewError(_INVALID)
+    consumed = db.execute("SELECT seal FROM consumed WHERE review_id=?", (review_id,)).fetchone()
+    if (consumed is None) != (context is None) or (consumed is not None and consumed[0] != seal):
+        raise ReviewError(_INVALID)
     return ImportProposal(draft, sha), context
 
 
-def _approve(db, seed, proposal, args):
+def _selection(proposal, args):
     # Restore only this authenticated, still-pending issuance in a short-lived
     # core ledger. No caller-supplied snapshot or digest can register itself.
     review = ImportReview()
     review._issued.add(args.review_id)
     review._pending[proposal.sha256] = len(proposal.canonical_json)
-    approved = review.approve(proposal, reviewed_sha256=args.sha, selected_ids=tuple(args.item),
-                              user_confirmed=args.confirm, now=utc_now().isoformat())
+    return review.approve(proposal, reviewed_sha256=args.sha, selected_ids=tuple(args.item),
+                          user_confirmed=args.confirm, now=utc_now().isoformat())
+
+
+def _confirm_in_terminal(state, args):
+    if not sys.stdin or not sys.stdout or not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise LedgerError(10, "manual_cli 需要使用者直接操作互動終端")
+    with _transaction(state) as (db, seed):
+        proposal, context = _load(db, seed, args.review_id)
+        if context is not None:
+            raise ReviewError("已核准的草案不可重播")
+        if args.sha != proposal.sha256:
+            raise ReviewError("Reviewed digest mismatch")
+        selected = set(args.item)
+        items = [item for item in proposal.preview["items"] if item["item_id"] in selected]
+        if len(items) != len(args.item):
+            raise ReviewError("Select distinct summary items")
+    # Do not keep the SQLite writer lock while waiting. Re-check the same
+    # review, digest, selection, lifetime and consumption in the final transaction.
+    print("不可信的歷史參考，僅核准以下項目。草案 SHA-256", args.sha)
+    for item in items:
+        print(dump(item))
+    confirmation = f"APPROVE {args.review_id} {secrets.token_hex(4).upper()}"
+    try:
+        answer = input(f"確認草案及勾選項目後，請親自輸入 {confirmation}：")
+    except (EOFError, KeyboardInterrupt):
+        raise LedgerError(10, "使用者未確認核准") from None
+    if answer != confirmation:
+        raise LedgerError(10, "使用者未確認核准")
+
+
+def _approve(db, seed, proposal, args):
+    approved = _selection(proposal, args)
     context = dump(asdict(approved))
     receipt = dict(review_id=args.review_id, proposal_sha256=approved.proposal_sha256,
                    approved_at=approved.approved_at, selected_ids=args.item,
@@ -116,21 +165,28 @@ def _approve(db, seed, proposal, args):
                         (approval, context, seal, args.review_id))
     if result.rowcount != 1:
         raise ReviewError("已核准的草案不可重播")
+    # The separate receipt prevents restoring only the earlier pending row.
+    db.execute("INSERT INTO consumed VALUES (?, ?)", (args.review_id, seal))
     return receipt
 
 
-def review_command(state, args):
+def review_command(state, args, *, mode):
     if not re.fullmatch("[0-9a-f]{32}", args.review_id):
         raise ReviewError(_UNKNOWN)
+    if args.action == "approve" and mode == "manual_cli":
+        _confirm_in_terminal(state, args)
     with _transaction(state) as (db, seed):
         proposal, context = _load(db, seed, args.review_id)
         if args.action == "cleanup":
             meta = proposal.preview["retention"]
-            retention = Retention(meta["created_at"], meta["expires_at"], meta["protected"])
+            retention = Retention.from_metadata(meta)
             due = retention.cleanup_due(utc_now().isoformat(), task_finished_at=args.task_finished_at)
             if due and args.apply:
                 db.execute("DELETE FROM reviews WHERE review_id=?", (args.review_id,))
+                # Retain no content or receipt, only the retired review ID.
+                db.execute("INSERT OR REPLACE INTO consumed VALUES (?, X'')", (args.review_id,))
             return dict(review_id=args.review_id, protected=retention.protected,
+                        task_sha256=retention.task_sha256, task_unknown=retention.task_unknown,
                         cleanup_due=due, removed=due and args.apply)
         if args.action == "export":
             if context is None:
