@@ -139,6 +139,8 @@ T4 與 T5 可用 `mah route --task delegate_implement --mode worktree` 檢查具
 
 主控與一位 Worker 各改自己負責的檔案。mah 在本機確定性整合，不呼叫模型，通過安全閘門和獨立驗收後出一份報告。使用者對這份報告明確說「採納並套用」才寫回。
 
+已派工的共同開發要換對話時，依 [主控交接（開發中）](references/handoff.md) 查帳、交接和接手。不得為恢復進度而重派。
+
 ## 輕量主控
 
 只有自然觸發 T1、T2 或 T5 時，才直接讀取 `%LOCALAPPDATA%\zMAHarness\harness.local.toml` 的

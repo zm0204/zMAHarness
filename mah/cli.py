@@ -82,6 +82,8 @@ def parser():
         decide.add_argument("--task-id", required=True)
         decide.add_argument("--decision-ref", required=True, help="指向這次使用者決定的識別碼，例如 final:20261220-1")
         decide.add_argument("--reason", required=True)
+    from .joint_handoff import add_commands
+    add_commands(joint)
     delegate = groups.add_parser("delegate", help="準備委派實作").add_subparsers(dest="action", required=True)
     prepare = delegate.add_parser("prepare", help="建立純目錄快照及派工卡輸入檔")
     prepare.add_argument("--repo", type=Path, required=True)
@@ -549,6 +551,13 @@ def _json_file(path, kind):
 
 
 def joint_command(manager, config, args):
+    from .joint_handoff import command
+
+    return command(manager, config.database.parent / "joint", args,
+                   lambda: _joint_action(manager, config, args))
+
+
+def _joint_action(manager, config, args):
     from . import joint_service as js
 
     storage = config.database.parent / "joint"
@@ -666,15 +675,19 @@ def main(argv=None):
         if args.group == 'delivery' or (run is not None and run['template'] == 'delegate-implement'
                 and args.group in {'collect', 'verify', 'accept', 'reject', 'reject-result', 'resolve'}):
             from .delivery_service import DeliveryService
-            report, code = DeliveryService(manager).command(args)
+            from .joint_handoff import guard_direct
+            with guard_direct(manager, args):
+                report, code = DeliveryService(manager).command(args)
             output(report)
             return code
         # resolve gives a result recovered in this call priority over --mark-failed, and both the scan
         # below and collect_saved can recover one, so remember the state the Run had before either.
         before = ledger.get_run(args.run_id) if args.group == "resolve" else None
-        manager.scan()
         if args.group == "dispatch":
-            run = dispatch_run(manager, config, args)
+            from .joint_handoff import guard_direct
+            with guard_direct(manager, args):
+                manager.scan()
+                run = dispatch_run(manager, config, args)
             if args.template == DELEGATE_TEMPLATE and run["state"] == "FAILED" and run["state_reason"] == "timeout":
                 print("Worker 逾時，程序已全部結束；沒有交付，這次核准已用掉。", file=sys.stderr)
             if args.template != DELEGATE_TEMPLATE:
@@ -686,6 +699,7 @@ def main(argv=None):
                     pass
             output(run)
             return run_exit_code(run)
+        manager.scan()
         if args.group == "status":
             output(manager.status(args.run_id))
         elif args.group == "resolve":
