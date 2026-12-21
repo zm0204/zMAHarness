@@ -106,7 +106,7 @@ class JointServiceTests(unittest.TestCase):
         self.assertEqual(joint_service.status(self.manager, self.storage, tid)["next"], "await_user_decision")
 
         applied = joint_service.apply(self.manager, self.storage, tid, decision_ref="final:accept-apply",
-                                      reason="作者確認採納並套用")
+                                      reason="作者確認採納並套用", report_sha256=report["report_sha256"])
         self.assertEqual(applied["phase"], "applied")
         self.assertEqual((self.repo / "src/api.py").read_bytes(), b"api = 2\n")
         self.assertEqual((self.repo / "ui.py").read_bytes(), b"ui = 2\n")
@@ -114,7 +114,8 @@ class JointServiceTests(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
         self.assertEqual(joint_service.status(self.manager, self.storage, tid)["next"], "done")
         with self.assertRaises((LedgerError, joint_report.ReportError)):
-            joint_service.apply(self.manager, self.storage, tid, decision_ref="final:again", reason="重送")
+            joint_service.apply(self.manager, self.storage, tid, decision_ref="final:again", reason="重送",
+                                report_sha256=report["report_sha256"])
 
     def test_integration_is_a_real_deterministic_run_not_a_model(self):
         prepared = self.prepare()
@@ -234,7 +235,7 @@ class JointCliTests(unittest.TestCase):
         self.assertEqual((self.repo / "ui.py").read_bytes(), b"ui = 1\n")
         self.assertEqual(self.mah("joint", "status", "--task-id", "cli-task")["next"], "await_user_decision")
         applied = self.mah("joint", "apply", "--task-id", "cli-task", "--decision-ref", "final:cli-1",
-                           "--reason", "作者確認採納並套用")
+                           "--reason", "作者確認採納並套用", "--report-sha256", report["report_sha256"])
         self.assertEqual(applied["phase"], "applied")
         self.assertEqual((self.repo / "ui.py").read_bytes(), b"ui = 2\n")
         self.assertEqual((self.repo / "src/api.py").read_bytes(), b"api = 2\n")

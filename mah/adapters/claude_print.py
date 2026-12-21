@@ -1,4 +1,5 @@
 """Claude Code print-mode Worker profiles."""
+from math import isfinite
 import ntpath
 import os
 from pathlib import Path
@@ -447,6 +448,24 @@ class ClaudeWriteAudit:
         denials = (self.final or {}).get("permission_denials")
         return dict(boundary_attempts=self.boundary_attempts, permission_denials=len(denials) if isinstance(denials, list)
                     else 0, tool_errors=self.tool_errors)
+
+    def metrics(self):
+        """Only numeric CLI result metadata. Never parse the Worker's text or structured output for billing."""
+        final = self.final or {}
+        usage = final.get("usage")
+        metrics = {}
+        if isinstance(usage, dict):
+            total = _count(usage.get("total_tokens"))
+            if "total_tokens" not in usage and {"input_tokens", "output_tokens"} <= usage.keys():
+                counts = [_count(usage[key]) for key in TOKEN_FIELDS if key in usage]
+                if None not in counts:
+                    total = sum(counts)
+            if total is not None:
+                metrics["total_tokens"] = total
+        cost = final.get("total_cost_usd")
+        if _count(cost) is not None or (type(cost) is float and isfinite(cost) and cost >= 0):
+            metrics["cost_usd"] = cost
+        return metrics
 
     def result_bytes(self):
         if not self.final or self.final.get("subtype") != "success" or self.final.get("is_error") is not False:

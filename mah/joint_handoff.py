@@ -11,7 +11,7 @@ import os
 from .controller_handoff import ControllerLease, project_handoffs, validate_controller_lease
 from .db import connect_read_only, transaction
 from .handoff_packet import HandoffError, build_handoff_packet, identifier, require, verify_handoff_packet
-from .ledger import IDENTIFIER, LedgerError, valid_id
+from .ledger import IDENTIFIER, LedgerError, timestamp, valid_id
 
 
 def add_commands(joint):
@@ -219,15 +219,27 @@ def _command(manager, storage, args, invoke):
 
                     status = invoke()
                     joint = joint_service._scope(manager, status["card_id"])["joint_task"]
+                    if result["next"] != "accept":
+                        status.pop("next_instruction", None)
+                    elif status.get("next_instruction"):
+                        status["next_instruction"] += " 兩步都要帶 --controller 與當前 --lease。"
                     return status | dict(next=result["next"], controller_files=joint["controller"]["write_scope"],
                                          shared_files=joint["shared"])
-                if result["next"] == "await_user_decision" and action == "report":
-                    from . import joint_service
+                if result["next"] == "await_user_decision":
+                    integration = result["integration"]
+                    pinned = integration["report_sha256"]
+                    require(pinned and timestamp(manager.ledger.clock()) < integration["acceptance_expires_at"],
+                            "Acceptance expired. Check joint takeover")
+                    if action == "report":
+                        from . import joint_service
 
-                    require(not args.summary_file, "Cannot replace the pending report")
-                    built = joint_service._report(manager, joint_service._load(storage, tid))
-                    return dict(report_sha256=built["report_sha256"], blockers=built["receipt"]["blockers"],
-                                text=built["text"])
+                        require(not args.summary_file, "Cannot replace the pending report")
+                        built = joint_service._report(manager, joint_service._load(storage, tid))
+                        require(built["report_sha256"] == pinned, "Pending report changed")
+                        return dict(report_sha256=pinned, blockers=built["receipt"]["blockers"], text=built["text"])
+                    if action == "apply":
+                        require(getattr(args, "report_sha256", None) == pinned,
+                                "請用 --report-sha256 指定使用者看過的最新報告")
                 allowed = {"await_user_decision": {"apply", "reject"}, "recover_apply": {"recover"},
                            "accept_worker": {"accept-worker"}, "integrate": {"integrate"},
                            "accept": {"accept"}, "report": {"report"}}

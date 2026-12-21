@@ -99,7 +99,7 @@ class JointHandoffTests(unittest.TestCase):
 
     def test_interrupted_writeback_only_allows_recovery(self):
         f = self.fixture
-        f.run_to_report(self.prepared)
+        _, report = f.run_to_report(self.prepared)
         install = safe_apply._install
 
         def interrupt(*args):
@@ -109,7 +109,8 @@ class JointHandoffTests(unittest.TestCase):
         with patch.object(safe_apply, "_install", side_effect=interrupt), \
                 patch.object(safe_apply, "_rollback", side_effect=KeyboardInterrupt), \
                 self.assertRaises(KeyboardInterrupt):
-            joint.apply(*self.args, decision_ref="final:once", reason="作者確認採納並套用")
+            joint.apply(*self.args, report_sha256=report["report_sha256"],
+                        decision_ref="final:once", reason="作者確認採納並套用")
         lease = self.transfer()
         result = self.read()
         self.assertEqual((result["next"], result["safe_apply"]), ("recover_apply", "applying"))

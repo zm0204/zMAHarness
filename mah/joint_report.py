@@ -153,10 +153,13 @@ def _metrics(row):
 
 
 def _summary(row):
-    _fields(row, "goal", "controller", "worker", "risks", "objections", "unknowns", optional=_METRICS)
+    _fields(row, "goal", "controller", "worker", "risks", "objections", "unknowns", optional=(*_METRICS, "integration"))
     _require(_text(row["goal"]) and all(row[k] is None or _strings(row[k])
              for k in ("risks", "objections", "unknowns")), "無效的共同任務摘要")
     result = row | _metrics(row)
+    if "integration" in row:
+        _fields(row["integration"], optional=_METRICS)
+        result["integration"] = _metrics(row["integration"])
     for role in ("controller", "worker"):
         part = row[role]
         _fields(part, "goal", "changes", "self_tests", optional=_METRICS)
@@ -202,6 +205,13 @@ def _check_gate(gate, subject_sha256):
             or sorted(override["finding_ids"]) != sorted(ids)):
         return ["覆寫未涵蓋本次全部高風險與嚴重發現"]
     return []
+
+
+def project_tests(tests):
+    """Only project checked verification receipts, without paths or log contents."""
+    return [dict(test_id=t["test_id"], spec_sha256=test_spec_sha256(t),
+                 status="passed" if t["exit_code"] == 0 else "failed", exit_code=t["exit_code"],
+                 stdout_sha256=t["stdout_sha256"], stderr_sha256=t["stderr_sha256"]) for t in tests]
 
 
 def _check_acceptance(evidence, plan, subject, gate, when):
@@ -268,6 +278,8 @@ def _render(r, gate_issues):
         tests = [t["test_id"] + " " + _RESULTS[t["status"]] for t in part["self_tests"]]
         lines.extend(["開發自測（不列入驗收）　" + ("、".join(tests) or "無紀錄"), _usage(part)])
 
+    if "integration" in summary:
+        lines.extend(["", "【本機整合】", _usage(summary["integration"])])
     lines.extend(["", "【安全閘門】"])
     if gate is None:
         lines.append("未知")
@@ -304,6 +316,8 @@ def _render(r, gate_issues):
     for key, label in (("risks", "未解風險"), ("objections", "異議"), ("unknowns", "未知項目")):
         items = summary[key]
         lines.append(label + "　" + ("未知" if items is None else "、".join(items) or "無"))
+    if "integration" in summary:
+        lines.append("整體時間從 Worker 啟動算到本機整合交付，包含中間等待。")
     lines.extend(["整體" + _usage(summary), "", "派工卡、Grant 與閘門覆寫均不授予套用權限。"])
     choices = list(ACTIONS.values())
     lines.append("使用者最終決定　" + "／".join(choices[1:] if r["blockers"] else choices))

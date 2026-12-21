@@ -9,7 +9,7 @@ from contextlib import closing
 import base64
 import binascii
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -29,6 +29,7 @@ COMMON = {'schema_version', 'receipt_sha256'}
 RESTART = {'previous_check_id', 'interrupted_launch_sha256'}
 DECISION_APPLY = {'expires_at'}
 DECISION_REPORT = {'report_sha256', 'acceptance_sha256'}
+JOINT_ACCEPTANCE_MINUTES = 30
 FIELDS = {
     'sealed': {'patch_sha256', 'source_manifest_sha256', 'base_manifest_sha256',
                'candidate_manifest_sha256', 'source_head', 'base_tree', 'candidate_tree',
@@ -56,6 +57,16 @@ ACTORS = {'sealed': {'mah'}, 'check_started': {'mah'}, 'check_finished': {'mah'}
 def _require(condition, reason):
     if not condition:
         raise LedgerError(20, reason)
+
+
+def joint_expiry(verified_at):
+    return timestamp(datetime.fromisoformat(verified_at) + timedelta(minutes=JOINT_ACCEPTANCE_MINUTES))
+
+
+def _latest_joint_report(db, run_id):
+    row = db.execute("SELECT detail_json FROM run_events WHERE run_id=? AND to_state='JOINT_REPORTED' "
+                     "ORDER BY id DESC LIMIT 1", (run_id,)).fetchone()
+    return json.loads(row[0]) if row else None
 
 
 def _text(value):
@@ -86,6 +97,8 @@ def _typed_payload(kind, actor, payload):
     required = COMMON | FIELDS[kind]
     if kind == 'check_started' and isinstance(payload, dict) and RESTART & payload.keys():
         required |= RESTART
+    if kind == 'verified' and isinstance(payload, dict) and 'previous_verification_sha256' in payload:
+        required |= {'previous_verification_sha256'}
     if kind == 'decision' and isinstance(payload, dict) and payload.get('decision') == 'accept_and_apply':
         required |= DECISION_APPLY
         if DECISION_REPORT & payload.keys():
@@ -348,6 +361,31 @@ class DeliveryLedger:
             _require(row is not None, 'Delivery does not exist')
             return dict(row) | project(_events(db, delivery_id))
 
+    def latest_joint_report(self, run_id):
+        with closing(connect(self.database)) as db:
+            return _latest_joint_report(db, run_id)
+
+    def record_joint_report(self, view, report):
+        """Pin the presented revision in the same database that consumes the decision."""
+        with transaction(self.database) as db:
+            history = _events(db, view['delivery_id'])
+            latest = history[-1]
+            now = timestamp(self.ledger.clock())
+            receipt = report['receipt']
+            acceptance = receipt['acceptance']
+            _require(latest['seq'] == view['seq'] and latest['kind'] == 'verified'
+                     and latest['payload']['verification_receipt_sha256'] == acceptance['verification_receipt_sha256']
+                     and latest['payload']['verified_at'] == acceptance['verified_at']
+                     and now < joint_expiry(latest['payload']['verified_at']) == acceptance['expires_at'],
+                     'Joint verification changed or expired before publication')
+            previous = _latest_joint_report(db, view['run_id'])
+            pin = {key: receipt[key] for key in ('acceptance_sha256', 'subject_sha256', 'plan_sha256', 'gate_sha256')}
+            pin.update(report_sha256=report['report_sha256'],
+                       verification_receipt_sha256=latest['payload']['verification_receipt_sha256'])
+            if previous and previous['report_sha256'] == report['report_sha256']:
+                return
+            event(db, view['run_id'], now, 'SUCCEEDED', 'JOINT_REPORTED', pin)
+
     @staticmethod
     def _replay(db, delivery_id, operation_id, kind, actor, payload):
         row = db.execute('SELECT * FROM delivery_events WHERE operation_id=?', (operation_id,)).fetchone()
@@ -451,7 +489,7 @@ class DeliveryLedger:
                     self.ledger._transition(db, run, 'FAILED', reason=reason, evidence=evidence)
                 elif run['state'] == 'COLLECTING':
                     self.ledger._transition(db, run, 'DELIVERED', reason='delivery_gate_complete', evidence=evidence)
-            elif kind == 'verified':
+            elif kind == 'verified' and not view['verified']:
                 self.ledger._transition(db, run, 'SUCCEEDED', reason='delivery_verified', evidence=evidence)
             elif kind in {'invalidated', 'discarded'} and run['state'] in {'COLLECTING', 'DELIVERED'}:
                 self.ledger._transition(db, run, 'FAILED', reason=payload['reason'], evidence=evidence)
@@ -479,7 +517,8 @@ class DeliveryLedger:
                  'Invalidated/discarded deliveries cannot be revived')
         if kind == 'decision':
             _require(run['acceptance_status'] == 'PENDING', 'A decision is already final')
-            grant = db.execute('SELECT card_id FROM grants WHERE grant_id=?', (run['grant_id'],)).fetchone()
+            grant = db.execute('SELECT card_id, dispatch_scope_json FROM grants WHERE grant_id=?',
+                               (run['grant_id'],)).fetchone()
             _require(p['decision_ref'] not in {run['grant_id'], grant['card_id'], sealed['card_sha256']},
                      'Card approval cannot be reused as a final decision')
             if p['decision'] in {'accept', 'accept_and_apply'}:
@@ -489,10 +528,34 @@ class DeliveryLedger:
                 if p['decision'] == 'accept_and_apply':
                     _require(now is not None and datetime.fromisoformat(now) < datetime.fromisoformat(p['expires_at']),
                              'Decision or verification has expired')
+                    scope = json.loads(grant['dispatch_scope_json'] or '{}').get('delivery_scope', {})
+                    if 'joint_card_id' in scope.get('joint_task', {}):
+                        pin = _latest_joint_report(db, run['run_id'])
+                        _require(pin and all(p.get(k) == pin[k] for k in (*DECISION_REPORT, 'verification_receipt_sha256'))
+                                 and p['expires_at'] == joint_expiry(verified['verified_at']),
+                                 'Latest joint report and verification required')
             else:
                 _require(p['verification_receipt_sha256'] is None, 'Rejection must not claim a verification receipt')
             return
-        _require(run['state'] in {'COLLECTING', 'DELIVERED'}, 'Run no longer permits delivery work')
+        renewal = kind == 'verified' and 'previous_verification_sha256' in p
+        if renewal:
+            grant = db.execute('SELECT dispatch_scope_json FROM grants WHERE grant_id=?', (run['grant_id'],)).fetchone()
+            scope = json.loads(grant[0])['delivery_scope']
+            previous = history[-1]['payload']
+            joint = scope.get('joint_task', {})
+            _require(joint.get('integrated') is True and 'joint_card_id' in joint and scope['acceptance_plan']
+                     and run['state'] == 'SUCCEEDED' and run['acceptance_status'] == 'PENDING'
+                     and history[-1]['kind'] == 'verified' and view['accepted'] == 'pending'
+                     and previous['verification_receipt_sha256'] == p['previous_verification_sha256']
+                     and joint_expiry(previous['verified_at']) <= p['verified_at'] <= now
+                     and all(p[k] == previous[k] for k in ('actual_tree', 'actual_manifest_sha256', 'apply_sha256'))
+                     and p['actual_tree'] == sealed['candidate_tree']
+                     and p['actual_manifest_sha256'] == sealed['candidate_manifest_sha256']
+                     and all(e['payload']['review_sha256'] != p['review_sha256']
+                             for e in history if e['kind'] == 'verified'),
+                     'Renewal requires expired pending joint verification of the same candidate')
+        else:
+            _require(run['state'] in {'COLLECTING', 'DELIVERED'}, 'Run no longer permits delivery work')
         if kind == 'discarded':
             return
         started = next((e for e in reversed(history) if e['kind'] == 'check_started'), None)
@@ -522,7 +585,7 @@ class DeliveryLedger:
                 grant = db.execute('SELECT card_id FROM grants WHERE grant_id=?', (run['grant_id'],)).fetchone()
                 _require(p['decision_ref'] not in {run['grant_id'], grant['card_id'], sealed['card_sha256']}, 'Card approval cannot be reused')
             else:
-                _require(run['state'] == 'DELIVERED' and view['gate'] == 'ready'
+                _require((run['state'] == 'DELIVERED' or renewal) and view['gate'] == 'ready'
                          and p['override_seq'] == view['override_seq'], 'Verification must bind the effective latest gate')
         if 'policy_sha256' in p:
             _require(p['policy_sha256'] == sealed['policy_sha256'], 'Bound policy cannot change')

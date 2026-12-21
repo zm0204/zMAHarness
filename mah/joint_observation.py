@@ -6,9 +6,10 @@ from hashlib import sha256
 import json
 
 from . import collaboration, delegate_workspace as dw, delivery_artifact as artifact
-from . import joint_service, safe_apply
+from . import joint_report, joint_service, safe_apply
 from .controller_handoff import reconcile_takeover
 from .db import connect_read_only
+from .delivery_ledger import joint_expiry
 from .delivery_service import DeliveryService, checked_snapshot
 from .handoff_packet import (EVIDENCE, METRICS, OBSERVATION, RUN_STATES, digest, require,
                              verify_handoff_packet)
@@ -69,11 +70,20 @@ def _delivery(service, view):
     require(check and check["check_id"] == view["check_id"] and check["checker_exited"] is True
             and check["receipt_sha256"] == sealed.receipt_sha256, "Incomplete delivery check")
     service.journal._check_evidence(sealed, check)
-    verified, tests = None, None
-    if view["verified"]:
-        event = next((e for e in reversed(events) if e["kind"] == "verified"), None)
-        require(event and event["actor"] == "controller", "Missing controller verification")
+    verifications = []
+    for event in events:
+        if event["kind"] != "verified":
+            continue
+        require(event["actor"] == "controller", "Missing controller verification")
         verified = event["payload"]
+        if verifications:
+            previous = verifications[-1][0]
+            require(verified.get("previous_verification_sha256") == previous["verification_receipt_sha256"]
+                    and joint_expiry(previous["verified_at"]) <= verified["verified_at"]
+                    and all(verified[k] == previous[k] for k in ("actual_tree", "actual_manifest_sha256", "apply_sha256")),
+                    "Broken joint acceptance history")
+        else:
+            require("previous_verification_sha256" not in verified, "Missing initial acceptance")
         folder = service.manager.root / view["run_id"] / "verification" / verified["review_sha256"]
         document = safe_apply._document(folder, "verification.receipt.json", verified["verification_receipt_sha256"])
         evidence = document["evidence"]
@@ -83,9 +93,9 @@ def _delivery(service, view):
                 and dw._digest(evidence) == verified["review_sha256"]
                 and dw._digest(evidence["tests"]) == verified["tests_sha256"],
                 "Verification evidence mismatch")
-        tests = [{k: t[k] for k in ("test_id", "exit_code", "stdout_sha256", "stderr_sha256")} | {"status": "passed"}
-                 for t in evidence["tests"]]
-    return receipt, verified, tests
+        verifications.append((verified, evidence["tests"]))
+    require(bool(verifications) == view["verified"], "Missing verification receipt")
+    return receipt, check, verifications
 
 
 def _worker(manager, record, joint, scope):
@@ -118,19 +128,58 @@ def _worker(manager, record, joint, scope):
     service = DeliveryService(manager)
     view = service.result(record.worker_run_id)["delivery"]
     if view:
-        receipt, verified, _ = _delivery(service, view)
+        receipt, _, verifications = _delivery(service, view)
         require(receipt["execution_binding"] == asdict(binding) and view["gate"] == "ready"
                 and view["validity"] == "valid" and view["accepted"] != "rejected",
                 "Worker delivery changed")
         proof["receipt_sha256"] = view["receipt_sha256"]
         worker.update(delivery_id=view["delivery_id"], delivery="ready")
-        if verified:
+        if verifications:
+            verified = verifications[-1][0]
             # accept_worker records the controller's confirmed review and the
             # verifier's separate receipt. Neither is the user's final decision.
             proof.update(verification_sha256=verified["verification_receipt_sha256"],
                          decision_sha256=verified["review_sha256"])
             worker["delivery"] = "accepted"
     return worker
+
+
+def _acceptance(service, state, record, scope, view, receipt, check, verifications, worker):
+    """Keep the packet's first test proof fixed. Only the latest verification can authorize apply."""
+    pin = service.journal.latest_joint_report(view["run_id"])
+    if not verifications:
+        require(not pin and not state.get("report_sha256"), "Report without verified acceptance")
+        return
+    worker["evidence"]["tests_sha256"] = verifications[0][0]["tests_sha256"]
+    worker["tests"] = "Integrated candidate passed independent acceptance"
+    latest, latest_tests = verifications[-1]
+    _, evidence = joint_service._report_evidence(record, scope, view, receipt, check, latest, latest_tests)
+    cached = state.get("acceptance_tests")
+    if not state.get("report_sha256"):
+        require(not pin or pin["verification_receipt_sha256"] != latest["verification_receipt_sha256"],
+                "Missing pinned report")
+        # A verification may have committed just before service.json was saved.
+        require(cached is None or any(cached == joint_service._test_results(joint_report.project_tests(tests))
+                                     for _, tests in verifications), "Inconsistent acceptance results")
+        return
+    require(digest(state["report_sha256"]) and pin and pin["report_sha256"] == state["report_sha256"],
+            "Report is not pinned by the ledger")
+    # An interrupted renewal can leave a prior report in the cache. Validate its
+    # binding to that historical receipt, without making it current again.
+    bound = next((pair for pair in verifications
+                  if pair[0]["verification_receipt_sha256"] == pin["verification_receipt_sha256"]), None)
+    require(bound, "Report has no matching verification")
+    verified, tests = bound
+    if verified != latest:
+        _, evidence = joint_service._report_evidence(record, scope, view, receipt, check, verified, tests)
+    acceptance = evidence["acceptance"]
+    require(cached == joint_service._test_results(acceptance["tests"])
+            and state.get("report_expires_at") == acceptance["expires_at"]
+            and state.get("report_acceptance_sha256") == pin["acceptance_sha256"],
+            "Incomplete or inconsistent acceptance results")
+    report = joint_service._report(service.manager, state)["receipt"]
+    require(all(report[k] == pin[k] == value for k, value in joint_service._evidence_pins(evidence).items()),
+            "Report does not match verified integration")
 
 
 def _integration(manager, state, record, status, worker):
@@ -153,7 +202,9 @@ def _integration(manager, state, record, status, worker):
     content = json.loads(card["content_json"])
     scope = content["delivery_scope"]
     joint = scope["joint_task"]
+    approved = joint_service._scope(manager, record.card_id)["joint_task"]
     require(joint["integrated"] is True and joint["task_id"] == record.task_id
+            and scope["acceptance_plan"] and scope["acceptance_plan"] == approved["integration_acceptance_plan"]
             and joint["joint_card_id"] == record.card_id and joint["joint_card_sha256"] == record.card_sha256
             and joint["joint_grant_id"] == record.grant_id and joint["baseline"] == record.baseline
             and scope["snapshot"]["run_id"] == rid and content["allowed_targets"] == [joint_service.INTEGRATOR],
@@ -176,22 +227,12 @@ def _integration(manager, state, record, status, worker):
         _exit(manager, card["content_sha256"], manager.status(rid), scope)
         status["integration"]["collectible"] = True
     if view and view["validity"] == "valid" and view["gate"] == "ready":
-        receipt, verified, tests = _delivery(service, view)
+        receipt, check, verifications = _delivery(service, view)
         require(receipt["card_sha256"] == card["content_sha256"] and receipt["grant_id"] == run["grant_id"]
                 and worker["delivery"] == "accepted", "Unbound integration delivery")
         worker["delivery"] = "integrated"
         worker["evidence"]["apply_sha256"] = view["receipt_sha256"]
-        if verified:
-            require(tests == state.get("acceptance_tests"), "Incomplete or inconsistent acceptance results")
-            worker["evidence"]["tests_sha256"] = verified["tests_sha256"]
-            worker["tests"] = "Integrated candidate passed independent acceptance"
-        if state.get("report_sha256"):
-            require(digest(state["report_sha256"]), "Invalid report identifier")
-            report = joint_service._report(manager, state)["receipt"]
-            require(verified and report["subject"]["candidate_sha256"] == joint["integrated_review_sha256"]
-                    and report["acceptance"]["verification_receipt_sha256"] == verified["verification_receipt_sha256"]
-                    and report["acceptance_sha256"] == state["report_acceptance_sha256"],
-                    "Report does not match verified integration")
+        _acceptance(service, state, record, scope, view, receipt, check, verifications, worker)
 
 
 def observe(manager, storage, task_id, saved):
@@ -242,10 +283,14 @@ def plan(manager, obs, raw, head, presented, intent):
                     grants=[obs.grant | dict(observed_at=obs.observed_at)],
                     workers=[worker | dict(observed_at=obs.observed_at,
                                            integrity="consistent" if trusted else "unconfirmed")])
-    result = reconcile_takeover(raw, snapshot, current=head, presented=presented,
-                                now=int(manager.ledger.clock().timestamp()), intent=intent)
-    action = result.action
     integration = obs.status["integration"]
+    local_review = (trusted and integration and integration["verified"] and integration["gate"] == "ready"
+                    and integration["accepted"] == "pending" and obs.worker["delivery"] == "integrated"
+                    and obs.status["next"] in ("accept", "report", "await_user_decision"))
+    result = reconcile_takeover(raw, snapshot, current=head, presented=presented,
+                                now=int(manager.ledger.clock().timestamp()), intent=intent,
+                                local_review_run_id=obs.record.worker_run_id if local_review else None)
+    action = result.action
     if action in ("collect", "verify"):
         step = "accept_worker"
     elif action == "integrate":
@@ -273,9 +318,10 @@ def plan(manager, obs, raw, head, presented, intent):
     if obs.status["next"] in ("done", "rejected"):
         step = obs.status["next"]
     if integration:
-        integration = {k: integration[k] for k in ("run_id", "state", "gate", "verified", "accepted", "report_sha256")}
+        integration = {k: integration[k] for k in ("run_id", "state", "gate", "verified", "accepted",
+                                                   "acceptance_expires_at", "acceptance_expired", "report_sha256")}
     return dict(next=step, action=action, reasons=list(result.reasons), events=obs.events,
                 packet=packet, worker=obs.worker, grant=obs.grant, safe_apply=obs.phase,
-                metrics_note="用時、用量與費用未知",
+                metrics_note="用時、用量與費用詳見報告，缺少可信紀錄的項目為未知",
                 integration=integration, controller_state=joint["controller_state"],
                 requires_user_approval=result.requires_user_approval, redispatch_requires_user_approval=True)

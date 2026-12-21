@@ -137,9 +137,11 @@ class JointClaudeTests(unittest.TestCase):
         step("accept")
         self.assertEqual(joint.accept(*self.args)[0]["status"], "passed")
         step("report")
-        self.assertEqual(joint.report(*self.args)["receipt"]["blockers"], [])
+        report = joint.report(*self.args)
+        self.assertEqual(report["receipt"]["blockers"], [])
         step("await_user_decision")
-        joint.apply(*self.args, decision_ref="final:accepted", reason="採納並套用")
+        joint.apply(*self.args, decision_ref="final:accepted", reason="採納並套用",
+                    report_sha256=report["report_sha256"])
         step("done")
         self.assertEqual(len(self.fixture.launches), 1)
 
@@ -176,9 +178,11 @@ class JointClaudeTests(unittest.TestCase):
         step("accept")
         self.assertEqual(command("accept")["tests"][0]["status"], "passed")
         step("report")
-        self.assertEqual(command("report")["blockers"], [])
+        report = command("report")
+        self.assertEqual(report["blockers"], [])
         step("await_user_decision")
-        command("apply", "--decision-ref", "final:accepted", "--reason", "採納並套用")
+        command("apply", "--decision-ref", "final:accepted", "--reason", "採納並套用",
+                "--report-sha256", report["report_sha256"])
         step("done")
         self.assertEqual(len(self.fixture.launches), 1)
 
