@@ -926,18 +926,29 @@ def _read_run_and_delivery(manager, run_id):
     return status, delivery
 
 
-def _read_worker_result(manager, worker_run):
-    if worker_run["completion_evidence"] != "verified":
+def _read_worker_result(manager, worker_run, *, worker_sealed=None, delivery_receipt=None, has_delivery=False):
+    if has_delivery and (worker_sealed is None or delivery_receipt is None):
+        return None, "Worker sealed delivery is not verified"
+    if worker_sealed is None and worker_run["completion_evidence"] != "verified":
         return None, "Worker completion evidence is missing or invalid"
     if worker_run.get("exit_code") not in (None, 0):
         return None, "Worker exited with nonzero status"
     run_dir = manager._directory(worker_run["run_id"])
+    evidence_dir = worker_sealed.path / "evidence" if worker_sealed is not None else run_dir
+    if worker_sealed is not None and (
+        delivery_receipt.get("run_id") != worker_run["run_id"]
+        or delivery_receipt.get("task_sha256") != worker_run["task_sha256"]
+    ):
+        return None, "Worker sealed delivery receipt does not match bound run"
     try:
-        raw = dw._read(run_dir, "result.json", 2 * 1024 * 1024, check_streams=True)
+        raw = dw._read(evidence_dir, "result.json", 2 * 1024 * 1024, check_streams=True)
     except (LedgerError, OSError) as exc:
         return None, f"Worker result artifact cannot be read safely: {exc}"
     if raw is None:
         return None, "Worker result artifact cannot be read"
+    result_hash = sha256(raw).hexdigest()
+    if worker_sealed is not None and result_hash != delivery_receipt.get("result_sha256"):
+        return None, "Worker sealed result digest does not match delivery receipt"
     document = _result_document(raw, worker_run, manager.max_summary_chars)
     if document is None:
         return None, "Worker result does not match schema"
@@ -947,22 +958,48 @@ def _read_worker_result(manager, worker_run):
     if payload.get("commands_run") != [] or not isinstance(payload.get("changed_files"), list):
         return None, "Worker result violates restricted edit contract"
     if worker_run.get("template") == DELEGATE_TEMPLATE:
-        result_hash = sha256(raw).hexdigest()
         try:
-            capture_raw = dw._read(run_dir, "capture.json", 2 * 1024 * 1024, check_streams=True)
-            receipt_raw = dw._read(run_dir, "process.receipt.json", 2 * 1024 * 1024, check_streams=True)
-            if capture_raw is None or receipt_raw is None:
+            invocation_raw = dw._read(evidence_dir, "invocation.json", 2 * 1024 * 1024, check_streams=True)
+            capture_raw = dw._read(evidence_dir, "capture.json", 2 * 1024 * 1024, check_streams=True)
+            receipt_raw = dw._read(evidence_dir, "process.receipt.json", 2 * 1024 * 1024, check_streams=True)
+            done_raw = dw._read(evidence_dir, "DONE", 2 * 1024 * 1024, check_streams=True)
+            if None in (invocation_raw, capture_raw, receipt_raw, done_raw):
                 return None, "Worker delegate execution evidence is missing"
+            invocation = json.loads(invocation_raw)
             capture = json.loads(capture_raw)
             process_receipt = json.loads(receipt_raw)
+            done = json.loads(done_raw)
         except (LedgerError, OSError, ValueError):
             return None, "Worker delegate execution evidence is unreadable or malformed"
+        invocation_hash = sha256(invocation_raw).hexdigest()
+        capture_hash = sha256(capture_raw).hexdigest()
+        process_hash = sha256(receipt_raw).hexdigest()
+        done_hash = sha256(done_raw).hexdigest()
+        if worker_sealed is not None and (
+            invocation_hash != delivery_receipt.get("invocation_sha256")
+            or capture_hash != delivery_receipt.get("capture_sha256")
+            or process_hash != delivery_receipt.get("process_sha256")
+            or done_hash != delivery_receipt.get("done_sha256")
+        ):
+            return None, "Worker sealed execution evidence does not match delivery receipt"
+        cwd_ok = False
+        if isinstance(invocation, dict) and isinstance(invocation.get("cwd"), str) and invocation["cwd"].strip():
+            try:
+                cwd_ok = path_identity(invocation["cwd"]) == worker_run["workspace_path"]
+            except (OSError, TypeError, ValueError):
+                cwd_ok = False
+        invocation_ok = (
+            isinstance(invocation, dict)
+            and invocation.get("run_id") == worker_run["run_id"]
+            and invocation.get("task_sha256") == worker_run["task_sha256"]
+            and cwd_ok
+        )
         capture_ok = (
             isinstance(capture, dict)
             and capture.get("run_id") == worker_run["run_id"]
             and capture.get("task_sha256") == worker_run["task_sha256"]
             and capture.get("result_sha256") == result_hash
-            and valid_id(SHA256, capture.get("invocation_sha256"))
+            and capture.get("invocation_sha256") == invocation_hash
             and capture.get("exit_code") == 0
             and capture.get("termination") == "exited"
             and capture.get("capture_complete") is True
@@ -975,16 +1012,56 @@ def _read_worker_result(manager, worker_run):
             isinstance(process_receipt, dict)
             and process_receipt.get("run_id") == worker_run["run_id"]
             and process_receipt.get("task_sha256") == worker_run["task_sha256"]
-            and process_receipt.get("invocation_sha256") == capture.get("invocation_sha256")
+            and process_receipt.get("invocation_sha256") == invocation_hash
             and process_receipt.get("tree_empty") is True
             and process_receipt.get("capture_complete") is True
-            and process_receipt.get("capture_sha256") == sha256(capture_raw).hexdigest()
+            and process_receipt.get("capture_sha256") == capture_hash
         )
-        if not (capture_ok and receipt_ok):
+        require_done_chain = (
+            worker_sealed is not None
+            or worker_run["adapter"] != "fake"
+            or worker_run.get("state_reason") != "verified_done"
+            or (isinstance(done, dict) and ("capture_sha256" in done or "invocation_sha256" in done))
+            or (isinstance(invocation, dict) and (
+                "workspace_format" in invocation or "authorization_sha256" in invocation
+            ))
+        )
+        done_ok = (
+            isinstance(done, dict)
+            and done.get("run_id") == worker_run["run_id"]
+            and done.get("result_sha256") == result_hash
+            and (
+                not require_done_chain
+                or (
+                    done.get("capture_sha256") == capture_hash
+                    and done.get("invocation_sha256") == invocation_hash
+                )
+            )
+        )
+        if not (invocation_ok and capture_ok and receipt_ok and done_ok):
             return None, "Worker delegate execution evidence is incomplete or invalid"
         # A denied access can still yield a valid delegate delivery. Joint staging is stricter.
         if worker_run["adapter"] == "claude-print" and capture.get("boundary_attempts") != 0:
             return None, "Worker attempted access outside the approved workspace or lacks boundary evidence"
+        if worker_sealed is not None:
+            if worker_run["completion_evidence"] != "verified":
+                return None, "Worker unsealed execution evidence differs from sealed delivery"
+            expected_unsealed = (
+                ("invocation.json", "invocation_sha256"),
+                ("capture.json", "capture_sha256"),
+                ("result.json", "result_sha256"),
+                ("DONE", "done_sha256"),
+                ("process.receipt.json", "process_sha256"),
+            )
+            try:
+                for name, field in expected_unsealed:
+                    unsealed_raw = dw._read(run_dir, name, 2 * 1024 * 1024, check_streams=True)
+                    if unsealed_raw is None or sha256(unsealed_raw).hexdigest() != delivery_receipt.get(field):
+                        return None, "Worker unsealed execution evidence differs from sealed delivery"
+            except (LedgerError, OSError):
+                return None, "Worker unsealed execution evidence differs from sealed delivery"
+    elif worker_sealed is not None and worker_run["completion_evidence"] != "verified":
+        return None, "Worker completion evidence is missing or invalid"
     try:
         declared = tuple(dw._paths(payload["changed_files"]))
     except LedgerError as exc:
@@ -1177,6 +1254,8 @@ def inspect_joint_task(manager, storage, *, card_id=None, grant_id=None):
     controller_state, controller_changes = "unavailable", ()
     worker_ws_state, worker_changes = "unavailable", ()
     worker_delivery_error = None
+    sealed_worker = None
+    sealed_receipt = None
     if pair is not None:
         controller_state, controller_changes, ctrl_err = _inspect_workspace(pair.controller)
         if ctrl_err:
@@ -1184,13 +1263,14 @@ def inspect_joint_task(manager, storage, *, card_id=None, grant_id=None):
         if worker_delivery is not None:
             if (worker_delivery["validity"] == "valid" and worker_delivery["gate"] == "ready"
                     and worker_delivery["accepted"] != "rejected"):
-                worker_sealed = SealedDelivery(
+                candidate_sealed = SealedDelivery(
                     worker_delivery["run_id"],
                     manager.root / worker_delivery["run_id"] / "delivery" / worker_delivery["run_id"],
                     worker_delivery["receipt_sha256"],
                 )
                 try:
-                    _, _, worker_changes, _ = _verify_sealed_worker(pair, worker_sealed)
+                    _, _, worker_changes, sealed_receipt = _verify_sealed_worker(pair, candidate_sealed)
+                    sealed_worker = candidate_sealed
                     worker_ws_state = "ready"
                 except (LedgerError, OSError, ValueError) as exc:
                     worker_ws_state = "invalid"
@@ -1199,6 +1279,18 @@ def inspect_joint_task(manager, storage, *, card_id=None, grant_id=None):
             worker_ws_state, worker_changes, wrk_err = _inspect_workspace(pair.worker)
             if wrk_err:
                 reasons.append(f"Worker workspace: {wrk_err}")
+    elif (worker_delivery is not None and worker_delivery["validity"] == "valid"
+          and worker_delivery["gate"] == "ready" and worker_delivery["accepted"] != "rejected"):
+        candidate_sealed = SealedDelivery(
+            worker_delivery["run_id"],
+            manager.root / worker_delivery["run_id"] / "delivery" / worker_delivery["run_id"],
+            worker_delivery["receipt_sha256"],
+        )
+        try:
+            sealed_receipt = artifact.verify_delivery(candidate_sealed)
+            sealed_worker = candidate_sealed
+        except (LedgerError, OSError, ValueError) as exc:
+            worker_delivery_error = f"Worker sealed delivery verification failed: {exc}"
 
     declared_changes, result_error = None, None
     if worker_run is not None and worker_run["state"] in ("COLLECTING", "DELIVERED", "SUCCEEDED"):
@@ -1212,7 +1304,13 @@ def inspect_joint_task(manager, storage, *, card_id=None, grant_id=None):
               worker_run["cli_version"]) != (record.adapter, record.model, record.effort, record.cli_version):
             result_error = "Worker run target or CLI version does not match the approved card"
         else:
-            declared_changes, result_error = _read_worker_result(manager, worker_run)
+            declared_changes, result_error = _read_worker_result(
+                manager,
+                worker_run,
+                worker_sealed=sealed_worker,
+                delivery_receipt=sealed_receipt,
+                has_delivery=worker_delivery is not None,
+            )
 
     return assess_joint_task({
         "record": record,
