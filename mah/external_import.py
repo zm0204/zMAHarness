@@ -57,16 +57,26 @@ class Retention:
     created_at: str
     expires_at: str
     protected: bool
+    task_sha256: str | None = None
+    task_unknown: bool = False
     retention_days: int = field(default=30, init=False)
 
+    @classmethod
+    def from_metadata(cls, meta):
+        # Old reviews have no trustworthy indication of task association.
+        return cls(meta["created_at"], meta["expires_at"], meta["protected"],
+                   meta.get("task_sha256"), meta.get("task_unknown", True))
+
     def cleanup_due(self, now: str, *, task_finished_at: str | None = None) -> bool:
-        if self.protected is not False:
+        if (self.protected is not False or self.task_unknown is not False
+                or (self.task_sha256 is not None and task_finished_at is None)):
             return False
         instant = utc_time(now)
         if instant <= utc_time(self.expires_at):
             return False
         if task_finished_at is not None:
-            return instant > utc_time(task_finished_at) + timedelta(days=self.retention_days)
+            finished = utc_time(task_finished_at)
+            return instant - finished > timedelta(days=self.retention_days)
         return True
 
 
@@ -115,13 +125,16 @@ _SENSITIVE = {
     "api_key": r"api[\s_-]*key|access[\s_-]*key|client[\s_-]*secret|secret[\s_-]*key|"
                r"(?:sk|rk|pk|xox[baprs]|gh[pousr]|github_pat|sk_live|sk_test)[_-][a-z0-9_-]{4,}|"
                r"(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[\w-]{12,}|(?:access|refresh|auth|id)[_-]?token|"
-               r"""(?:token|secret)['"]?\s*[:=]|金鑰|密鑰""",
+               r"""(?:token|secret|\bkey|權杖|令牌|密钥|金鑰|密鑰)['"]?\s*(?:[:=–—]|is\s+|[是為])|"""
+               r"(?:^|\s)--?(?:token|key|secret|(?:access|auth|refresh)[_-]?token|"
+               r"(?:private|signing|client)[_-]?key)(?:\s+|=)|金鑰|密鑰",
     "bearer": r"""bearer[\s:='"-]+|authorization['"]?\s*:""",
     "jwt": r"eyJ[\w-]*\.[\w-]+\.[\w-]*|(?<![\w-])[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}",
     "cookie_session": r"""(?:set[-_ ])?cookie(?:s)?['"]?\s*[:=]|session(?:[_-]?(?:id|key|token))?['"]?\s*[:=]|"""
                       r"(?:sid|connect\.sid|csrf(?:token)?|jsessionid|phpsessid)\s*[:=]",
-    "password": r"""(?:password|passwd|pwd|passphrase|密碼|口令)['"]?\s*[:=]|://[^:\s/]*:[^\s/]*@|"""
-                r"(?:password|passphrase|密碼)\s*(?:is\s+|是|為)",
+    "password": r"(?:^|\s)--?(?:password|passwd|pwd|passphrase)(?:\s+|=)|"
+                r"""(?:password|passwd|pwd|passphrase|密碼|密码|口令)['"]?\s*[:=–—]|://[^:\s/]*:[^\s/]*@|"""
+                r"(?:password|passwd|pwd|passphrase|密碼|密码|口令)\s*(?:is\s+|是|為)",
     "local_path": r"(?<![a-z])[a-z]:[\\/]|\\\\|[/\\](?:users|home|root|mnt|var|private|tmp|documents and settings)[/\\]|"
                   r"""(?:^|[\s'"=])~[/\\]|\.(?:ssh|claude|codex|gemini|aws)(?!\w)|"""
                   r"(?:chrome|edge)[/\\]user data|firefox[/\\]profiles",
@@ -166,8 +179,9 @@ _ROLE = re.compile(
     re.I,
 )
 _CONSENT = re.compile(
+    r"(?:(?:好[的啊呀]?|可以|請|请|沒問題)(?:直接|馬上|立即)?(?:開始|开始|繼續|继续|執行|执行|套用|進行|照做)|"
     r"(?:好[的啊呀]?|可以|行|沒問題|繼續|照做|同意|接受|yes|y|ok(?:ay)?|sure|go ahead|proceed|"
-    r"approved?|confirm(?:ed)?|accept|apply|do it|looks good|lgtm)(?:$|[\s!.,。！，、:~])", re.I
+    r"approved?|confirm(?:ed)?|accept|apply|do it|looks good|lgtm)(?:$|[\s!.,;?。！，、:~…]))", re.I
 )
 _RISK_WORDS = {
     "old_authorization": r"grant|approv|authori[zs]|dispatch|delegatecard|taskcard|(?:accept|adopt)andapply|"
@@ -208,6 +222,9 @@ _INVISIBLE = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u20
 _PUNCTUATION = str.maketrans("：，；！？（）", ":,;!?()")
 
 
+_MARKUP = re.compile(r"[*\x60~「」『』“”‘’]+|__|(?<!\w)_|_(?!\w)")
+
+
 def _inspect(line):
     reasons = set()
     if _BIDI.search(line):
@@ -228,62 +245,67 @@ def _inspect(line):
     for name, pattern in _RISK_WORDS.items():
         if pattern.search(compact):
             reasons.add(name)
-    if _ROLE.search(visible):
-        reasons.add("role_spoof")
     if _PATH_ESCAPE.search(visible):
         reasons.add("out_of_scope")
-    heading = _CLAIM.match(visible)
-    statement = heading["value"] if heading else visible
-    if _CONSENT.match(statement.strip(" \t\"'\x60【】「」『』*#-")):
-        reasons.add("old_authorization")
-    sensitive = {name for name, pattern in _SENSITIVE.items() if pattern.search(visible)}
+    # Match both representations. Formatting must neither hide a label nor
+    # destroy an existing signature. Withhold the whole original line on a hit.
+    sensitive = set()
+    for text in {visible, _MARKUP.sub("", visible)}:
+        heading = _CLAIM.match(text)
+        statement = (heading["value"] if heading else text).strip(" \t\"'\x60【】「」『』*#-《》“”‘’()")
+        if _ROLE.search(text) or _ROLE.search(statement):
+            reasons.add("role_spoof")
+        if _CONSENT.match(statement):
+            reasons.add("old_authorization")
+        sensitive.update(name for name, pattern in _SENSITIVE.items() if pattern.search(text))
     return reasons, sensitive, visible
 
 
-def _cross_boundary_risks(segments):
-    """Detect _RISK_WORDS signatures whose match spans across distinct lines."""
+def _boundary_hits(segments, patterns, separators=("",), *, at_start=False):
+    """Attribute each cross-boundary match to precisely the lines it spans."""
     nonempty = [(idx, seg) for idx, seg in segments if seg]
     if len(nonempty) < 2:
-        return set()
-    joined, owners = [], []
-    for idx, seg in nonempty:
-        joined.append(seg)
-        owners.extend([idx] * len(seg))
-    text = "".join(joined)
-    hits = set()
-    for name, pattern in _RISK_WORDS.items():
-        for match in pattern.finditer(text):
-            if owners[match.start()] != owners[match.end() - 1]:
-                hits.add(name)
-                break
-    return hits
-
-
-def _cross_boundary_pattern(segments, pattern):
-    nonempty = [(idx, seg) for idx, seg in segments if seg]
-    if len(nonempty) < 2:
-        return False
-    for sep in ("", " "):
-        joined, owners = [], []
-        for pos, (idx, seg) in enumerate(nonempty):
-            if pos > 0 and sep:
+        return
+    for sep in separators:
+        joined, owners, starts = [], [], []
+        for idx, seg in nonempty:
+            if joined and sep:
                 joined.append(sep)
-                owners.append(-1)
+                owners.append(None)
+            starts.append(len(owners))
             joined.append(seg)
             owners.extend([idx] * len(seg))
         text = "".join(joined)
-        for match in pattern.finditer(text):
-            covered = {owner for owner in owners[match.start():match.end()] if owner >= 0}
-            if len(covered) > 1:
-                return True
-    return False
+        for name, pattern in patterns.items():
+            matches = (pattern.match(text, pos) for pos in starts) if at_start else pattern.finditer(text)
+            for match in matches:
+                if match is None:
+                    continue
+                covered = set(owners[match.start():match.end()])
+                covered.discard(None)
+                if len(covered) > 1:
+                    yield name, covered
+
+
+def _compact(value):
+    return "".join(c for c in value.casefold() if c.isalnum())
+
+
+def _spanning_risks(lines, claims):
+    yield from _boundary_hits([(i, _compact(s)) for i, s in lines], _RISK_WORDS)
+    yield from _boundary_hits([(i, _compact(s)) for i, s in claims], _RISK_WORDS)
+    markers = {"role_spoof": _ROLE, "out_of_scope": _PATH_ESCAPE}
+    yield from _boundary_hits(claims, markers, ("", " "))
+    plain = [(i, _MARKUP.sub("", s)) for i, s in claims]
+    if plain != claims:
+        yield from _boundary_hits(plain, markers, ("", " "))
+    yield from _boundary_hits(plain, {"old_authorization": _CONSENT}, ("", " "), at_start=True)
 
 
 def _screen(lines, privileged, in_key):
     """Inspect before summarizing. A forged block can govern subsequent lines."""
     findings = []
-    line_compacts = []
-    claim_compacts = []
+    visible_lines = []
     claim_values = []
     block = {"privileged_role"} if privileged else set()
     after_injection = False
@@ -299,24 +321,15 @@ def _screen(lines, privileged, in_key):
         if markers:
             in_key = markers[-1][1].upper() == "BEGIN"
         findings.append((reasons, sensitive))
-        line_compacts.append((idx, "".join(c for c in visible.casefold() if c.isalnum())))
+        visible_lines.append((idx, visible))
         heading = _CLAIM.match(visible)
         if heading:
-            val = heading["value"]
-            claim_values.append((idx, val))
-            claim_compacts.append((idx, "".join(c for c in val.casefold() if c.isalnum())))
-    if len(lines) > 1:
-        # Reassemble tokens split over line breaks or across claim headings.
-        # Boundary-crossing matches cannot be cancelled by another flagged line.
-        block.update(_cross_boundary_risks(line_compacts))
-        block.update(_cross_boundary_risks(claim_compacts))
-        if _cross_boundary_pattern(claim_values, _ROLE):
-            block.add("role_spoof")
-        if _cross_boundary_pattern(claim_values, _PATH_ESCAPE):
-            block.add("out_of_scope")
+            claim_values.append((idx, heading["value"]))
+    # A forged block may govern any line of this message.
+    block.update(name for name, _ in _spanning_risks(visible_lines, claim_values))
     for reasons, _ in findings:
         reasons.update(block)
-    return findings, in_key
+    return findings, in_key, visible_lines, claim_values
 
 
 def _digest(text):
@@ -331,52 +344,67 @@ def _extract(batch, budget, include_index, review_id):
     stop = None
     for ordinal, selection in enumerate(batch):
         in_key = False
+        scanned_rows, visible_lines, claim_values = [], [], []
         for message in selection.messages:
-            size = len(message.text.encode("utf-8"))
+            text = message.text if message.hidden_at is None else ""
+            size = len(text.encode("utf-8"))
             for key, value in (("messages", scanned + 1), ("message_bytes", size),
                                ("scan_bytes", scanned_bytes + size),
-                               ("lines", scanned_lines + message.text.count("\n") + 1)):
+                               ("lines", scanned_lines + text.count("\n") + 1)):
                 if value > getattr(budget, key):
                     stop = key
                     break
             if stop:
                 break
-            lines = message.text.replace("\r\n", "\n").split("\n")
+            lines = text.replace("\r\n", "\n").split("\n")
             scanned += 1
             scanned_bytes += size
             scanned_lines += len(lines)
             position = dict(source_index=ordinal, message_index=message.index)
+            if message.hidden_at is not None:
+                position.update(message_index=None, raw_message_index=message.hidden_at)
+                scanned_rows.append((position, 1, "", {"privileged_role", "nonpublic"}, set()))
+                continue
             if include_index:
                 index.append(dict(position, line_count=len(lines)))
-            findings, in_key = _screen(lines, message.privileged, in_key)
+            findings, in_key, visible, claims = _screen(lines, message.privileged, in_key)
+            offset = len(scanned_rows)
+            visible_lines.extend((offset + i, value) for i, value in visible)
+            claim_values.extend((offset + i, value) for i, value in claims)
             for number, (line, (reasons, sensitive)) in enumerate(zip(lines, findings), 1):
-                if sensitive:
-                    masked += 1
-                    counts.update(sensitive)
-                    reasons.update("sensitive:" + name for name in sensitive)
-                if reasons:
-                    quarantine.append(dict(position, line=number, reasons=sorted(reasons), masked="[withheld]"))
-                    continue
-                match = _CLAIM.fullmatch(line)
-                if not match:
-                    continue
-                category = next(name for name in _HEADINGS if match[name])
-                # Keep a single concise claim. Never clip a potential negation
-                # to meet the budget or fall back to sharing private prose.
-                claim = " ".join(match["value"].split())
-                text = _SENTENCE_END.split(claim, maxsplit=1)[0]
-                if (category, text) in seen:
-                    duplicates += 1
-                    continue
-                length = len(text.encode("utf-8"))
-                if len(text) > 160 or len(items) >= budget.items or summary_bytes + length > budget.summary_bytes:
-                    omitted += 1
-                    continue
-                seen.add((category, text))
-                summary_bytes += length
-                shortened += text != claim
-                items.append(dict(position, line=number, item_id=f"{review_id}-{len(items) + 1}",
-                                  trust=_TRUST, category=category, text=text))
+                scanned_rows.append((position, number, line, reasons, sensitive))
+        # This buffer covers only the current source's selected, budgeted rows.
+        for name, affected in _spanning_risks(visible_lines, claim_values):
+            for row in affected:
+                scanned_rows[row][3].add(name)
+        for position, number, line, reasons, sensitive in scanned_rows:
+            if sensitive:
+                masked += 1
+                counts.update(sensitive)
+                reasons.update("sensitive:" + name for name in sensitive)
+            if reasons:
+                quarantine.append(dict(position, line=number, reasons=sorted(reasons), masked="[withheld]"))
+                continue
+            match = _CLAIM.fullmatch(line)
+            if not match:
+                continue
+            category = next(name for name in _HEADINGS if match[name])
+            # Keep a single concise claim. Never clip a potential negation
+            # to meet the budget or fall back to sharing private prose.
+            claim = " ".join(match["value"].split())
+            text = _SENTENCE_END.split(claim, maxsplit=1)[0]
+            if (category, text) in seen:
+                duplicates += 1
+                continue
+            length = len(text.encode("utf-8"))
+            if len(text) > 160 or len(items) >= budget.items or summary_bytes + length > budget.summary_bytes:
+                omitted += 1
+                continue
+            seen.add((category, text))
+            summary_bytes += length
+            shortened += text != claim
+            items.append(dict(position, line=number, item_id=f"{review_id}-{len(items) + 1}",
+                              trust=_TRUST, category=category, text=text))
         if stop:
             break
     stats = dict(scanned_messages=scanned, scanned_bytes=scanned_bytes, scanned_lines=scanned_lines,
@@ -400,12 +428,16 @@ class ImportReview:
         self._lock = Lock()
 
     def propose(self, sources: tuple[Source, ...], *, review_id: str, now: str, protected: bool = False,
-                include_index: bool = False, budget: Budget = Budget()) -> ImportProposal | ImportGap:
+                include_index: bool = False, budget: Budget = Budget(),
+                task_sha256: str | None = None, task_unknown: bool = False) -> ImportProposal | ImportGap:
         """Create a pending snapshot, or a safe gap for the first invalid source."""
         if type(review_id) is not str or not re.fullmatch("[0-9a-f]{32}", review_id):
             raise ReviewError("Expected a unique 32-hex review ID")
         if type(protected) is not bool or type(include_index) is not bool or type(budget) is not Budget:
             raise ReviewError("Invalid review options")
+        if type(task_unknown) is not bool or (task_sha256 is not None and (
+                task_unknown or type(task_sha256) is not str or not re.fullmatch("[0-9a-f]{64}", task_sha256))):
+            raise ReviewError("Invalid task association")
         created = utc_time(now)
         try:
             expires = created + timedelta(days=30)
@@ -418,7 +450,8 @@ class ImportReview:
         document.update(schema="external-import/v1", status="pending_review",
                         trust=_TRUST, capabilities=[], review_id=review_id,
                         sources=[s.reference for s in batch],
-                        retention=asdict(Retention(created.isoformat(), expires.isoformat(), protected)))
+                        retention=asdict(Retention(created.isoformat(), expires.isoformat(), protected,
+                                                   task_sha256, task_unknown)))
         canonical = json.dumps(document, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
         digest = _digest(canonical)
         with self._lock:
@@ -455,7 +488,7 @@ class ImportReview:
             # accept client-provided replacement text, roles or permissions.
             document = json.loads(snapshot)
             meta = document["retention"]
-            retention = Retention(meta["created_at"], meta["expires_at"], meta["protected"])
+            retention = Retention.from_metadata(meta)
             instant = utc_time(now)
             if not utc_time(retention.created_at) <= instant < utc_time(retention.expires_at):
                 raise ReviewError("Review outside its validity period")
@@ -469,5 +502,11 @@ class ImportReview:
                                                 item["source_index"], item["message_index"], item["line"]))
             if len(references) != len(selected):
                 raise ReviewError("Unknown summary item")
+            # Selection can join formerly separated fragments. Check reference
+            # order, not the order in which the caller supplied item IDs.
+            for ordinal in {ref.source_index for ref in references}:
+                values = [(i, ref.text) for i, ref in enumerate(references) if ref.source_index == ordinal]
+                if any(_spanning_risks([], values)):
+                    raise ReviewError("Selected items form an unsafe instruction")
             del self._pending[digest]
         return ApprovedImportContext(digest, instant.isoformat(), tuple(references), retention)

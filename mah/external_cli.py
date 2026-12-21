@@ -1,19 +1,19 @@
 """Explicit, offline conversation import. No discovery, URL resolver or dispatch."""
 from dataclasses import asdict, replace
+import io
 import os
-from pathlib import Path
 import re
 import secrets
 import sqlite3
 import stat
 import sys
 
-from .config import default_config_path, load_config
-from .context_bundle import _is_link, _read_worktree_bytes, _relative_path, _snapshot_excluded
+from .context_bundle import _read_worktree_bytes
 from .external_import import ImportReview, ReviewError
+from .external_paths import config_location, load_config, local_path
 from .external_source import ImportGap, Scope, Source, _MAX_INPUT_BYTES, _select_sources
 from .external_store import review_command, save_proposal
-from .ledger import LedgerError, utc_now
+from .ledger import LedgerError, digest, utc_now
 
 
 def add_import_parser(groups):
@@ -31,6 +31,10 @@ def add_import_parser(groups):
     propose.add_argument("--end", help="不含終點，時間須含時區")
     propose.add_argument("--protect", action="store_true", help="保護本筆紀錄，不可清理")
 
+    relation = propose.add_mutually_exclusive_group()
+    relation.add_argument("--task-id", help="關聯任務識別碼，只保存識別碼的 SHA-256")
+    relation.add_argument("--task-unknown", action="store_true", help="關聯狀態不明，保留紀錄")
+
     def action(name, help_text):
         command = actions.add_parser(name, allow_abbrev=False, help=help_text)
         command.add_argument("review_id")
@@ -47,72 +51,57 @@ def add_import_parser(groups):
     cleanup.add_argument("--apply", action="store_true", help="清理已逾期且未受保護的指定紀錄")
 
 
-_PRIVATE = {
-    ".git", ".config", ".localstorage", ".azure", ".docker", ".kube", ".gcloud", "gcloud",
-    "user data", "profiles", "mozilla", ".mozilla", "firefox", "chrome", "google-chrome", "msedge",
-    "chromium", "edge", "microsoft edge", "microsoft-edge", "brave", "bravesoftware", "brave-browser",
-    "safari", "com.apple.safari", "opera", "opera software", "vivaldi", "tor browser",
-    "login data", "local state", "cookies", "keychains", "keyrings", "passwords",
-}
-_CREDENTIAL = re.compile(r"oauth|auth(?!or)|token|secret|credential|password|passwd|cookie|session|login|"
-                         r"api[._ -]?key|private[._ -]?key|keychain|keystore|service[._ -]?account")
-_UNSAFE = "拒絕非本機、私人、連結、非一般檔案或非明確指定的路徑"
+def _check_options(argv):
+    # argparse has already validated spellings. Check occurrences before reading
+    # input, including --key=value and the root parser's --config abbreviations.
+    seen = set()
+    for token in argv:
+        if not token.startswith("--"):
+            continue
+        key = token.partition("=")[0]
+        if key in ("--index", "--item", "--"):
+            continue
+        if "--config".startswith(key):
+            key = "--config"
+        if key in seen:
+            raise ReviewError(f"匯入選項 {key} 不可重複指定")
+        seen.add(key)
 
 
-def _local_path(value, *, kind="export"):
-    # Check the original spelling before any resolution, stat or open. Inspect
-    # the absolute path as well so a relative path cannot hide a private cwd.
-    spelling = str(value).replace("\\", "/")
-    path = Path(value)
-    if (spelling.startswith("//") or any(c in spelling for c in "*?[]{}~")
-            or (kind == "export" and spelling.endswith(("/", "/.")))
-            or ".." in spelling.split("/") or (path.anchor and not path.is_absolute())
-            or (os.name != "nt" and "\\" in str(value))):
-        raise ReviewError(_UNSAFE)
-    path = path.absolute()
-    if os.name == "nt":
-        import ctypes
-
-        if (not re.fullmatch("[a-zA-Z]:", path.drive)
-                or ctypes.windll.kernel32.GetDriveTypeW(path.anchor) not in (2, 3, 6)):
-            raise ReviewError(_UNSAFE)
-    relative = "/".join(path.parts[1:])
-    try:
-        _relative_path(relative)
-    except LedgerError:
-        raise ReviewError(_UNSAFE) from None
-    parts = relative.casefold().split("/")
-    if (any(part in _PRIVATE or part.startswith((".claude", ".codex", ".gemini", ".ssh", ".env"))
-            or _CREDENTIAL.search(part) for part in parts)
-            or _snapshot_excluded("/".join(parts[:-1]) if kind == "config" else relative)
-            or (kind == "config" and path.suffix.casefold() != ".toml")
-            or (kind == "export" and path.suffix.casefold() != ".json")):
-        raise ReviewError(_UNSAFE)
-    if kind == "state":
-        return path
-    for parent in reversed(path.parents):
-        info = parent.lstat()
-        if _is_link(info) or not stat.S_ISDIR(info.st_mode):
-            raise ReviewError(_UNSAFE)
-    return path
+def _unsafe_export():
+    return ImportGap("unsafe_path", ("single_local_json_file",), 0,
+                     "請把指定對話另存到一般資料夾，再指定單一的本機 JSON 檔案。")
 
 
 def _read_export(value):
     try:
-        path = _local_path(value)
+        path = local_path(value)
         # Reuse mah's bounded, no-follow open and before/after identity checks.
         raw, _ = _read_worktree_bytes(path.parent, path.name, _MAX_INPUT_BYTES)
         return raw
     except LedgerError as exc:
         if exc.code == 16:
             return ImportGap("input_too_large", ("smaller_slice",), 0)
-        return ImportGap("unsafe_path", ("single_local_json_file",), 0)
+        return _unsafe_export()
     except ReviewError:
-        return ImportGap("unsafe_path", ("single_local_json_file",), 0)
+        return _unsafe_export()
     except PermissionError:
         return ImportGap("permission_denied", ("authorized_excerpt",), 0)
     except OSError:
         return ImportGap("unreadable", ("authorized_excerpt",), 0)
+
+
+def _paste_stream(stream):
+    if stream is None:
+        return False
+    try:
+        mode = os.fstat(stream.fileno()).st_mode
+    except io.UnsupportedOperation:
+        # In-memory text input (no OS descriptor).
+        return isinstance(getattr(stream, "buffer", None), io.BytesIO)
+    except (AttributeError, OSError, ValueError):
+        return False
+    return stat.S_ISFIFO(mode) or (stat.S_ISCHR(mode) and stream.isatty())
 
 
 def _source(args):
@@ -125,7 +114,11 @@ def _source(args):
     gap = _select_sources((source,))
     if gap.gap_reason != "no_official_interface" or (args.file is None and not args.stdin):
         return gap
+    config_location(args.config)
     if args.stdin:
+        if not _paste_stream(sys.stdin):
+            return ImportGap("unsafe_stdin", ("terminal_or_pipe",), 0,
+                             "請只貼上指定片段或使用管線，勿以一般檔案重新導向標準輸入。")
         raw = sys.stdin.buffer.read(_MAX_INPUT_BYTES + 1)
         if len(raw) > _MAX_INPUT_BYTES:
             return ImportGap("input_too_large", ("smaller_slice",), 0)
@@ -139,27 +132,23 @@ def _source(args):
     return payload if isinstance(payload, ImportGap) else replace(source, export_json=payload)
 
 
-def _state(config_path):
-    path = default_config_path() if config_path is None else config_path
-    if config_path is not None or path.exists():
-        checked = _local_path(path, kind="config")
-        info = checked.lstat()
-        if _is_link(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise ReviewError(_UNSAFE)
-    return _local_path(load_config(config_path).database.parent, kind="state")
-
-
-def import_command(args):
+def import_command(args, argv):
+    _check_options(argv)
     try:
         if args.action != "propose":
-            return review_command(_state(args.config), args)
+            state, mode = load_config(args.config)
+            return review_command(state, args, mode=mode)
+        if args.task_id is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", args.task_id):
+            raise ReviewError("關聯任務識別碼格式錯誤")
         source = _source(args)
         if isinstance(source, ImportGap):
             return asdict(source)
-        proposal = ImportReview().propose((source,), review_id=secrets.token_hex(16),
-                                          now=utc_now().isoformat(), protected=args.protect)
+        proposal = ImportReview().propose(
+            (source,), review_id=secrets.token_hex(16), now=utc_now().isoformat(), protected=args.protect,
+            task_sha256=digest(args.task_id) if args.task_id else None, task_unknown=args.task_unknown)
         if isinstance(proposal, ImportGap):
             return asdict(proposal)
-        return save_proposal(_state(args.config), proposal)
+        state, _ = load_config(args.config)
+        return save_proposal(state, proposal)
     except (OSError, sqlite3.Error):
         raise ReviewError("無法讀寫本機匯入狀態或指定輸入") from None

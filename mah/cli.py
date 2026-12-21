@@ -611,7 +611,7 @@ def main(argv=None):
         if args.group == "import":
             from .external_cli import import_command
 
-            report = import_command(args)
+            report = import_command(args, sys.argv[1:] if argv is None else argv)
             output(report)
             return 30 if "gap_reason" in report else 0
         if args.group == "preflight":

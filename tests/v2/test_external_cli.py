@@ -254,3 +254,254 @@ class ExternalCliTests(unittest.TestCase):
             self.cli("export", args[1], code=2)
         self.assertFalse(self.cli("cleanup", locked[1], "--apply")["removed"])
         self.cli("export", locked[1])
+
+    def test_formatted_secrets_never_reach_pending_database(self):
+        lines = [
+            "Goal: **Password**: FAKE-TEST-ONLY",
+            "技術限制：**密碼**：假資料範例",
+            "Goal: --password FAKE-EXAMPLE",
+            "Decision: __Token__ = FAKE-ACCESS",
+            "Goal: --token FAKE-TOKEN",
+            "Goal: --key FAKE-KEY",
+            "Goal: " + chr(96) + "權杖" + chr(96) + "：FAKE-VALUE",
+            "Constraint: **API key:** FAKE-CODE",
+            "Goal: token is FAKE-NOTE",
+        ]
+        controls = ["password policy", "token budget", "keyboard layout"]
+        text = "\n".join(lines + ["Goal: " + note for note in controls])
+        doc = self.cli(*PASTE, data=text.encode())["preview"]
+        raw = self.db.read_bytes()
+        self.assertNotIn(b"FAKE-", raw)
+        self.assertNotIn("假資料範例".encode(), raw)
+        self.assertEqual(doc["redactions"]["masked_lines"], len(lines))
+        self.assertEqual(doc["redactions"]["lines_by_kind"]["password"], 3)
+        self.assertEqual([item["text"] for item in doc["items"]], controls)
+
+    def test_restoring_pending_row_cannot_reissue_or_cleanup(self):
+        args = self.approval(self.proposal())
+        with closing(sqlite3.connect(self.db)) as db:
+            original = db.execute("SELECT * FROM reviews").fetchone()
+        self.cli(*args)
+        other = self.approval(self.proposal())
+        self.cli(*other)
+        self.change("REPLACE INTO reviews VALUES (?,?,?,?,?,?)", *original)
+        for attempt in (("preview", args[1]), args, ("export", args[1]), ("cleanup", args[1], "--apply")):
+            with self.subTest(action=attempt[0]):
+                self.assertIn("完整性", self.cli(*attempt, code=2))
+        self.cli("export", other[1])
+
+    def test_missing_consumption_or_interrupted_approval_stops(self):
+        args = self.approval(self.proposal())
+        self.change("""CREATE TRIGGER fail_once BEFORE UPDATE ON reviews
+                    BEGIN SELECT RAISE(ABORT, 'fixture failure'); END""")
+        self.cli(*args, code=2)
+        self.cli("preview", args[1])
+        self.change("DROP TRIGGER fail_once")
+        self.change("""CREATE TRIGGER fail_receipt BEFORE INSERT ON consumed
+                    BEGIN SELECT RAISE(ABORT, 'fixture failure'); END""")
+        self.cli(*args, code=2)
+        self.cli("preview", args[1])
+        self.change("DROP TRIGGER fail_receipt")
+        self.cli(*args)
+        self.change("DELETE FROM consumed WHERE review_id=?", args[1])
+        for action in ("export", "cleanup", "preview"):
+            self.assertIn("完整性", self.cli(action, args[1], code=2))
+
+    def test_remote_config_and_home_rejected_before_filesystem(self):
+        remote = r"\\example.com\share\offline"
+        for explicit in (False, True):
+            self.args = ["--config", remote + r"\example.toml", "import"] if explicit else ["import"]
+            with self.subTest(explicit=explicit), patch.dict(os.environ, {"ZMAHARNESS_HOME": remote}), \
+                    patch.object(Path, "stat", side_effect=AssertionError("unexpected stat")), \
+                    patch.object(Path, "exists", side_effect=AssertionError("unexpected exists")), \
+                    patch.object(Path, "resolve", side_effect=AssertionError("unexpected resolve")), \
+                    patch.object(Path, "open", side_effect=AssertionError("unexpected open")):
+                self.assertIn("拒絕", self.cli("preview", "a" * 32, code=2))
+
+    def test_only_local_state_path_is_inspected(self):
+        remote = r"\\example.com\share\state"
+        config = Path(self.args[1])
+        def guard(name):
+            original = getattr(Path, name)
+            def check(path, *args, **kwargs):
+                if "example.com" in str(path):
+                    raise AssertionError("remote " + name)
+                return original(path, *args, **kwargs)
+            return check
+        for method in ("exists", "stat", "lstat", "open", "resolve", "mkdir"):
+            self.enterContext(patch.object(Path, method, guard(method)))
+        config.write_text(f"[paths]\nstate_dir='{remote}'\n", encoding="utf-8")
+        self.assertIn("拒絕", self.cli("preview", "a" * 32, code=2))
+        config.write_text(f"[paths]\nstate_dir='local'\nworktree_root='{remote}'\ngui_workspace_root='{remote}'\n",
+                          encoding="utf-8")
+        self.proposal()
+        self.assertTrue(self.db.is_file())
+
+    def test_private_roots_and_credential_names_never_open(self):
+        cases = ["access_key.json", "authorization.json", "id_rsa.json", "signing-key.json",
+                 "test.WebView2/EBWebView/Default/Extensions/sample/manifest.json",
+                 ".librewolf/fake.default-release/extensions.json", ".cursor/projects/test/one.json",
+                 "Code/User/settings.json", ".example-tool/cache/export.json", "AppData/Roaming/App/one.json",
+                 "Library/Application Support/Editor/data.json", "NewBrowser/User Data/Default/data.json"]
+        for name in cases:
+            file = self.root / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("{}", encoding="utf-8")
+            with self.subTest(name=name), patch("mah.context_bundle._open_input") as opened:
+                gap = self.cli(*FILE, "--whole", "--file", file, code=30)
+                opened.assert_not_called()
+                self.assertEqual(gap["gap_reason"], "unsafe_path")
+                self.assertIn("一般資料夾", gap["suggestion"])
+
+    def test_duplicate_options_stop_before_read(self):
+        root_args = self.args
+        with patch("mah.external_cli._read_worktree_bytes", side_effect=AssertionError("read input")), \
+                patch("mah.external_cli.load_config", side_effect=AssertionError("read settings")):
+            for duplicate in (("--file", str(self.path)), ("--provider", "gemini"), ("--locator=sample",),
+                              ("--start", START.isoformat()), ("--end", (START + timedelta(days=1)).isoformat())):
+                with self.subTest(duplicate=duplicate):
+                    self.cli(*FILE, "--file", self.path, "--start", START.isoformat(), "--end",
+                             (START + timedelta(days=1)).isoformat(), *duplicate, code=2)
+            self.cli(*PASTE, "--whole", data=b"Goal: example", code=2)
+            self.cli("approve", "a" * 32, "--sha", "b" * 64, "--sha", "c" * 64,
+                     "--item", "example", "--confirm", code=2)
+            self.cli("cleanup", "a" * 32, "--task-finished-at", START.isoformat(),
+                     "--task-finished-at", START.isoformat(), code=2)
+            self.args = ["--config", root_args[1], *root_args]
+            self.cli(*PASTE, data=b"Goal: example", code=2)
+        self.args = root_args
+        report = self.proposal()
+        self.cli(*self.approval(report), "--item", report["preview"]["items"][1]["item_id"])
+
+    def test_linked_task_requires_confirmed_finish_on_every_cleanup(self):
+        report = self.proposal("--task-id", "example-task")
+        self.assertNotIn("example-task", json.dumps(report))
+        args = self.approval(report)
+        self.cli(*args)
+        self.clock.return_value = START + timedelta(days=31)
+        cleanup = ("cleanup", args[1])
+        ended = ("--task-finished-at", (START + timedelta(days=5)).isoformat())
+        status = self.cli(*cleanup, *ended)
+        self.assertEqual(status["task_sha256"], sha256(b"example-task").hexdigest())
+        self.assertFalse(status["cleanup_due"])
+        self.assertFalse(self.cli(*cleanup, "--apply")["removed"])
+        self.assertFalse(self.cli(*cleanup, *ended, "--apply")["removed"])
+        self.clock.return_value = START + timedelta(days=36)
+        self.assertFalse(self.cli(*cleanup, "--apply")["removed"])
+        self.assertTrue(self.cli(*cleanup, *ended, "--apply")["removed"])
+        unknown = self.proposal("--task-unknown")["preview"]["review_id"]
+        self.assertFalse(self.cli("cleanup", unknown, *ended, "--apply")["removed"])
+
+    def test_file_backed_stdin_rejected_without_read(self):
+        self.path.write_bytes(b"Goal: example")
+        with self.path.open("r", encoding="utf-8") as stream, patch("sys.stdin", stream), \
+                redirect_stdout(io.StringIO()) as out:
+            result = main([*self.args, *PASTE])
+            self.assertEqual(stream.tell(), 0)
+            self.assertEqual(result, 30)
+            self.assertEqual(json.loads(out.getvalue())["gap_reason"], "unsafe_stdin")
+        self.assertFalse(self.db.exists())
+
+    def test_manual_mode_requires_live_confirmation_of_the_selection(self):
+        Path(self.args[1]).write_text('[paths]\nstate_dir="local"\n[approval]\nmode="manual_cli"\n',
+                                     encoding="utf-8")
+        args = self.approval(self.proposal(), index=1)
+        for interactive, correct in ((False, False), (True, False), (True, True)):
+            out, err, stream = io.StringIO(), io.StringIO(), io.StringIO()
+            out.isatty = stream.isatty = lambda: interactive
+            def answer(prompt):
+                self.assertIn(args[1], prompt)
+                self.assertIn(args[3], out.getvalue())
+                self.assertIn(args[5], out.getvalue())
+                self.assertIn("SQLite", out.getvalue())
+                return "APPROVE " + args[1] + " 01020304" if correct else "yes"
+            with redirect_stdout(out), redirect_stderr(err), patch("sys.stdin", stream), \
+                    patch("builtins.input", side_effect=answer) as read, \
+                    patch("secrets.token_hex", return_value="01020304"):
+                self.assertEqual(main([*self.args, *args]), 0 if correct else 10)
+                self.assertEqual(read.call_count, int(interactive))
+            if not correct:
+                self.cli("export", args[1], code=2)
+        self.assertEqual(self.cli("export", args[1])["context"]["references"][0]["text"], "SQLite")
+
+    def test_manual_review_does_not_approve_while_waiting(self):
+        Path(self.args[1]).write_text('[paths]\nstate_dir="local"\n[approval]\nmode="manual_cli"\n',
+                                     encoding="utf-8")
+        args = self.approval(self.proposal())
+        out, stream = io.StringIO(), io.StringIO()
+        out.isatty = stream.isatty = lambda: True
+
+        def wait_and_expire(prompt):
+            self.clock.return_value = START + timedelta(days=30)
+            return "APPROVE " + args[1] + " 01020304"
+
+        with redirect_stdout(out), redirect_stderr(io.StringIO()), patch("sys.stdin", stream), \
+                patch("secrets.token_hex", return_value="01020304"):
+            with patch("builtins.input", side_effect=EOFError), \
+                    patch("mah.external_import.ImportReview.approve", side_effect=AssertionError("too early")):
+                self.assertEqual(main([*self.args, *args]), 10)
+            with patch("builtins.input", side_effect=wait_and_expire):
+                self.assertEqual(main([*self.args, *args]), 2)
+        self.cli("export", args[1], code=2)
+
+    def test_upgrade_consumption_once_and_retain_cleaned_status(self):
+        args = self.approval(self.proposal())
+        with closing(sqlite3.connect(self.db)) as db:
+            pending = db.execute("SELECT * FROM reviews").fetchone()
+        self.cli(*args)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            approved = db.execute("SELECT * FROM reviews").fetchone()
+            db.execute("DROP TABLE consumed")
+            db.execute("PRAGMA user_version=0")
+        self.cli("export", args[1])
+        self.change("REPLACE INTO reviews VALUES (?,?,?,?,?,?)", *pending)
+        self.cli(*args, code=2)
+        self.change("REPLACE INTO reviews VALUES (?,?,?,?,?,?)", *approved)
+        self.clock.return_value = START + timedelta(days=31)
+        self.assertTrue(self.cli("cleanup", args[1], "--apply")["removed"])
+        self.change("REPLACE INTO reviews VALUES (?,?,?,?,?,?)", *approved)
+        self.cli("export", args[1], code=2)
+
+    def test_mode_and_state_typos_cannot_select_defaults(self):
+        for settings in ('[approval]\nmod="manual_cli"', '[paths]\nstate_dr="wrong"'):
+            Path(self.args[1]).write_text(settings, encoding="utf-8")
+            self.cli(*PASTE, data=b"Goal: note", code=2)
+        self.assertFalse((self.root / "state").exists())
+
+    def test_file_locations_and_visible_output_with_temporary_home(self):
+        old_args = self.args
+        self.args = ["import"]
+        with patch.dict(os.environ, {"ZMAHARNESS_HOME": str(self.root)}):
+            report = self.proposal()
+            self.assertTrue(self.db.is_file())
+            self.cli(*self.approval(report, 1))
+        self.args = old_args
+        reference = self.cli("export", report["preview"]["review_id"])["context"]["references"][0]
+        self.assertEqual(reference["text"], "SQLite")
+        self.assertTrue(reference["read_only"])
+
+    def test_named_browser_editor_and_app_profile_trees_are_private(self):
+        for name in ("Editor/User/profiles-current/example.json", "cache/LocalAppData/Product/data.json",
+                     "browser/profile.default/places.json", "keys/key.json"):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{}", encoding="utf-8")
+            with self.subTest(name=name), patch("mah.context_bundle._open_input") as opened:
+                self.cli(*FILE, "--whole", "--file", path, code=30)
+                opened.assert_not_called()
+
+    def test_nonlocal_settings_preempt_input_and_mapped_drive_io(self):
+        remote = r"\\example.com\share\offline"
+        with patch("mah.external_cli._read_export", side_effect=AssertionError("unexpected input")), \
+                patch("mah.external_cli.load_config", side_effect=AssertionError("unexpected config")):
+            for args in (["--config", remote + r"\example.toml", "import"], ["import"]):
+                with self.subTest(args=args), patch.dict(os.environ, {"ZMAHARNESS_HOME": remote}):
+                    self.args = args
+                    self.assertIn("拒絕", self.cli(*FILE, "--file", self.path, "--whole", code=2))
+        if os.name == "nt":
+            import ctypes
+
+            self.args = ["--config", str(self.root / "config.toml"), "import"]
+            with patch.object(ctypes.windll.kernel32, "GetDriveTypeW", return_value=4), \
+                    patch.object(Path, "lstat", side_effect=AssertionError("unexpected remote stat")):
+                self.assertIn("拒絕", self.cli("preview", "a" * 32, code=2))
