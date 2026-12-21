@@ -31,9 +31,12 @@ CARD_KEYS = {
 
 
 def parser():
+    from .external_cli import add_import_parser
+
     root = argparse.ArgumentParser(prog="mah", description=f"{BRAND_NAME} 派工與授權")
     root.add_argument("--config", type=Path, help="本機 TOML 設定檔")
     groups = root.add_subparsers(dest="group", required=True)
+    add_import_parser(groups)
     bundle = groups.add_parser("bundle").add_subparsers(dest="action", required=True)
     bundle_create = bundle.add_parser("create")
     bundle_create.add_argument("--repo", type=Path, required=True)
@@ -596,6 +599,12 @@ def main(argv=None):
             stream.reconfigure(encoding="utf-8")
     args = parser().parse_args(argv)
     try:
+        if args.group == "import":
+            from .external_cli import import_command
+
+            report = import_command(args)
+            output(report)
+            return 30 if "gap_reason" in report else 0
         if args.group == "preflight":
             report = api.preflight(args.repo, args.adapter, args.config, args.model)
             output(report)
