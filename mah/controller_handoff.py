@@ -101,13 +101,12 @@ def _progress(old, new):
     if old["delivery_id"] is not None and old["delivery_id"] != new["delivery_id"]:
         return False
     first, last = old["delivery"], new["delivery"]
-    if first in _INVALID | {"integrated"} and first != last:
+    if first in _INVALID | {"integrated", "blocked"} and first != last:
         return False
-    if first in _DELIVERY and first != "none" and last not in _INVALID:
+    if (first in _DELIVERY and first != "none" and last not in _INVALID
+            and (first, last) != ("pending", "blocked")):
         if last not in _DELIVERY or _DELIVERY.index(first) > _DELIVERY.index(last):
             return False
-    if first == "blocked" and last in {None, "none"}:
-        return False
     return all(old["evidence"][k] is None or old["evidence"][k] == new["evidence"][k]
                for k in _FIXED_PROOFS)
 
@@ -123,6 +122,9 @@ def _balance_progress(old, new):
 
 
 def _check_successor(previous, packet):
+    require(packet["schema_version"] >= previous["schema_version"], "Handoff version regressed")
+    if previous.get("worker_check_id") is not None:
+        require(packet.get("worker_check_id") == previous["worker_check_id"], "Worker check changed")
     frozen = ("goal", "constraints", "acceptance", "baseline_sha256")
     require(packet["created_at"] >= previous["created_at"]
             and all(packet[k] == previous[k] for k in frozen), "Task contract changed")
@@ -187,7 +189,10 @@ _ACTIONS = ("observe", "collect", "verify", "integrate", "continue_controller")
 
 
 def _snapshot(packet, anchor, live, now):
-    fields(live, ("packet_sha256", "observed_at", "baseline_sha256", "safe_apply", "workers", "grants"))
+    extra = ("worker_check_id",) if packet["schema_version"] == 2 else ()
+    fields(live, ("packet_sha256", "observed_at", "baseline_sha256", "safe_apply", "workers", "grants", *extra))
+    if packet.get("worker_check_id") is not None:
+        require(live["worker_check_id"] == packet["worker_check_id"], "worker_check_changed")
     require(digest(live["packet_sha256"]) and live["packet_sha256"] == anchor, "wrong_head")
     require(digest(live["baseline_sha256"]) and live["baseline_sha256"] == packet["baseline_sha256"],
             "source_drift")
@@ -266,7 +271,7 @@ def _grant_issue(old, live, workers, observations, now, local_review_run_id):
     return None
 
 
-def _consistent(worker, scope):
+def _consistent(worker, scope, *, pinned_check):
     proof = worker["evidence"]
     run, process, delivery = worker["run"], worker["process"], worker["delivery"]
     changed = worker["changed_files"]
@@ -287,7 +292,10 @@ def _consistent(worker, scope):
     if delivery not in {None, "none"} and run in {"RESERVED", "PREPARED", "LAUNCHING", "RUNNING"}:
         return False
     if run == "DELIVERED" and delivery not in {None, "ready", "blocked"}:
-        return False
+        # A new gate check does not roll the Run back to COLLECTING. Only
+        # the exact pending check anchored by this lease can be continued.
+        if not (pinned_check and delivery == "pending" and worker["delivery_id"] and proof["receipt_sha256"]):
+            return False
     if run == "SUCCEEDED" and worker["template"] == "delegate-implement" and delivery not in {
             None, "verified", "accepted", "integrated"}:
         return False
@@ -302,13 +310,14 @@ def _consistent(worker, scope):
     return True
 
 
-def _step(old, live, scope):
+def _step(old, live, scope, *, waiting, pinned_check):
     """One local transition from independent observations. Never infer exit from Run state."""
     run, process, delivery = live["run"], live["process"], live["delivery"]
     proof = live["evidence"]
     if not _same_binding(old, live):
         return "reconcile", "worker_changed"
-    if not (_progress(old, live) and _consistent(old, scope) and _consistent(live, scope)):
+    if not (_progress(old, live) and _consistent(old, scope, pinned_check=pinned_check)
+            and _consistent(live, scope, pinned_check=pinned_check)):
         return "reconcile", "conflicting_evidence"
     if old["failure"] and run not in _TERMINAL - {"SUCCEEDED"}:
         return "reconcile", "failure_unresolved"
@@ -318,6 +327,11 @@ def _step(old, live, scope):
         return "observe", None
     if process != "exited" or not proof["exit_sha256"]:
         return "reconcile", "exit_unproven"
+    if waiting and run in {"COLLECTING", "DELIVERED"}:
+        if delivery == "none":
+            return "observe", "collection_pending"
+        if delivery == "pending" and live["delivery_id"] and proof["receipt_sha256"]:
+            return "observe", "gate_pending"
     if run in _TERMINAL - {"SUCCEEDED"} or delivery in _INVALID | {"blocked", "pending"}:
         return "inspect", "failed_or_blocked"
     if run == "COLLECTING" and delivery == "none":
@@ -343,11 +357,14 @@ def _step(old, live, scope):
 
 def reconcile_takeover(raw: bytes, snapshot: dict, *, current: ControllerLease,
                        presented: ControllerLease, now: int, intent: str | None = None,
-                       local_review_run_id: str | None = None) -> Takeover:
+                       local_review_run_id: str | None = None, waiting_run_id: str | None = None) -> Takeover:
     """Plan from a trusted current head and a fresh host snapshot.
 
     Snapshot keys are packet_sha256, baseline_sha256, observed_at, safe_apply,
-    grants and workers. Project the authoritative journal and process tree
+    grants and workers. Version 2 also binds the observed worker_check_id.
+    A host observing an active collector or pending check may name that
+    waiting_run_id to restrict the next action to passive observation.
+    Project the authoritative journal and process tree
     into OBSERVATION rows with observed_at and integrity='consistent' only
     after checking Run/process identity, checker exit, receipt bindings,
     approvals and evidence hashes (including meter and cost receipts).
@@ -398,7 +415,8 @@ def reconcile_takeover(raw: bytes, snapshot: dict, *, current: ControllerLease,
                 approval |= issue in {"expired", "exhausted", "inactive_grant", "scope_changed"}
         for old in packet["workers"]:
             key = old["run_id"]
-            step, issue = _step(old, workers[key], scopes[old["grant_id"]])
+            step, issue = _step(old, workers[key], scopes[old["grant_id"]], waiting=key == waiting_run_id,
+                                pinned_check=len(workers) == 1 and packet.get("worker_check_id") is not None)
             plans[key] = step
             if issue:
                 reasons.add(issue)

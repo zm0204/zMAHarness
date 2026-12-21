@@ -5,13 +5,16 @@ writers, it does not authenticate a person with access to the same account.
 """
 from contextlib import closing, contextmanager
 from dataclasses import asdict
+from hashlib import sha256
 import json
 import os
+import sqlite3
 
+from . import joint_checkpoint
 from .controller_handoff import ControllerLease, project_handoffs, validate_controller_lease
 from .db import connect_read_only, transaction
-from .handoff_packet import HandoffError, build_handoff_packet, identifier, require, verify_handoff_packet
-from .ledger import IDENTIFIER, LedgerError, timestamp, valid_id
+from .handoff_packet import HandoffError, build_handoff_packet, digest, identifier, require, verify_handoff_packet
+from .ledger import DELEGATE_TEMPLATE, IDENTIFIER, LedgerError, bound_scope, timestamp, valid_id
 
 
 def add_commands(joint):
@@ -23,6 +26,8 @@ def add_commands(joint):
     read.add_argument("--intent", help="選填，例如 retry 會標示需要另行同意")
     for parser in (send, read):
         parser.add_argument("--task-id", required=True)
+    for parser in (send, joint.choices["integrate"]):
+        parser.add_argument("--confirm-controller-sha256", help="現任主控檢閱交接後的檔案差異後，提供 takeover 的確認雜湊")
     for name, parser in joint.choices.items():
         if name != "list":
             parser.add_argument("--controller", required=parser in (send, read), help="主控公開代稱")
@@ -60,21 +65,47 @@ def _key(task_id):
 
 
 def _journal(db, task_id):
+    try:
+        return _read_journal(db, task_id)
+    except HandoffError:
+        raise
+    except (sqlite3.Error, ValueError, TypeError, KeyError, RecursionError):
+        # SQLite may quote invalid UTF-8 or JSON in its diagnostic.
+        raise HandoffError("Invalid handoff history. Check the complete ledger before continuing") from None
+
+
+def _read_journal(db, task_id):
     """Untrusted packet bytes, detached ledger anchors, and an independent head pin."""
-    pin = db.execute("SELECT value FROM schema_meta WHERE key=?", (_key(task_id),)).fetchone()
-    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='joint_handoffs'").fetchone():
-        require(pin is None, "Missing handoff history")
+    if os.name == "nt":
+        for row in db.execute("SELECT task_key, content_json FROM cards WHERE task_key=? COLLATE NOCASE "
+                              "AND task_key<>?", (task_id, task_id)):
+            if (json.loads(row["content_json"]).get("delivery_scope") or {}).get("joint_task"):
+                if identifier(row["task_key"]):
+                    raise HandoffError(f"Use the recorded task spelling: {row['task_key']}")
+                raise HandoffError("Check the original task spelling")
+    key = _key(task_id)
+    pin = db.execute("SELECT value FROM schema_meta WHERE key=?", (key,)).fetchone()
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' "
+                                      "AND name IN ('joint_handoffs','joint_packets')")}
+    anchors = db.execute("SELECT epoch, anchor FROM joint_handoffs WHERE task=? ORDER BY epoch",
+                         (key,)).fetchall() if "joint_handoffs" in tables else []
+    packets = db.execute("SELECT epoch, packet FROM joint_packets WHERE task=? ORDER BY epoch",
+                         (key,)).fetchall() if "joint_packets" in tables else []
+    if not pin and not anchors and not packets:
         return None, [], None
-    rows = db.execute("""SELECT h.epoch, h.anchor, p.packet FROM joint_handoffs h
-                         LEFT JOIN joint_packets p ON p.task=h.task AND p.epoch=h.epoch
-                         WHERE h.task=? ORDER BY h.epoch""", (_key(task_id),)).fetchall()
-    if not pin and not rows:
-        return None, [], None
-    require(pin and rows and all(r["epoch"] == i for i, r in enumerate(rows, 1)),
-            "Incomplete handoff history")
+    require(pin and anchors and len(anchors) == len(packets)
+            and all(a[0] == p[0] == i for i, (a, p) in enumerate(zip(anchors, packets), 1)),
+            "Incomplete handoff history. Restore the complete ledger before continuing")
     saved = json.loads(pin[0])
-    events = [(row["packet"], row["anchor"]) for row in rows]
-    head = project_handoffs(task_id, saved["origin"], events)
+    events = [(p[1], a[1]) for a, p in zip(anchors, packets)]
+    require(type(saved) is dict and saved.keys() == {"origin", "head", "card_sha256"}
+            and digest(saved["card_sha256"]) and type(saved["head"]) is dict
+            and type(saved["head"].get("handoff_epoch")) is int
+            and saved["head"]["handoff_epoch"] == len(anchors), "Handoff head mismatch")
+    try:
+        head = project_handoffs(task_id, saved["origin"], events)
+    except HandoffError as exc:
+        raise HandoffError(f"{exc}. Inspect the complete handoff history before continuing") from None
     require(len(events) == head.handoff_epoch and saved["head"] == asdict(head), "Handoff head mismatch")
     return head, events, saved
 
@@ -108,11 +139,13 @@ def _result(head):
                 epoch=head.handoff_epoch, lease=_lease(head))
 
 
-def transfer(manager, storage, task_id, *, controller, to, operation_id, lease=None):
+def transfer(manager, storage, task_id, *, controller, to, operation_id, lease=None, confirmation=None):
+    from . import joint_recovery
     from .joint_observation import observe, packet_record
 
     with _writer(manager, task_id), transaction(manager.database) as db:
         head, events, saved = _journal(db, task_id)
+        last = None
         if head is None:
             head = ControllerLease(task_id, controller, 0, None)
         else:
@@ -126,7 +159,13 @@ def transfer(manager, storage, task_id, *, controller, to, operation_id, lease=N
                 require(to == head.controller_id, "Conflicting operation replay")
                 return _result(head)
         _present(head, controller, lease)
-        observed = observe(manager, storage, task_id, saved)
+        observed = joint_recovery.transfer_observation(manager, storage, task_id, saved, last) if saved else None
+        if observed is None:
+            observed = observe(manager, storage, task_id, saved)
+            require(observed.status["integration"] or "controller_changes" in observed.status,
+                    "Cannot verify controller files. Inspect joint status before transfer")
+            review = joint_checkpoint.review(observed.status, last, head) if last else {}
+            joint_checkpoint.confirm(review, confirmation)
         raw, anchor = build_handoff_packet(packet_record(observed, head, to, operation_id))
         if not saved:
             saved = dict(origin=controller, card_sha256=observed.record.card_sha256)
@@ -136,13 +175,30 @@ def transfer(manager, storage, task_id, *, controller, to, operation_id, lease=N
         return _result(candidate)
 
 
-def _takeover(manager, storage, head, events, saved, controller, lease, intent=None):
-    from .joint_observation import observe, plan
+def _takeover(manager, storage, head, events, saved, controller, lease, intent=None, *, restore=False):
+    from . import joint_recovery
+    from .joint_observation import observe, plan, restore_report
 
     require(head is not None, "No controller transfer recorded")
     presented = _present(head, controller, lease)
+    pending = joint_recovery.pending(manager, storage, head.task_id, saved, intent=intent)
+    if pending:
+        packet = verify_handoff_packet(events[-1][0], expected_sha256=head.packet_sha256)
+        return _result(head) | pending | dict(packet=packet)
     snapshot = observe(manager, storage, head.task_id, saved)
-    return _result(head) | plan(manager, snapshot, events[-1][0], head, presented, intent)
+    result = _result(head) | plan(manager, snapshot, events[-1][0], head, presented, intent)
+    if restore:
+        restore_report(storage, snapshot, result)
+    review = joint_checkpoint.review(snapshot.status, result["packet"], head)
+    if review.get("sealed_controller_changed"):
+        result["reasons"].append("sealed_controller_changed")
+        return result | review | dict(next="reconcile", action="reconcile")
+    if result["next"] == "integrate" and not result["integration"]:
+        require(snapshot.status.get("controller_changes"), "Cannot verify controller files. Inspect joint status")
+        result["controller_checkpoint"] = snapshot.status["controller_changes"]
+        if review:
+            result.update(next="review_controller_changes", action="review_controller_changes")
+    return result | review
 
 
 def takeover(manager, storage, task_id, *, controller, lease=None, intent=None):
@@ -150,9 +206,10 @@ def takeover(manager, storage, task_id, *, controller, lease=None, intent=None):
         head, events, saved = _journal(db, task_id)
         # Discovery by the named successor is read-only. Every write must
         # supply the complete lease, even when a controller name is reused.
+        restore = lease is not None and intent is None
         if head and lease is None:
             lease = _lease(head)
-        return _takeover(manager, storage, head, events, saved, controller, lease, intent)
+        return _takeover(manager, storage, head, events, saved, controller, lease, intent, restore=restore)
 
 
 def _tasks(manager):
@@ -164,7 +221,12 @@ def _tasks(manager):
             tid = row["task_key"]
             if not joint or joint.get("integrated") or not identifier(tid):
                 continue
-            head, _, _ = _journal(db, tid)
+            try:
+                head, _, _ = _journal(db, tid)
+            except HandoffError:
+                tasks.append(dict(task_id=tid, controller=None, epoch=None, worker_state=None,
+                                  next="reconcile", reasons=["invalid_handoff_history"]))
+                continue
             run = db.execute("SELECT state FROM runs WHERE run_id=?", (joint["worker"]["run_id"],)).fetchone()
             tasks.append(dict(task_id=tid, controller=head.controller_id if head else None,
                               epoch=head.handoff_epoch if head else 0, worker_state=run["state"] if run else None))
@@ -189,13 +251,17 @@ def _check_task(db, storage, tid):
 
 
 def _command(manager, storage, args, invoke):
+    from . import joint_recovery
+
     action = args.action
+    recovery = None
     if action == "list":
         return _tasks(manager)
     tid = args.task_id
+    confirmation = getattr(args, "confirm_controller_sha256", None)
     if action == "handoff":
         return transfer(manager, storage, tid, controller=args.controller, to=args.to,
-                        operation_id=args.operation_id, lease=args.lease)
+                        operation_id=args.operation_id, lease=args.lease, confirmation=confirmation)
     if action == "takeover":
         return takeover(manager, storage, tid, controller=args.controller, lease=args.lease, intent=args.intent)
     if action == "status" and not (args.controller or args.lease):
@@ -212,8 +278,11 @@ def _command(manager, storage, args, invoke):
                 _present(head, args.controller, args.lease)
                 require(action not in ("prepare", "dispatch"),
                         "Redispatch requires separate user approval and a new card")
-                result = _takeover(manager, storage, head, events, saved, args.controller, args.lease)
+                result = _takeover(manager, storage, head, events, saved, args.controller, args.lease,
+                                   restore=action == "report")
                 if action == "status":
+                    if result["next"] == "recover_apply":
+                        return result
                     # Paths belong to local status, never the portable packet.
                     from . import joint_service
 
@@ -223,6 +292,9 @@ def _command(manager, storage, args, invoke):
                         status.pop("next_instruction", None)
                     elif status.get("next_instruction"):
                         status["next_instruction"] += " 兩步都要帶 --controller 與當前 --lease。"
+                    for field in ("controller_diff", "controller_review_sha256", "reasons"):
+                        if field in result:
+                            status[field] = result[field]
                     return status | dict(next=result["next"], controller_files=joint["controller"]["write_scope"],
                                          shared_files=joint["shared"])
                 if result["next"] == "await_user_decision":
@@ -242,16 +314,32 @@ def _command(manager, storage, args, invoke):
                                 "請用 --report-sha256 指定使用者看過的最新報告")
                 allowed = {"await_user_decision": {"apply", "reject"}, "recover_apply": {"recover"},
                            "accept_worker": {"accept-worker"}, "integrate": {"integrate"},
+                           "review_controller_changes": {"integrate"},
                            "accept": {"accept"}, "report": {"report"}}
+                if action == "accept-worker" and result["next"] == "observe" and "collection_pending" in result["reasons"]:
+                    raise LedgerError(30, "Worker collection busy. Observe and check joint takeover later")
                 require(action in allowed.get(result["next"], ()), "Action blocked. Check joint takeover")
+                if action == "integrate":
+                    joint_checkpoint.confirm(result, confirmation)
+                if action == "recover":
+                    recovery = result
             else:
                 require(args.lease is None, "Unknown controller lease")
+                require(confirmation is None, "No controller transfer recorded")
                 if action != "prepare":
                     _check_task(db, storage, tid)
+                if action == "recover":
+                    recovery = joint_recovery.pending(manager, storage, tid, None)
+        if action == "recover":
+            require(recovery, "No pending writeback")
+            return joint_recovery.recover(manager, recovery)
+        if action == "integrate" and head:
+            with joint_checkpoint.bind(tid, result):
+                return invoke()
         if action != "dispatch":
             return invoke()
-    # Dispatch waits synchronously. A first transfer requires the already
-    # reserved, unique Worker Run. Releasing here permits observing it live.
+    # Dispatch waits synchronously. A first transfer waits for a confirmed
+    # launch. Releasing here permits observing the live Worker.
     return invoke()
 
 
@@ -262,33 +350,71 @@ def command(manager, storage, args, invoke):
         raise LedgerError(10, str(exc)) from exc
 
 
+def _direct_binding(db, args):
+    """Resolve the entire command target in one SQLite snapshot."""
+    delivery = run = None
+    if args.group == "dispatch":
+        grant_id = args.grant
+    else:
+        if args.group == "delivery":
+            delivery = db.execute("SELECT * FROM deliveries WHERE delivery_id=?", (args.delivery_id,)).fetchone()
+            if not delivery:
+                raise LedgerError(20, "Delivery does not exist")
+        run_id = delivery["run_id"] if delivery else args.run_id
+        run = db.execute("SELECT grant_id, task_sha256 FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        if not run:
+            raise LedgerError(20, "Run does not exist")
+        grant_id = run["grant_id"]
+    row = db.execute("""SELECT task_key, card_id, content_json, content_sha256, dispatch_scope_json
+                        FROM cards JOIN grants USING(card_id) WHERE grant_id=?""", (grant_id,)).fetchone()
+    if not row:
+        if args.group == "dispatch" and getattr(args, "template", None) != DELEGATE_TEMPLATE:
+            # Non-writing adapters perform their own configuration and grant checks.
+            return None
+        raise LedgerError(10, "Missing Grant or card binding")
+    if sha256(row["content_json"].encode()).hexdigest() != row["content_sha256"]:
+        raise LedgerError(10, "Invalid command card")
+    content = json.loads(row["content_json"])
+    scope = content.get("delivery_scope") or {}
+    saved = json.loads(row["dispatch_scope_json"] or "{}")
+    if scope.get("joint_task") != (saved.get("delivery_scope") or {}).get("joint_task"):
+        raise LedgerError(10, "Joint Grant binding mismatch")
+    if "joint_task" not in scope:
+        return None
+    joint = scope["joint_task"]
+    tid = row["task_key"]
+    try:
+        target = scope["snapshot"]["run_id"]
+        valid = (joint["task_id"] == tid == content["task_key"]
+                 and saved == bound_scope(content, row["content_sha256"])
+                 and (joint.get("integrated") or joint["worker"]["run_id"] == target)
+                 and (run is None or (run_id == target and run["task_sha256"] == content["task_sha256"])))
+    except (KeyError, TypeError, ValueError):
+        valid = False
+    if not valid:
+        raise LedgerError(10, "Invalid joint command binding")
+    return tid, row["card_id"], row["content_sha256"], grant_id, target, tuple(delivery) if delivery else None
+
+
 @contextmanager
 def guard_direct(manager, args):
     """Prevent bypass through generic Run and Delivery commands."""
-    if args.group == "delivery" and args.action == "show":
-        yield
-        return
     with closing(connect_read_only(manager.database)) as db:
-        if args.group == "dispatch":
-            select, key = "SELECT ?", args.grant
-        elif args.group == "delivery":
-            select, key = ("SELECT grant_id FROM runs JOIN deliveries USING(run_id) WHERE delivery_id=?",
-                           args.delivery_id)
-        else:
-            select, key = "SELECT grant_id FROM runs WHERE run_id=?", args.run_id
-        row = db.execute("SELECT content_json FROM cards JOIN grants USING(card_id) WHERE grant_id=("
-                         + select + ")", (key,)).fetchone()
-    joint = (json.loads(row[0]).get("delivery_scope") or {}).get("joint_task") if row else None
-    if not joint:
+        db.execute("BEGIN")
+        binding = _direct_binding(db, args)
+    if not binding or (args.group == "delivery" and args.action == "show"):
         yield
         return
-    tid = joint["task_id"]
+    tid = binding[0]
     with _writer(manager, tid):
         with closing(connect_read_only(manager.database)) as db:
             db.execute("BEGIN")
             try:
+                require(_direct_binding(db, args) == binding, "Joint command target changed")
+                if args.group in {"verify", "accept", "reject", "reject-result"}:
+                    raise LedgerError(10, "共同開發 Run 的驗收與決定只能走共同流程，請先查 mah joint status")
                 if _journal(db, tid)[0]:
-                    raise LedgerError(10, "Controller fenced. Use joint takeover")
+                    raise LedgerError(10, "Controller fenced. Use mah joint takeover")
             except HandoffError as exc:
                 raise LedgerError(10, str(exc)) from exc
         yield

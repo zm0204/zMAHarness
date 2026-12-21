@@ -22,13 +22,14 @@ import shutil
 import subprocess
 from uuid import uuid4
 
-from . import candidate_review, collaboration, delegate_workspace as dw, joint_report, safe_apply
+from . import candidate_review, collaboration, delegate_workspace as dw, joint_checkpoint, joint_report, safe_apply
 from .atomic_io import atomic_write
 from .delegate_card import delegate_card_text
 from .delegate_prepare import check_t5_cooldown, check_write_version, claude_write_adapter
 from .delivery_artifact import DeliveryLimits, _authorization as artifact_authorization
 from .delivery_ledger import joint_expiry
 from .delivery_service import DeliveryService, digest as service_digest, snapshot_scope
+from .joint_integration_recovery import pending_proposal
 from .ledger import DELEGATE_TEMPLATE, IDENTIFIER, SHA256, TEMPLATE_TIMEOUTS, LedgerError, timestamp, valid_id
 from .run_manager import _publish, check_write_task
 
@@ -155,17 +156,30 @@ def _can_continue(record, now, *, verified=False):
             and record.grant_used_dispatches == record.grant_max_dispatches == 1)
 
 
-def status(manager, storage, task_id):
+def status(manager, storage, task_id, *, include_checkpoint=False):
     state = _load(storage, task_id)
     joint = collaboration.inspect_joint_task(manager, storage, card_id=state["card_id"])
     out = {"task_id": task_id, "card_id": state["card_id"], "joint": asdict(joint),
            "controller_workspace": None, "integration": None, "applied": None}
     try:
         _, pair = collaboration.open_joint_pair(manager, storage, card_id=state["card_id"])
-        out["controller_workspace"] = str(pair.controller.workspace)
     except LedgerError:
         pass
+    else:
+        out["controller_workspace"] = str(pair.controller.workspace)
+        if include_checkpoint and joint.controller_state in ("ready", "pending"):
+            out.update(joint_checkpoint.capture(pair))
     run_id = state.get("integration_run_id")
+    if not run_id and joint.worker_run and joint.worker_run["state"] == "SUCCEEDED":
+        # A status query previews the verified binding only. The writer will
+        # re-read it under the task lock before repairing the service cache.
+        try:
+            pending = pending_proposal(manager, storage, task_id, state)
+        except LedgerError:
+            return out | dict(next="stop_and_inspect", integration_conflict=True,
+                              reasons=["invalid_integration_proposal"])
+        if pending:
+            out["pending_integration"] = pending
     if run_id and manager.ledger.get_run(run_id) is not None:
         service = DeliveryService(manager)
         result = service.result(run_id)
@@ -354,11 +368,16 @@ def _integration_task(task_id, review_sha256):
     return f"Integrate joint task {task_id} from sealed review {review_sha256}".encode("utf-8")
 
 
-def _create_integration_card(manager, storage, task_id, state, record):
+def _create_integration_card(manager, storage, task_id, state, record, *, checkpoint=None):
     root = _root(storage, task_id)
+    archive = root / "review-archive"
+    if checkpoint is not None:
+        # A save during sealing must not occupy the only archive slot for a
+        # later, reviewed attempt. Only the checked seal can become a card.
+        archive /= uuid4().hex
     sealed = collaboration.seal_joint_review(manager, storage, grant_id=record.grant_id,
-                                             archive_root=root / "review-archive")
-    candidate_review.verify_candidate(sealed)
+                                             archive_root=archive)
+    joint_checkpoint.verify_seal(candidate_review.verify_candidate(sealed), checkpoint)
     joint = _scope(manager, record.card_id)["joint_task"]
     plan = joint.get("integration_acceptance_plan")
     _require(plan, "The approved joint card has no integration acceptance plan", 10)
@@ -370,6 +389,15 @@ def _create_integration_card(manager, storage, task_id, state, record):
     )
     _require(_changed(sealed.path / "candidate", snapshot.workspace, writes),
              "The joint candidate has no changes to integrate", 10)
+    card_id = "joint-int-" + uuid4().hex[:16]
+    card_sha = manager.ledger.create_card(card_id, **_integration_proposal(record, joint, sealed, snapshot))
+    state.update(integration_card_id=card_id, integration_card_sha256=card_sha, integration_run_id=run_id)
+    _save(storage, task_id, state)
+
+
+def _integration_proposal(record, joint, sealed, snapshot):
+    """Build the same exact proposal from the original approval for creation and recovery."""
+    plan = joint["integration_acceptance_plan"]
     policy = {"kind": "diff", "core_version": "directory-v1", "limits": asdict(DeliveryLimits()),
               "modules": [], "module_roots": []}
     scope = snapshot_scope(snapshot, policy, plan) | {"joint_task": {
@@ -387,17 +415,20 @@ def _create_integration_card(manager, storage, task_id, state, record):
         "joint_card_sha256": record.card_sha256,
         "joint_grant_id": record.grant_id,
     }}
-    card_id = "joint-int-" + uuid4().hex[:16]
-    card_sha = manager.ledger.create_card(
-        card_id, repo_root=str(record.repo), task_key=record.task_id, trigger_ids=["T5"],
+    return dict(
+        repo_root=str(record.repo), task_key=record.task_id, trigger_ids=["T5"],
         prepare_mode="explicit", allowed_templates=[DELEGATE_TEMPLATE], allowed_targets=[INTEGRATOR],
         max_dispatches=1, ttl_minutes=60, timeout_seconds=INTEGRATION_TIMEOUT_SECONDS,
         workspace_path=str(snapshot.workspace),
         task_sha256=sha256(_integration_task(record.task_id, sealed.receipt_sha256)).hexdigest(),
         delivery_scope=scope,
     )
-    state.update(integration_card_id=card_id, integration_card_sha256=card_sha, integration_run_id=run_id)
-    _save(storage, task_id, state)
+
+
+def _sealed_review(record, scope):
+    joint = scope["joint_task"]
+    return candidate_review.SealedCandidate(record.task_id, joint["integrated_task_sha256"],
+                                            Path(joint["integrated_review_path"]), joint["integrated_review_sha256"])
 
 
 def integrate(manager, storage, task_id, *, approval_mode="codex_prompt"):
@@ -410,7 +441,9 @@ def integrate(manager, storage, task_id, *, approval_mode="codex_prompt"):
     record = _record(manager, state)
     _require(record.grant_id is not None, "The joint card has not been approved", 10)
     _require(_can_continue(record, timestamp(_now(manager))), "Joint approval expired or closed", 12)
-    if run_id and manager.ledger.get_run(run_id) is not None:
+    existing = run_id if run_id and manager.ledger.get_run(run_id) is not None else None
+    checkpoint = joint_checkpoint.expected(task_id, existing)
+    if existing:
         return DeliveryService(manager).collect(run_id)
     worker_grant = manager.ledger.get_grant(record.grant_id)
     # Integration inherits the user's one approval of the joint card, so that approval must still hold.
@@ -418,8 +451,22 @@ def integrate(manager, storage, task_id, *, approval_mode="codex_prompt"):
              and worker_grant["expires_at"] > timestamp(_now(manager)),
              "The joint approval has expired or closed; ask the user to approve a new joint card", 12)
     if not state.get("integration_card_id"):
-        _create_integration_card(manager, storage, task_id, state, record)
+        pending = pending_proposal(manager, storage, task_id, state)
+        if pending:
+            state.update(pending)
+            _save(storage, task_id, state)
+        else:
+            _create_integration_card(manager, storage, task_id, state, record, checkpoint=checkpoint)
     card_id, card_sha, run_id = state["integration_card_id"], state["integration_card_sha256"], state["integration_run_id"]
+    scope = _scope(manager, card_id)
+    sealed = _sealed_review(record, scope)
+    review = candidate_review.verify_candidate(sealed)
+    joint_checkpoint.verify_seal(review, checkpoint)
+    snapshot = _snapshot(scope)
+    edits = _changed(sealed.path / "candidate", snapshot.workspace, sorted(scope["write_scope"]))
+    _require({p: sha256(text.encode("utf-8")).hexdigest() for p, text in edits.items()}
+             == {p: c["after_sha256"] for p, c in review["candidate"]["changes"].items()},
+             "Integration edits differ from the sealed review", 10)
     grant = _grant_for(manager, card_id)
     manual = approval_mode != "codex_prompt" or worker_grant["approved_via"] != "codex_prompt"
     if grant is None:
@@ -431,13 +478,6 @@ def integrate(manager, storage, task_id, *, approval_mode="codex_prompt"):
                                 and grant["approval_evidence"] == "interactive_terminal_confirmation"),
                  "整合卡必須由使用者在終端親手核准", 10)
         grant_id = grant["grant_id"]
-    scope = _scope(manager, card_id)
-    snapshot = _snapshot(scope)
-    joint = scope["joint_task"]
-    sealed = candidate_review.SealedCandidate(record.task_id, joint["integrated_task_sha256"],
-                                              Path(joint["integrated_review_path"]), joint["integrated_review_sha256"])
-    candidate_review.verify_candidate(sealed)
-    edits = _changed(sealed.path / "candidate", snapshot.workspace, sorted(scope["write_scope"]))
     task = _integration_task(record.task_id, sealed.receipt_sha256)
     task_hash = sha256(task).hexdigest()
     manager.ledger.check_and_reserve(

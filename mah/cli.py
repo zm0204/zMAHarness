@@ -712,8 +712,10 @@ def main(argv=None):
             output(joint_command(manager, config, args))
             return 0
         run = ledger.get_run(args.run_id) if getattr(args, 'run_id', None) else None
-        if args.group == 'delivery' or (run is not None and run['template'] == 'delegate-implement'
-                and args.group in {'collect', 'verify', 'accept', 'reject', 'reject-result', 'resolve'}):
+        needs_run = args.group in {'collect', 'verify', 'accept', 'reject', 'reject-result', 'resolve'}
+        if needs_run and run is None:
+            raise LedgerError(2, "Run does not exist")
+        if args.group == 'delivery' or (needs_run and run['template'] == DELEGATE_TEMPLATE):
             from .delivery_service import DeliveryService
             from .joint_handoff import guard_direct
             with guard_direct(manager, args):

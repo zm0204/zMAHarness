@@ -254,6 +254,17 @@
 !/mah/collaboration.py
 !/mah/joint_service.py
 !/mah/joint_handoff.py
+!/mah/joint_recovery.py
+!/mah/joint_checkpoint.py
+!/tests/v2/test_joint_grant_races.py
+!/tests/v2/test_joint_recovery.py
+!/tests/v2/test_joint_pending.py
+!/tests/v2/test_joint_handoff_guards.py
+!/tests/v2/test_joint_checkpoint.py
+!/mah/joint_integration_recovery.py
+!/tests/v2/test_joint_integration_recovery.py
+!/tests/v2/test_joint_report_recovery.py
+!/tests/v2/test_joint_direct.py
 !/mah/joint_observation.py
 !/tests/v2/test_joint_handoff.py
 !/tests/v2/test_joint_handoff_cli.py

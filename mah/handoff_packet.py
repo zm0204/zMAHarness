@@ -59,13 +59,16 @@ _SENSITIVE = re.compile(
 )
 _MARKER = re.compile(
     r"\b(?:basic|pwd|auth)\s+\S|"
-    r"(?<![a-z0-9])(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|ya29\.|eyJ[\w-]+\.|"
+    r"(?<![a-z0-9])(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprsce]-|xapp-|ya29\.|eyJ[\w-]+\.|"
     r"AKIA|ASIA|AIza|glpat-|npm_|pypi-|hf_|SG\.)[a-z0-9_-]{3,}",
     re.IGNORECASE,
 )
 _ALIAS = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
 _SCOPED_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}")
 _MODEL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}")
+# Provider:model and org/model:tag are valid. Absolute paths and URI
+# schemes with an opaque payload must not pass as provider labels.
+_URI = re.compile(r"(?:file|https?|ftp|sftp|ssh|git|s3|gs|data|urn|mailto|tel|javascript|blob|about):", re.I)
 _COMPONENT = re.compile(r"[\w.-]+")
 _OPAQUE = re.compile(r"[a-zA-Z0-9]{28,}")
 _PRIVATE_FILE_STEMS = frozenset({
@@ -120,7 +123,8 @@ def scoped_identifier(value):
 
 def model_identifier(value):
     if (type(value) is not str or not _MODEL_ID.fullmatch(value)
-            or value.endswith(("/", ":")) or "://" in value or "//" in value or ".." in value):
+            or value.endswith(("/", ":")) or ":/" in value or "//" in value or ".." in value
+            or _URI.match(value)):
         return False
     return _clean(value, alias=True)
 
@@ -222,12 +226,21 @@ def validate_worker(worker, *, live=False):
 
 
 def _validate(packet):
+    require(type(packet) is dict and type(packet.get("schema_version")) is int
+            and packet["schema_version"] in (1, 2), "Unsupported packet version")
+    extra = ("worker_check_id", "controller_changes") if packet["schema_version"] == 2 else ()
     fields(packet, ("schema_version", "task_id", "operation_id", "handoff_epoch",
                     "previous_packet_sha256", "from_controller", "to_controller", "created_at",
                     "goal", "constraints", "acceptance", "baseline_sha256", "grants", "workers",
-                    "decisions", "open_objections", "next_steps"))
-    require(type(packet["schema_version"]) is int and packet["schema_version"] == 1,
-            "Unsupported packet version")
+                    "decisions", "open_objections", "next_steps", *extra))
+    if extra:
+        check = packet["worker_check_id"]
+        require(check is None or type(check) is str and re.fullmatch("[a-f0-9]{32}", check),
+                "Invalid Worker check")
+        changes = packet["controller_changes"]
+        require(changes is None or type(changes) is dict and len(changes) <= MAX_ITEMS
+                and all(_file(p) and digest(value) for p, value in changes.items()),
+                "Invalid controller file summary")
     require(all(identifier(packet[k]) for k in ("task_id", "from_controller", "to_controller"))
             and scoped_identifier(packet["operation_id"])
             and packet["from_controller"] != packet["to_controller"], "Invalid handoff identity")
