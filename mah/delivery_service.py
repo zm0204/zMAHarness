@@ -12,7 +12,7 @@ from uuid import uuid4
 from . import delegate_workspace as dw, delivery_artifact as artifact
 from .atomic_io import atomic_write
 from .db import connect, transaction
-from .delivery_ledger import CORE, FIELDS, ID, DeliveryLedger, _events, _payload, _require
+from .delivery_ledger import CORE, FIELDS, ID, DeliveryLedger, _events, _payload, _require, joint_expiry
 from .delivery_protocol import runner, validator
 from .ledger import SHA256, LedgerError, event, path_identity, timestamp, valid_id
 from .process_identity import probe_process
@@ -447,7 +447,7 @@ class DeliveryService:
         self._append(delivery_id, 'override', payload, actor='user', operation_id=operation)
         return self.show(delivery_id)
 
-    def verify(self, run_id, evidence_file=None):
+    def verify(self, run_id, evidence_file=None, *, renew_joint=None):
         delivery_id = self._find(run_id)
         _require(delivery_id is not None, '沒有封存交付可驗收')
         if evidence_file is None:
@@ -461,13 +461,20 @@ class DeliveryService:
             check_id=view['check_id'], reviewed_patch_sha256=receipt['patch_sha256'],
             apply_base_source_sha256=receipt['source_manifest_sha256'])
         _require(all(data[k] == v for k, v in expected.items()), '驗收證據交付或雜湊不符')
-        if view['verified']:
+        if view['verified'] and renew_joint is None:
             previous = next(e['payload'] for e in reversed(self.history(delivery_id)) if e['kind'] == 'verified')
             _require(previous['review_sha256'] == evidence_hash, '已凍結不同驗收證據')
             return self.result(run_id)
         _require(view['gate'] == 'ready' and view['validity'] == 'valid', '交付尚未通過檢查')
         run, scope, _, _ = self.context(run_id)
-        _require(run['state'] == 'DELIVERED', '交付狀態不允許驗收')
+        if renew_joint is None:
+            _require(run['state'] == 'DELIVERED', '交付狀態不允許驗收')
+        else:
+            _require(scope.get('joint_task', {}).get('integrated') is True and run['state'] == 'SUCCEEDED'
+                     and view['verified'] and view['accepted'] == 'pending'
+                     and timestamp(self.ledger.clock()) >= joint_expiry(view['verified_at'])
+                     and self.history(delivery_id)[-1]['payload'].get('verification_receipt_sha256') == renew_joint,
+                     '只能重驗已過期且尚未決定的共同開發交付')
         tests, plan = data['tests'], scope['acceptance_plan']
         _require(len(tests) == len(plan)
                  and {t['test_id'] for t in tests} == {t['test_id'] for t in plan}, '測試清單不符')
@@ -480,7 +487,8 @@ class DeliveryService:
                 _require(sha256(validator.read_file(log, 8 * artifact.MIB, '測試 log')).hexdigest()
                          == test[stream + '_sha256'], '測試 log 雜湊不符')
         if not data['confirmed'] or any(t['exit_code'] != 0 for t in tests):
-            self._append(delivery_id, 'discarded', dict(reason='verification_failed', observation_sha256=evidence_hash))
+            self._append(delivery_id, 'discarded' if renew_joint is None else 'invalidated',
+                         dict(reason='verification_failed', observation_sha256=evidence_hash))
             return self.result(run_id)
         root = self._external(run_id, data['acceptance_root'], directory=True)
         _require(not any(Path(t[s + '_path']).absolute().is_relative_to(root)
@@ -510,11 +518,33 @@ class DeliveryService:
                 _require(sha256(raw).hexdigest() == test[stream + '_sha256'], '封存時測試 log 已變動')
                 _publish(folder / f'{index}.{stream}.log', raw)
         _publish(folder / 'verification.receipt.json', dw.canonical(verification))
-        self._append(delivery_id, 'verified', dict(check_id=view['check_id'], override_seq=view['override_seq'],
+        payload = dict(check_id=view['check_id'], override_seq=view['override_seq'],
             verification_receipt_sha256=digest(verification), review_sha256=evidence_hash,
             apply_sha256=digest(dict(tree=tree, manifest=manifest, modes=modes)), tests_sha256=digest(tests),
-            actual_manifest_sha256=digest(manifest), actual_tree=tree, verified_at=timestamp(self.ledger.clock())), actor='controller')
+            actual_manifest_sha256=digest(manifest), actual_tree=tree, verified_at=timestamp(self.ledger.clock()))
+        if renew_joint is not None:
+            payload['previous_verification_sha256'] = renew_joint
+        self._append(delivery_id, 'verified', payload, actor='controller')
         return self.result(run_id)
+
+    def verified_tests(self, run_id, verified):
+        verification_hash = verified['verification_receipt_sha256']
+        folder = self.manager.root / run_id / 'verification' / verified['review_sha256']
+        raw = dw._read(folder, 'verification.receipt.json', 32 * artifact.MIB, check_streams=True)
+        _require(raw is not None and sha256(raw).hexdigest() == verification_hash, '驗收收據已損毀')
+        try:
+            frozen = validator.decode_json(raw)
+        except validator.ProtocolError as exc:
+            raise LedgerError(20, '驗收收據的 JSON 格式錯誤') from exc
+        _require(isinstance(frozen, dict) and isinstance(frozen.get('evidence'), dict), '驗收收據缺少驗收證據')
+        _verify_document(frozen['evidence'])
+        for index, test in enumerate(frozen['evidence']['tests']):
+            for stream in ('stdout', 'stderr'):
+                log = dw._read(folder, f'{index}.{stream}.log', 8 * artifact.MIB, check_streams=True)
+                _require(log is not None and sha256(log).hexdigest() == test[stream + '_sha256'], '封存測試 log 已損毀')
+        tests = frozen['evidence']['tests']
+        _require(digest(tests) == verified['tests_sha256'], '驗收測試雜湊不符')
+        return tests
 
     def decide(self, run_id, decision_file, *, accepted):
         delivery_id = self._find(run_id)
@@ -547,19 +577,7 @@ class DeliveryService:
             _require(view['verified'] and self.ledger.get_run(run_id)['state'] == 'SUCCEEDED', '需要已凍結且成功的驗收收據')
             verified = next(e['payload'] for e in reversed(self.history(delivery_id)) if e['kind'] == 'verified')
             _require(verification_hash == verified['verification_receipt_sha256'], '決定檔的驗收收據雜湊不符')
-            folder = self.manager.root / run_id / 'verification' / verified['review_sha256']
-            raw = dw._read(folder, 'verification.receipt.json', 32 * artifact.MIB, check_streams=True)
-            _require(raw is not None and sha256(raw).hexdigest() == verification_hash, '驗收收據已損毀')
-            try:
-                frozen = validator.decode_json(raw)
-            except validator.ProtocolError as exc:
-                raise LedgerError(20, '驗收收據的 JSON 格式錯誤') from exc
-            _require(isinstance(frozen, dict) and isinstance(frozen.get('evidence'), dict), '驗收收據缺少驗收證據')
-            _verify_document(frozen['evidence'])
-            for index, test in enumerate(frozen['evidence']['tests']):
-                for stream in ('stdout', 'stderr'):
-                    log = dw._read(folder, f'{index}.{stream}.log', 8 * artifact.MIB, check_streams=True)
-                    _require(log is not None and sha256(log).hexdigest() == test[stream + '_sha256'], '封存測試 log 已損毀')
+            self.verified_tests(run_id, verified)
             self._observe(delivery_id, source=False)
             if data['decision'] == 'accept_and_apply':
                 _, scope, binding, _ = self.context(run_id)

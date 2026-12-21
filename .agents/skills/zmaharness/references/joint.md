@@ -32,7 +32,9 @@
 
    檔案參數都可以重複。只有使用者明確要求真實 Worker 時，才在上述準備指令加上 `--worker-adapter claude-print --worker-model <模型 ID> --worker-effort <思考程度>`。此時會檢查本機設定、執行檔與 Claude CLI 版本，不派工。
 
-   把完整的 `card_text` 給使用者看，包含分工、可讀寫範圍、驗收計畫及真實 Worker 的 Adapter、模型、effort 和 CLI 版本。停下來等這張卡的核准。拒絕就不派工。
+   可加 `--worker-timeout 300` 指定 Worker 逾時秒數。只接受正整數，上限依 `delegate-implement` 模板（目前 2700 秒）。`claude-print` 預設 180 秒，離線替身預設 60 秒。逾時在出卡時凍結，派工時不能更改。
+
+   把完整的 `card_text` 給使用者看，包含分工、可讀寫範圍、Worker 逾時、驗收計畫及真實 Worker 的 Adapter、模型、effort 和 CLI 版本。停下來等這張卡的核准。拒絕就不派工。
 
 3. 使用者同意這張卡後，記錄一次對話核准。
 
@@ -64,11 +66,21 @@
    ```
 
    `report` 可以加 `--summary-file`，提供雙方目標、修改、開發自測、風險、異議與未知事項。
+   Worker 和本機整合用時來自帳本的啟動與結束時間。整體用時從 Worker 啟動算到整合交付，包含等待。主控沒有獨立 Run。只有 Claude CLI 最後的成功結果提供可信數字時，才列出 Worker 用量或費用。缺少資料的欄位保留「未知」。
 
-5. 依使用者對報告的決定，二選一：
+   **獨立驗收自通過起有效 30 分鐘。** 重新出報告不會延長效期。`status` 顯示 `integration.acceptance_expired: true` 且 `next` 為 `accept` 時，直接執行以下兩步。
 
    ```text
-   python -B -m mah joint apply --task-id <任務識別碼> --decision-ref final:<識別碼> --reason <理由>
+   python -B -m mah joint accept --task-id <任務識別碼>
+   python -B -m mah joint report --task-id <任務識別碼>
+   ```
+
+   mah 會在同一封存候選的新副本重跑原卡凍結的計畫，不再派工、整合或請使用者核准卡片。若原本有摘要，可再提供同一份 `--summary-file`。來源已變、閘門阻擋或驗收失敗就停止，不得寫回。
+
+5. 交付完整的最新報告，同時記下該次輸出的 `report_sha256`。舊報告和舊回覆不得沿用。使用者對最新報告明確說「採納並套用」才執行 `apply`，帶入當時記下的雜湊。重驗或更換報告後必須提供此值。使用者拒絕則執行 `reject`。
+
+   ```text
+   python -B -m mah joint apply --task-id <任務識別碼> --report-sha256 <使用者看過的報告雜湊> --decision-ref final:<識別碼> --reason <理由>
    python -B -m mah joint reject --task-id <任務識別碼> --decision-ref final:<識別碼> --reason <理由>
    ```
 
@@ -83,7 +95,7 @@
 | `integrate` | Worker 已驗收，執行本機整合 |
 | `observe_running` | Worker 還在執行，等待並查看狀態，不重複派工 |
 | `stop_and_inspect`／`blocked` | 停止並檢查 `joint.reasons`，不得整合或寫回 |
-| `accept` | 執行獨立驗收 |
+| `accept` | 執行獨立驗收。若已過期，照 `next_instruction` 執行 `accept` 重驗，再以 `report` 出新報告 |
 | `acceptance_failed` | 驗收沒過，不會寫回，告訴使用者並由主控處理 |
 | `inspect_integration_gate` | 閘門阻擋，看整合結果的原因 |
 | `report` | 產生報告 |

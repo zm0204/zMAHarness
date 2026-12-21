@@ -51,6 +51,7 @@ def verify_joint_apply_binding(binding, scope, snapshot, source, receipt, view, 
                                report_sha256, acceptance_sha256, expires_at):
     """Cryptographically bind a joint_task apply to its verified candidate review and joint report."""
     from . import candidate_review, joint_report
+    from .delivery_ledger import joint_expiry
 
     joint = scope['joint_task']
     _require(isinstance(joint, dict) and joint.get('integrated') is True
@@ -103,7 +104,10 @@ def verify_joint_apply_binding(binding, scope, snapshot, source, receipt, view, 
     _require(report_gate['check']['check_id'] == view['check_id'] == check['check_id']
              and report_gate['check']['check_receipt_sha256'] == check['check_receipt_sha256']
              and report_acceptance['verification_receipt_sha256'] == verified['verification_receipt_sha256']
-             and report_acceptance['expires_at'] == expires_at,
+             and report_acceptance['verified_at'] == verified['verified_at']
+             and report_acceptance['expires_at'] == expires_at == joint_expiry(verified['verified_at'])
+             and verified_report['acceptance_plan'] == {
+                 test['test_id']: joint_report.test_spec_sha256(test) for test in scope['acceptance_plan']},
              'Joint report gate or independent verification does not match integrated delivery')
     return review, verified_report
 

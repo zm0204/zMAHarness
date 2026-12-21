@@ -602,6 +602,8 @@ class CliWorkerAdapter:
             **audit.counts())
         if failure is not None:
             capture["failure_reason"] = failure
+        elif complete and raw is not None:
+            capture.update(audit.metrics())
         process = dict(**binding, owner_identity=owner, containment="windows-job" if os.name == "nt" else "linux-subreaper",
                        tree_empty=True, capture_complete=complete, capture_sha256=digest(capture))
         directory = plan.stdin_file.parent

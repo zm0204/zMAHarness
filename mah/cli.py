@@ -63,9 +63,12 @@ def parser():
                                help="預設為離線替身。真實 Worker 須明確指定 claude-print、模型及思考程度")
     joint_prepare.add_argument("--worker-model", help="claude-print 的模型 ID")
     joint_prepare.add_argument("--worker-effort", help="claude-print 的思考程度")
+    joint_prepare.add_argument("--worker-timeout", type=int, metavar="SECONDS",
+                               help=f"Worker 逾時秒數（1～{TEMPLATE_TIMEOUTS[DELEGATE_TEMPLATE]}，"
+                                    "claude-print 預設 180，離線替身預設 60）")
     for action, text in (("status", "目前狀態與下一步"), ("accept-worker", "主控驗收 Worker 的部分"),
                          ("integrate", "封存並由 mah 確定性整合，過安全閘門"),
-                         ("accept", "依核准時凍結的計畫做獨立驗收"), ("recover", "寫回中斷時復原")):
+                         ("accept", "依核准時凍結的計畫做獨立驗收，過期後可重驗"), ("recover", "寫回中斷時復原")):
         joint.add_parser(action, help=text).add_argument("--task-id", required=True)
     joint_dispatch = joint.add_parser("dispatch", help="依已核准的共同開發卡派 Worker 一次")
     joint_dispatch.add_argument("--task-id", required=True)
@@ -82,6 +85,8 @@ def parser():
         decide.add_argument("--task-id", required=True)
         decide.add_argument("--decision-ref", required=True, help="指向這次使用者決定的識別碼，例如 final:20261220-1")
         decide.add_argument("--reason", required=True)
+        if action == "apply":
+            decide.add_argument("--report-sha256", help="使用者看過的報告雜湊，重驗或更換報告後必填")
     delegate = groups.add_parser("delegate", help="準備委派實作").add_subparsers(dest="action", required=True)
     prepare = delegate.add_parser("prepare", help="建立純目錄快照及派工卡輸入檔")
     prepare.add_argument("--repo", type=Path, required=True)
@@ -559,7 +564,7 @@ def joint_command(manager, config, args):
                           controller_files=args.controller_file, worker_files=args.worker_file,
                           shared=args.shared_file, acceptance_plan=plan, ttl_minutes=args.ttl_minutes,
                           worker_adapter=args.worker_adapter, worker_model=args.worker_model,
-                          worker_effort=args.worker_effort, config=config)
+                          worker_effort=args.worker_effort, timeout_seconds=args.worker_timeout, config=config)
     if args.action == "status":
         result = js.status(manager, storage, task_id)
     elif args.action == "dispatch":
@@ -582,7 +587,8 @@ def joint_command(manager, config, args):
         result = {"report_sha256": built["report_sha256"], "blockers": built["receipt"]["blockers"],
                   "text": built["text"]}
     elif args.action == "apply":
-        result = js.apply(manager, storage, task_id, decision_ref=args.decision_ref, reason=args.reason)
+        result = js.apply(manager, storage, task_id, decision_ref=args.decision_ref, reason=args.reason,
+                          report_sha256=args.report_sha256)
     elif args.action == "reject":
         result = js.reject(manager, storage, task_id, decision_ref=args.decision_ref, reason=args.reason)
     else:
