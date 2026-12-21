@@ -8,7 +8,7 @@ appending invalidated (which atomically fails a DELIVERED Run).
 from contextlib import closing
 import base64
 import binascii
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
 import json
@@ -20,7 +20,7 @@ from .delivery_artifact import SealedDelivery, verify_delivery
 from . import delegate_workspace as dw
 from .delivery_protocol import validator
 from .delivery_protocol.validator import PROTOCOL_REVISION, compute_input_digest
-from .ledger import LedgerError, SHA256, dump, event, timestamp, valid_id
+from .ledger import DESKTOP_APPROVAL_EVIDENCE, LedgerError, SHA256, dump, event, timestamp, valid_id
 
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_:-]{0,127}")
 TREE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
@@ -29,6 +29,8 @@ COMMON = {'schema_version', 'receipt_sha256'}
 RESTART = {'previous_check_id', 'interrupted_launch_sha256'}
 DECISION_APPLY = {'expires_at'}
 DECISION_REPORT = {'report_sha256', 'acceptance_sha256'}
+JOINT_ONLY = '共同開發交付請改用 mah joint apply 或 mah joint reject'
+TERMINAL_EVIDENCE = 'interactive_terminal_confirmation'
 JOINT_ACCEPTANCE_MINUTES = 30
 FIELDS = {
     'sealed': {'patch_sha256', 'source_manifest_sha256', 'base_manifest_sha256',
@@ -67,6 +69,52 @@ def _latest_joint_report(db, run_id):
     row = db.execute("SELECT detail_json FROM run_events WHERE run_id=? AND to_state='JOINT_REPORTED' "
                      "ORDER BY id DESC LIMIT 1", (run_id,)).fetchone()
     return json.loads(row[0]) if row else None
+
+
+def _original_joint_grant(db, joint):
+    original = db.execute(
+        'SELECT g.*, c.status AS card_status FROM grants g JOIN cards c USING(card_id) '
+        'WHERE g.grant_id=? AND g.card_id=? AND c.content_sha256=?',
+        (joint.get('joint_grant_id'), joint.get('joint_card_id'), joint.get('joint_card_sha256'))).fetchone()
+    _require(original is not None, '整合卡與原共同開發授權不符，請重新出卡')
+    return original
+
+
+@dataclass(frozen=True)
+class JointConfirmation:
+    """Passed by the joint flow, never parsed from a caller's decision file."""
+    run_id: str
+    decision: str
+    approved_via: str
+    approval_evidence: str
+    report_sha256: str | None
+    acceptance_sha256: str | None
+
+
+def _decision_grant(db, run_id):
+    grant = db.execute('SELECT g.card_id, g.approved_via, g.dispatch_scope_json FROM grants g '
+                       'JOIN runs r USING(grant_id) WHERE r.run_id=?', (run_id,)).fetchone()
+    _require(grant is not None, 'Missing delivery grant')
+    scope = json.loads(grant['dispatch_scope_json'] or '{}').get('delivery_scope', {})
+    # The joint command freezes a plan on the Worker card and links the two
+    # grants on the integration card. Standalone collaboration lacks both.
+    joint = scope.get('joint_task', {})
+    managed = {'integration_acceptance_plan', 'joint_card_id', 'joint_card_sha256', 'joint_grant_id'}
+    return grant, joint if managed.intersection(joint) else None
+
+
+def _manual_required(db, grant, joint):
+    _require(joint and joint.get('integrated') is True, JOINT_ONLY)
+    original = _original_joint_grant(db, joint)
+    return any(g['approved_via'] != 'codex_prompt' for g in (original, grant))
+
+
+def _require_joint_approval(db, grant, joint, payload):
+    manual = _manual_required(db, grant, joint)
+    via, evidence = payload.get('approved_via'), payload.get('approval_evidence')
+    _require((via == 'manual_cli' and evidence == TERMINAL_EVIDENCE)
+             or (not manual and via == 'codex_prompt' and evidence == DESKTOP_APPROVAL_EVIDENCE),
+             '共同開發決定缺少必要的核准或終端確認紀錄，請重新出卡')
 
 
 def _text(value):
@@ -365,6 +413,19 @@ class DeliveryLedger:
         with closing(connect(self.database)) as db:
             return _latest_joint_report(db, run_id)
 
+    def joint_requires_manual(self, run_id):
+        with closing(connect(self.database)) as db:
+            return _manual_required(db, *_decision_grant(db, run_id))
+
+    def require_joint_approval(self, run_id, payload):
+        with closing(connect(self.database)) as db:
+            _require_joint_approval(db, *_decision_grant(db, run_id), payload)
+
+    @staticmethod
+    def require_direct_decision(db, run_id):
+        _, joint = _decision_grant(db, run_id)
+        _require(joint is None, JOINT_ONLY)
+
     def record_joint_report(self, view, report):
         """Pin the presented revision in the same database that consumes the decision."""
         with transaction(self.database) as db:
@@ -429,10 +490,21 @@ class DeliveryLedger:
             db.execute('UPDATE runs SET result_sha256=? WHERE run_id=?', (receipt['result_sha256'], sealed.run_id))
             return self._insert(db, delivery_id, 1, operation_id, 'sealed', 'mah', now, payload)
 
-    def append(self, delivery_id, *, expected_seq, operation_id, kind, payload, actor='mah'):
+    def append(self, delivery_id, *, expected_seq, operation_id, kind, payload, actor='mah', joint_confirmation=None):
         _require(valid_id(ID, delivery_id) and valid_id(ID, operation_id) and type(expected_seq) is int
                  and expected_seq > 0 and kind != 'sealed', 'Invalid append operation')
         payload = _payload(kind, actor, payload)
+        # Only the in-memory confirmation can add these fields to a whitelisted decision.
+        if joint_confirmation is not None:
+            consent = joint_confirmation
+            _require(kind == 'decision' and isinstance(consent, JointConfirmation)
+                     and consent.decision == payload['decision'] and consent.approved_via == payload['approved_via'],
+                     '共同開發決定與確認內容不符')
+            payload['approval_evidence'] = consent.approval_evidence
+            if consent.decision == 'reject' and consent.report_sha256 is not None:
+                payload.update(report_sha256=consent.report_sha256, acceptance_sha256=consent.acceptance_sha256)
+            _require(all(payload.get(k) == getattr(consent, k) for k in DECISION_REPORT),
+                     '請重新查看最新報告，再確認共同開發決定')
         with closing(connect(self.database)) as db:
             replay = self._replay(db, delivery_id, operation_id, kind, actor, payload)
             if replay is not None:
@@ -469,6 +541,8 @@ class DeliveryLedger:
             _require(view['seq'] == expected_seq, 'Delivery CAS conflict; reread its projection')
             _require(payload['receipt_sha256'] == row['receipt_sha256'], 'Delivery receipt mismatch')
             run = db.execute('SELECT * FROM runs WHERE run_id=?', (row['run_id'],)).fetchone()
+            if joint_confirmation is not None:
+                _require(joint_confirmation.run_id == run['run_id'], '共同開發確認屬於另一項交付')
             now, seq = timestamp(self.ledger.clock()), expected_seq + 1
             try:
                 self._validate(db, run, history, view, kind, payload, now=now)
@@ -505,6 +579,9 @@ class DeliveryLedger:
                     self.ledger._transition(db, run, 'FAILED', reason='delivery_rejected', evidence=evidence)
                 db.execute('UPDATE runs SET acceptance_status=?, acceptance_reason=? WHERE run_id=?',
                            ('ACCEPTED' if accepted else 'REJECTED', payload['reason'], run['run_id']))
+                if payload['decision'] == 'accept_and_apply' and 'approval_evidence' in payload:
+                    # A crash before the writer starts must still be visible to the next controller.
+                    evidence['joint_writeback_pending'] = True
                 event(db, run['run_id'], now, run['state'], 'ACCEPTED' if accepted else 'REJECTED', evidence, actor='user')
             return saved
 
@@ -517,8 +594,7 @@ class DeliveryLedger:
                  'Invalidated/discarded deliveries cannot be revived')
         if kind == 'decision':
             _require(run['acceptance_status'] == 'PENDING', 'A decision is already final')
-            grant = db.execute('SELECT card_id, dispatch_scope_json FROM grants WHERE grant_id=?',
-                               (run['grant_id'],)).fetchone()
+            grant, joint = _decision_grant(db, run['run_id'])
             _require(p['decision_ref'] not in {run['grant_id'], grant['card_id'], sealed['card_sha256']},
                      'Card approval cannot be reused as a final decision')
             if p['decision'] in {'accept', 'accept_and_apply'}:
@@ -528,21 +604,41 @@ class DeliveryLedger:
                 if p['decision'] == 'accept_and_apply':
                     _require(now is not None and datetime.fromisoformat(now) < datetime.fromisoformat(p['expires_at']),
                              'Decision or verification has expired')
-                    scope = json.loads(grant['dispatch_scope_json'] or '{}').get('delivery_scope', {})
-                    if 'joint_card_id' in scope.get('joint_task', {}):
+                    if joint is not None:
                         pin = _latest_joint_report(db, run['run_id'])
                         _require(pin and all(p.get(k) == pin[k] for k in (*DECISION_REPORT, 'verification_receipt_sha256'))
                                  and p['expires_at'] == joint_expiry(verified['verified_at']),
                                  'Latest joint report and verification required')
             else:
                 _require(p['verification_receipt_sha256'] is None, 'Rejection must not claim a verification receipt')
+            if joint is not None:
+                _require('approval_evidence' in p and p['decision'] in {'accept_and_apply', 'reject'}, JOINT_ONLY)
+                _require_joint_approval(db, grant, joint, p)
+                if p['decision'] == 'reject':
+                    pin = _latest_joint_report(db, run['run_id'])
+                    verified = next((e['payload'] for e in reversed(history) if e['kind'] == 'verified'), None)
+                    _require((not pin and not DECISION_REPORT.intersection(p))
+                             or (pin and verified and all(p.get(k) == pin[k] for k in DECISION_REPORT)
+                                 and verified['verification_receipt_sha256'] == pin['verification_receipt_sha256']),
+                             '請重新查看最新報告，再確認拒絕')
+            else:
+                _require('approval_evidence' not in p, '共同開發確認屬於另一項交付')
             return
         renewal = kind == 'verified' and 'previous_verification_sha256' in p
-        if renewal:
+        if kind == 'verified':
             grant = db.execute('SELECT dispatch_scope_json FROM grants WHERE grant_id=?', (run['grant_id'],)).fetchone()
-            scope = json.loads(grant[0])['delivery_scope']
-            previous = history[-1]['payload']
+            scope = json.loads(grant[0] or '{}').get('delivery_scope', {})
             joint = scope.get('joint_task', {})
+            if 'joint_card_id' in joint or 'joint_grant_id' in joint:
+                original = _original_joint_grant(db, joint)
+                # Check the original approval under the same writer lock as the new event.
+                expired = original['expires_at'] <= now
+                _require(original['card_status'] == 'APPROVED' and original['status'] in ('ACTIVE', 'EXHAUSTED')
+                         and (not expired or (renewal and original['status'] == 'EXHAUSTED'
+                                              and original['used_dispatches'] == original['max_dispatches'] == 1)),
+                         'Joint approval expired or closed')
+        if renewal:
+            previous = history[-1]['payload']
             _require(joint.get('integrated') is True and 'joint_card_id' in joint and scope['acceptance_plan']
                      and run['state'] == 'SUCCEEDED' and run['acceptance_status'] == 'PENDING'
                      and history[-1]['kind'] == 'verified' and view['accepted'] == 'pending'
@@ -552,6 +648,7 @@ class DeliveryLedger:
                      and p['actual_tree'] == sealed['candidate_tree']
                      and p['actual_manifest_sha256'] == sealed['candidate_manifest_sha256']
                      and all(e['payload']['review_sha256'] != p['review_sha256']
+                             and e['payload']['tests_sha256'] != p['tests_sha256']
                              for e in history if e['kind'] == 'verified'),
                      'Renewal requires expired pending joint verification of the same candidate')
         else:

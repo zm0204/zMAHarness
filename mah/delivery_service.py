@@ -235,10 +235,11 @@ class DeliveryService:
         with closing(connect(self.manager.database)) as db:
             return _events(db, delivery_id)
 
-    def _append(self, delivery_id, kind, payload, *, actor='mah', operation_id=None):
+    def _append(self, delivery_id, kind, payload, *, actor='mah', operation_id=None, joint_confirmation=None):
         view = self.journal.show(delivery_id)
         saved = self.journal.append(delivery_id, expected_seq=view['seq'], operation_id=operation_id or uuid4().hex,
-            kind=kind, actor=actor, payload=dict(schema_version=1, receipt_sha256=view['receipt_sha256']) | payload)
+            kind=kind, actor=actor, payload=dict(schema_version=1, receipt_sha256=view['receipt_sha256']) | payload,
+            joint_confirmation=joint_confirmation)
         return saved | dict(payload=validator.decode_json(saved['payload_json'].encode()))
 
     def _find(self, run_id):
@@ -450,13 +451,22 @@ class DeliveryService:
         self._append(delivery_id, 'override', payload, actor='user', operation_id=operation)
         return self.show(delivery_id)
 
-    def verify(self, run_id, evidence_file=None, *, renew_joint=None):
+    def verify(self, run_id, evidence_file=None, *, renew_joint=None, executed=None):
         delivery_id = self._find(run_id)
         _require(delivery_id is not None, '沒有封存交付可驗收')
+        _require(renew_joint is None or executed is not None, '共同開發重驗必須使用本輪執行結果，請執行 mah joint accept')
         if evidence_file is None:
+            _require(executed is None, '缺少本輪驗收證據路徑')
             self._observe(delivery_id)
             return self.result(run_id)
-        data, evidence_hash = self._document(run_id, evidence_file)
+        if executed is None:
+            data, evidence_hash = self._document(run_id, evidence_file)
+        else:
+            # Freeze the controller's execution before consulting any mutable file.
+            _require(isinstance(executed, bytes) and len(executed) <= 65536, '本輪驗收證據格式或大小錯誤')
+            data, evidence_hash = validator.decode_json(executed), sha256(executed).hexdigest()
+            _require(isinstance(data, dict), '本輪驗收證據必須是 JSON 物件')
+            evidence_file = self._external(run_id, evidence_file)
         _verify_document(data)
         view, sealed, receipt = self._observe(delivery_id)
         expected = dict(run_id=run_id, delivery_id=delivery_id, task_sha256=receipt['task_sha256'],
@@ -490,9 +500,17 @@ class DeliveryService:
                 _require(sha256(validator.read_file(log, 8 * artifact.MIB, '測試 log')).hexdigest()
                          == test[stream + '_sha256'], '測試 log 雜湊不符')
         if not data['confirmed'] or any(t['exit_code'] != 0 for t in tests):
+            if executed is not None:
+                # Preserve the failed execution even if an older pass replaced its working file.
+                archive = self.manager.root / run_id / 'verification' / evidence_hash
+                archive.mkdir(parents=True, exist_ok=True)
+                _publish(archive / 'failed.json', executed)
             self._append(delivery_id, 'discarded' if renew_joint is None else 'invalidated',
                          dict(reason='verification_failed', observation_sha256=evidence_hash))
             return self.result(run_id)
+        if executed is not None:
+            _require(validator.read_file(evidence_file, 65536, '本輪驗收證據') == executed,
+                     '驗收檔案與本輪執行結果不符')
         root = self._external(run_id, data['acceptance_root'], directory=True)
         _require(not any(Path(t[s + '_path']).absolute().is_relative_to(root)
                          for t in tests for s in ('stdout', 'stderr')), '測試 log 必須位於驗收目錄以外')
@@ -549,11 +567,15 @@ class DeliveryService:
         _require(digest(tests) == verified['tests_sha256'], '驗收測試雜湊不符')
         return tests
 
-    def decide(self, run_id, decision_file, *, accepted):
+    def decide(self, run_id, decision_file, *, accepted, joint_confirmation=None):
         delivery_id = self._find(run_id)
         data, operation, decision_hash = self._decision_document(run_id, delivery_id, decision_file, 'decision')
         _require((data['decision'] in {'accept', 'accept_and_apply'}) if accepted else data['decision'] == 'reject',
                  '決定與交付不符')
+        if data['decision'] == 'accept':
+            # A joint task never has a standalone accept, even before verification.
+            with closing(connect(self.manager.database)) as db:
+                self.journal.require_direct_decision(db, run_id)
         verification_hash = data['verification_receipt_sha256']
         _require(valid_id(SHA256, verification_hash) if accepted else verification_hash is None,
                  '決定檔的驗收收據雜湊格式錯誤')
@@ -561,6 +583,7 @@ class DeliveryService:
             _require(not accepted, '沒有封存交付可採納')
             with transaction(self.manager.database) as db:
                 run = self.manager._run(db, run_id)
+                self.journal.require_direct_decision(db, run_id)
                 detail = dict(operation_id=operation, decision_sha256=decision_hash, decision=data)
                 history = db.execute('SELECT detail_json FROM run_events WHERE run_id=?', (run_id,)).fetchall()
                 previous = [validator.decode_json(e[0].encode()) for e in history if e[0] is not None]
@@ -595,7 +618,8 @@ class DeliveryService:
                         binding, scope, snapshot, source, receipt, view, check, verified, tests,
                         data.get('report_sha256'), data.get('acceptance_sha256'), data.get('expires_at'),
                     )
-        self._append(delivery_id, 'decision', data | dict(decision_sha256=decision_hash), actor='user', operation_id=operation)
+        self._append(delivery_id, 'decision', data | dict(decision_sha256=decision_hash), actor='user',
+                     operation_id=operation, joint_confirmation=joint_confirmation)
         return self.result(run_id)
 
     def resolve(self, run_id, *, action=None, reason=None):

@@ -162,7 +162,11 @@ def _summary(row):
         result["integration"] = _metrics(row["integration"])
     for role in ("controller", "worker"):
         part = row[role]
-        _fields(part, "goal", "changes", "self_tests", optional=_METRICS)
+        # Older sealed reports have no duration basis. Rebuild their original text unchanged.
+        optional = (*_METRICS, "duration_basis") if role == "worker" else _METRICS
+        _fields(part, "goal", "changes", "self_tests", optional=optional)
+        if "duration_basis" in part:
+            _require(part["duration_basis"] == "launch_to_delivery", "無效的 Worker 用時範圍")
         _require(_text(part["goal"]) and _strings(part["changes"]) and part["changes"]
                  and type(part["self_tests"]) is list, "無效的參與者摘要")
         for test in part["self_tests"]:
@@ -277,6 +281,8 @@ def _render(r, gate_issues):
         lines.append("修補檔 " + s[role + "_patch_sha256"])
         tests = [t["test_id"] + " " + _RESULTS[t["status"]] for t in part["self_tests"]]
         lines.extend(["開發自測（不列入驗收）　" + ("、".join(tests) or "無紀錄"), _usage(part)])
+        if part.get("duration_basis") == "launch_to_delivery":
+            lines.append("Worker 用時從啟動算到交付完成，包含等待收件與檢查的時間。")
 
     if "integration" in summary:
         lines.extend(["", "【本機整合】", _usage(summary["integration"])])
