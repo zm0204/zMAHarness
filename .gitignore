@@ -103,6 +103,8 @@
 !/.agents/skills/zmaharness/references/
 !/.agents/skills/zmaharness/references/dispatch.md
 !/.agents/skills/zmaharness/references/joint.md
+!/.agents/skills/zmaharness/references/handoff.md
+!/.agents/skills/zmaharness/references/import.md
 !/mah/window_approval.py
 !/tests/v2/test_window_approval.py
 !/mah/executable_path.py
@@ -251,6 +253,10 @@
 !/mah/delegate_workspace.py
 !/mah/collaboration.py
 !/mah/joint_service.py
+!/mah/joint_handoff.py
+!/mah/joint_observation.py
+!/tests/v2/test_joint_handoff.py
+!/tests/v2/test_joint_handoff_cli.py
 !/tests/v2/test_delegate_workspace.py
 !/tests/v2/test_collaboration.py
 !/tests/v2/test_joint_service.py
@@ -289,6 +295,9 @@
 !/tests/v2/test_controller_handoff.py
 !/mah/external_source.py
 !/mah/external_import.py
+!/mah/external_cli.py
+!/mah/external_store.py
+!/tests/v2/test_external_cli.py
 !/tests/v2/test_external_source.py
 !/tests/v2/test_external_import.py
 !/tests/v2/test_external_quarantine.py
