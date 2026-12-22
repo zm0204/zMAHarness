@@ -1,5 +1,6 @@
 """Collect a finished team round when a concurrent takeover still owns its task lock."""
 from contextlib import ExitStack, nullcontext
+from itertools import count
 import json
 import shlex
 import subprocess
@@ -9,6 +10,7 @@ from unittest.mock import patch
 import test_claude_write
 import test_joint_claude
 from mah import collaboration, joint_handoff, team_handoff
+from mah.adapters.cli_worker import CliWorkerAdapter
 from test_team_service import TeamCase
 
 
@@ -34,6 +36,8 @@ class TeamHandoffContentionTests(TeamCase):
                 self.assertEqual(view["runs"][0]["state"], "RUNNING")
 
         with (ExitStack() as held, patch.object(team_handoff, "DISPATCH_WAIT_SECONDS", 0.1),
+              patch.object(collaboration, "_offline_clock", side_effect=count(0, 0.02)),
+              patch.object(CliWorkerAdapter, "_clock", side_effect=count(0, 0.02)),
               patch.object(team_handoff.DispatchLock, "mark_write_releasing", contend)):
             self.call("dispatch", "--worker", "worker-1", "--round", 1, *options, code=30)
 

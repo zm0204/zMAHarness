@@ -2,6 +2,8 @@
 from contextlib import closing
 from datetime import datetime, timedelta
 import json
+import os
+import shlex
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -13,6 +15,10 @@ from mah.adapters.claude_print import ClaudeWriteAudit
 from mah.db import connect
 from mah.delivery_service import DeliveryService
 from mah.ledger import DELEGATE_TEMPLATE, TEMPLATE_TIMEOUTS, LedgerError
+
+
+def cli_quote(path):
+    return f"'{path}'" if os.name == "nt" else shlex.quote(str(path))
 
 
 class WorkerSettingsTests(unittest.TestCase):
@@ -100,7 +106,10 @@ class WorkerSettingsTests(unittest.TestCase):
         with patch("mah.cli.GrantLedger", return_value=case.ledger), patch("mah.cleanup.utc_now", return_value=now):
             status = self.command("status")
             self.assertEqual(status["next"], "accept")
-            self.assertIn("mah joint accept", status["next_instruction"])
+            config = case.fixture.root / "harness.local.toml"
+            for action in ("accept", "report"):
+                self.assertIn(f"python -B -m mah --config {cli_quote(config)} joint {action} --task-id {case.tid}",
+                              status["next_instruction"])
             self.command("report", expect=10)
             decide = ("--decision-ref", "final:reviewed", "--reason", "採納並套用")
             self.command("apply", *decide, "--report-sha256", first["report_sha256"], expect=2)

@@ -423,6 +423,7 @@ def prepare_delegate(args, config):
     from dataclasses import asdict
 
     from .delegate_workspace import canonical, prepare_snapshot
+    from .delivery_artifact import check_state_path
     from .delivery_service import snapshot_scope
 
     trigger_fields = delegate_trigger_fields(args, config)
@@ -438,6 +439,8 @@ def prepare_delegate(args, config):
     check_write_task(task, adapter.max_task_bytes)
     scope, delivery_limits, modules, roots = read_delegate_scope(args.scope_file)
     worktrees, runs = config.values["paths"]["worktree_root"], config.database.parent / "runs"
+    paths = [*scope["read_scope"], *(item.get("path") for item in scope["write_scope"])]
+    check_state_path(config.database.parent, paths, run_id=run_id, modules=bool(modules))
     version = check_write_version(adapter, config, args.repo)
     with args.output.open("xb") as destination:
         try:
@@ -751,22 +754,35 @@ def team_command(manager, config, args):
     raise LedgerError(2, "請選擇團隊指令")
 
 
+def _command_hint(text, config_path):
+    if config_path is None:
+        return text
+    path = str(config_path)
+    quoted = "'" + path.replace("'", "''") + "'" if os.name == "nt" else shlex.quote(path)
+    prefix = f"python -B -m mah --config {quoted} "
+    return re.sub(r"mah (?=(?:team|joint|grant|audit|card)\b)", lambda _: prefix, text)
+
+
 def _team_output(result, config_path):
     """Format only command hints. Leave evidence and participant text untouched."""
-    if config_path is not None:
-        path = str(config_path)
-        quoted = "'" + path.replace("'", "''") + "'" if os.name == "nt" else shlex.quote(path)
-        prefix = f"python -B -m mah --config {quoted} "
-
+    if config_path is not None and isinstance(result, dict):
         def format_hints(row, keys):
             for key in keys:
                 if isinstance(row.get(key), str):
-                    row[key] = re.sub(r"mah (?=(?:team|grant|audit|card) )", lambda _: prefix, row[key])
+                    row[key] = _command_hint(row[key], config_path)
 
-        format_hints(result, ("next_step", "message", "show_card"))
+        format_hints(result, ("next_step", "message", "show_card", "next_instruction", "error"))
         format_hints(result.get("decision_steps", {}), ("apply", "reject"))
         for worker in result.get("workers", {}).values():
             format_hints(worker, ("message",))
+        if "packet" in result:
+            from .team_handoff import StatusHint
+
+            if isinstance(result.get("task"), StatusHint):
+                format_hints(result, ("task",))
+            for issue in result.get("discussion", {}).get("open_disputes", []):
+                if isinstance(issue.get("summary"), StatusHint):
+                    format_hints(issue, ("summary",))
     output(result)
 
 
@@ -860,7 +876,8 @@ def main(argv=None):
         config_path = raw[1] if len(raw) > 1 and raw[0] == "--config" else None
         if raw and raw[0].startswith("--config="):
             config_path = raw[0].split("=", 1)[1]
-        _team_output(dict(error=str(exc), next_step="請用 mah team --help 核對指令與必要參數"), config_path)
+        # argparse can echo arbitrary author input. Only the help hint is ours.
+        output(dict(error=str(exc), next_step=_command_hint("請用 mah team --help 核對指令與必要參數", config_path)))
         return exc.code
     try:
         if args.group == "import":
@@ -904,6 +921,10 @@ def main(argv=None):
             output(prepare_bundle(args.repo, args.file, args.task_file, directory,
                                   max_bytes=max_bytes))
             return 0
+        if args.group in ("team", "joint") and args.action == "prepare":
+            from .delivery_artifact import check_state_path
+
+            check_state_path(config.database.parent, **{args.group: args.task_id})
         card_content = read_card(args.file, config) if args.group == "card" and args.action == "create" else None
         if (card_content and card_content.get("delivery_scope") is not None
                 and DELEGATE_TEMPLATE in card_content["allowed_templates"]):
@@ -949,7 +970,7 @@ def main(argv=None):
             if args.group == "team":
                 _team_output(team_command(reader, config, args), args.config)
             else:
-                output(joint_command(reader, config, args))
+                _team_output(joint_command(reader, config, args), args.config)
             return 0
         config.database.parent.mkdir(parents=True, exist_ok=True)
         ledger = GrantLedger(config.database, limits=config.ledger_limits)
@@ -961,7 +982,7 @@ def main(argv=None):
             _team_output(result, args.config)
             return 30 if "error" in result else 0
         if args.group == "joint":
-            output(joint_command(manager, config, args))
+            _team_output(joint_command(manager, config, args), args.config)
             return 0
         run = ledger.get_run(args.run_id) if getattr(args, 'run_id', None) else None
         needs_run = args.group in {'collect', 'verify', 'accept', 'reject', 'reject-result', 'resolve'}
@@ -1079,7 +1100,8 @@ def main(argv=None):
         if args.group == "team":
             _team_error(args, exc, manager)
             return exc.code
-        print(f"錯誤：{exc}", file=sys.stderr)
+        message = _command_hint(str(exc), args.config) if args.group == "joint" else str(exc)
+        print(f"錯誤：{message}", file=sys.stderr)
         return exc.code
     except (OSError, ValueError, KeyError, TypeError, OverflowError, sqlite3.Error) as exc:
         if args.group == "team":

@@ -125,6 +125,24 @@ class TeamProgressTests(unittest.TestCase):
                                (self.run_id,)).fetchone()[0]
         self.assertEqual(count, 1)
 
+    def test_missing_project_and_restored_source(self):
+        repo = self.case.repo
+        moved = repo.with_name("moved")
+        repo.rename(moved)
+        try:
+            state = self.status("awaiting_decision")
+            self.assertIn("找不到專案目錄", state["next_step"])
+            self.assertNotIn("mah team apply", state["next_step"])
+        finally:
+            moved.rename(repo)
+        source = repo / "main.txt"
+        source.write_bytes(b"changed")
+        self.assertNotIn("mah team apply", self.status("awaiting_decision")["next_step"])
+        source.write_bytes(b"base\n")
+        self.assertIn("mah team apply", self.status("awaiting_decision", self.reported)["next_step"])
+        self.assertEqual(self.decision()["stage"], "completed")
+        self.assertEqual(self.source(), self.files)
+
     def test_expiry_renews_same_candidate_and_requires_new_report_before_apply(self):
         state = self.status("awaiting_decision", self.reported)
         self.assertEqual(state["expires_at"], self.expires)
