@@ -1,4 +1,6 @@
 *
+!/mah/team_service.py
+!/tests/v2/test_team_service.py
 !/.gitignore
 !/.gitattributes
 !/README.md

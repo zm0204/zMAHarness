@@ -30,6 +30,35 @@ CARD_KEYS = {
 }
 
 
+def _team_commands(groups):
+    team = groups.add_parser("team", help="團隊開發與輪次驗收").add_subparsers(dest="action", required=True)
+
+    def action(name, help_text):
+        cmd = team.add_parser(name, help=help_text)
+        cmd.add_argument("--task-id", required=True)
+        cmd.add_argument("--controller-id", required=True)
+        return cmd
+
+    prepare = action("prepare", "建立主控工作副本與團隊卡，不核准也不派工")
+    prepare.add_argument("--repo", type=Path, required=True)
+    prepare.add_argument("--task-file", type=Path, required=True)
+    prepare.add_argument("--plan-file", type=Path, required=True, help="整合驗收計畫 JSON 陣列")
+    prepare.add_argument("--controller-file", action="append", required=True)
+    prepare.add_argument("--shared-file", action="append", default=[])
+    prepare.add_argument("--workers-file", type=Path, required=True,
+                         help="兩筆 Worker JSON，各含 participant、write_scope，可指定 depends、max_rounds、"
+                              "adapter、model、effort、timeout_seconds。預設為離線替身")
+    prepare.add_argument("--ttl-minutes", type=int, default=120)
+    action("status", "唯讀查看團隊卡與輪次")
+    dispatch = action("dispatch", "派指定輪次，重跑時沿用原卡")
+    dispatch.add_argument("--worker", required=True, choices=("worker-1", "worker-2"))
+    dispatch.add_argument("--round", type=int, required=True)
+    dispatch.add_argument("--instructions", default="")
+    dispatch.add_argument("--edits-file", type=Path, help="離線替身的修改 JSON，未改檔用 {}")
+    accept = action("accept-worker", "驗收這一輪的交付")
+    accept.add_argument("--run-id", required=True)
+
+
 def parser():
     from .external_cli import add_import_parser
 
@@ -37,6 +66,7 @@ def parser():
     root.add_argument("--config", type=Path, help="本機 TOML 設定檔")
     groups = root.add_subparsers(dest="group", required=True)
     add_import_parser(groups)
+    _team_commands(groups)
     bundle = groups.add_parser("bundle").add_subparsers(dest="action", required=True)
     bundle_create = bundle.add_parser("create")
     bundle_create.add_argument("--repo", type=Path, required=True)
@@ -579,6 +609,26 @@ def _json_file(path, kind):
         raise LedgerError(2, f"無法讀取{kind} JSON：{path}") from exc
 
 
+def team_command(manager, config, args):
+    from . import team_service as service
+
+    common = dict(task_id=args.task_id, controller_id=args.controller_id)
+    if args.action == "prepare":
+        return service.prepare(manager, args.repo, **common, task=args.task_file.read_bytes(),
+                               workers=_json_file(args.workers_file, "Worker 設定"),
+                               plan=_json_file(args.plan_file, "驗收計畫"), controller_files=args.controller_file,
+                               shared=args.shared_file, ttl_minutes=args.ttl_minutes, config=config)
+    if args.action == "status":
+        return service.status(manager, **common)
+    if args.action == "dispatch":
+        return service.dispatch(manager, **common, worker=args.worker, number=args.round,
+                                instructions=args.instructions, config=config,
+                                edits=_json_file(args.edits_file, "離線修改") if args.edits_file else None)
+    if args.action == "accept-worker":
+        return service.accept_worker(manager, **common, run_id=args.run_id)
+    raise LedgerError(2, "請選擇團隊指令")
+
+
 def joint_command(manager, config, args):
     from .joint_handoff import command
 
@@ -683,7 +733,8 @@ def main(argv=None):
                 recheck_t4_card(card_content, config)
             elif any(target["adapter"] == "claude-print" for target in card_content["allowed_targets"]):
                 check_t5_cooldown(config, now=utc_now())
-        if args.group == "dispatch" or (args.group == "joint" and args.action in JOINT_RUN_ACTIONS):
+        if (args.group == "dispatch" or (args.group == "joint" and args.action in JOINT_RUN_ACTIONS)
+                or (args.group == "team" and args.action in ("dispatch", "integrate"))):
             # Before the ledger is opened, so no Run is created and no Grant is consumed.
             require_unsandboxed_dispatch(config.database.parent)
         if args.group == "cleanup":
@@ -705,9 +756,20 @@ def main(argv=None):
             else:
                 print(format_audit(report))
             return 0
+        if args.group == "team" and args.action == "status":
+            from .cleanup import read_only_manager
+
+            reader = read_only_manager(config)
+            if reader is None:
+                raise LedgerError(2, "找不到帳本，請先執行 mah team prepare")
+            output(team_command(reader, config, args))
+            return 0
         config.database.parent.mkdir(parents=True, exist_ok=True)
         ledger = GrantLedger(config.database, limits=config.ledger_limits)
         manager = RunManager(ledger, max_summary_chars=config.values["limits"]["max_result_summary_chars"])
+        if args.group == "team":
+            output(team_command(manager, config, args))
+            return 0
         if args.group == "joint":
             output(joint_command(manager, config, args))
             return 0
@@ -824,8 +886,14 @@ def main(argv=None):
             output(grant_view(ledger.get_grant(args.grant_id)))
         return 0
     except LedgerError as exc:
+        if args.group == "team":
+            output(dict(error=str(exc), next_step="請核對參數與 mah team status，勿重送狀態不明的 Run"))
+            return exc.code
         print(f"錯誤：{exc}", file=sys.stderr)
         return exc.code
     except (OSError, ValueError, KeyError, TypeError, OverflowError, sqlite3.Error) as exc:
+        if args.group == "team":
+            output(dict(error=str(exc), next_step="請核對輸入檔案與帳本，再用原參數重試"))
+            return 2
         print(f"錯誤：{exc}", file=sys.stderr)
         return 2
