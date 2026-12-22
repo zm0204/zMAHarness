@@ -8,7 +8,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from mah import collaboration, delivery_service, joint_service, safe_apply
+from mah import cli, collaboration, delivery_service, joint_service, safe_apply
 from mah.db import connect_read_only
 from mah.delivery_ledger import DeliveryLedger, joint_expiry
 from mah.delivery_service import DeliveryService
@@ -166,7 +166,10 @@ class TeamProgressTests(unittest.TestCase):
         guide = Path(__file__).resolve().parents[2] / ".agents/skills/zmaharness/references/team.md"
         lines = re.findall(r"`python -B -m mah ([^`]+)`", guide.read_text(encoding="utf-8"))
         commands = {args[1]: args for args in map(shlex.split, lines)}
-        self.assertEqual(set(commands), {"status", "recover", "reject", "close"})
+        self.assertEqual(set(commands), {"status", "recover", "reject", "close", "setup", "check"})
+        for action in ("setup", "check"):  # Listed for the author. Only setup with a flag downloads.
+            self.assertEqual(commands[action], ["isolation", action])
+            self.assertFalse(vars(cli.parser().parse_args(commands[action])).get("confirm_download"))
         state = self.case.cli(*commands["status"])
         self.assertEqual(state["stage"], "awaiting_decision")
         with patch.object(safe_apply, "apply_accepted", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):

@@ -54,7 +54,7 @@ def check_environment(manager):
     try:
         _image(manager)
     except LedgerError as exc:
-        raise LedgerError(exc.code, f"{exc}。請主控修好隔離環境或拿掉 dev_tests 自測再出卡") from exc
+        raise LedgerError(exc.code, f"{str(exc).rstrip('。')}。請主控修好隔離環境或拿掉 dev_tests 自測再出卡") from exc
 
 
 def validate(worker, paths, plan):

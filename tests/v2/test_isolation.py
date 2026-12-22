@@ -13,7 +13,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from mah import isolated_runner as ir, isolation
-from mah.cli import main
+from mah.cli import _command_hint, main
 from mah.ledger import LedgerError
 from test_isolated_runner import Engine
 
@@ -127,7 +127,12 @@ class IsolationTests(unittest.TestCase):
         out, err = StringIO(), StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             code = main(["--config", str(self.config), "isolation", *args])
-        return code, out.getvalue(), err.getvalue()
+        # Every suggested command must keep the caller's settings file.
+        prefix = _command_hint("mah isolation ", self.config)
+        texts = [stream.getvalue() for stream in (out, err)]
+        for text in texts:
+            self.assertNotIn("mah isolation", text.replace(prefix, ""))
+        return code, *(text.replace(prefix, "mah isolation ") for text in texts)
 
     def fails(self, reason, action, code=14):
         with self.assertRaises(LedgerError) as caught:

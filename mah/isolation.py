@@ -323,7 +323,8 @@ def add_commands(groups):
     actions.add_parser("check", help="建立一個空容器，核對全部隔離條件後移除")
 
 
-def command(state, args):
+def command(state, args, *, hint=str):
+    """hint adds the caller's --config to every command shown to the user."""
     if args.action == "check":
         result = check(state)
         print("隔離自測環境可以使用。已建立一個空容器，核對後移除。")
@@ -331,20 +332,20 @@ def command(state, args):
         print(f"本機映像檔 {result['image_id']}")
         return 0
     if not args.confirm_download:
-        print(f"""準備隔離自測環境會做這些事，這次只列出內容，沒有執行。
+        print(hint(f"""準備隔離自測環境會做這些事，這次只列出內容，沒有執行。
 - 下載官方 Python 映像檔 {SOURCE}
   來源是 Docker Hub，下載量{_DOWNLOAD}。已經下載過就不會再下載。
 - 用它的檔案建立一份沒有多餘設定的本機映像檔，過程不連網，也不安裝其他東西。
 - 建立一個空容器核對隔離條件，完成後移除。
 兩份映像檔合計占用磁碟{_DISK}。Docker Desktop 必須正在執行，mah 不會自己打開它。
-同意的話，請執行 mah isolation setup {CONFIRM}""")
+同意的話，請執行 mah isolation setup {CONFIRM}"""))
         if (_folder(state) / "image.json").is_file():
-            print("這台電腦已有準備過的紀錄，可以先執行 mah isolation check 確認能不能用。")
+            print(hint("這台電腦已有準備過的紀錄，可以先執行 mah isolation check 確認能不能用。"))
         return 0
     record, downloaded, built = setup(state, progress=lambda text: print(text, flush=True))
     if built:
         print("隔離自測環境已準備好。" + ("" if downloaded else "官方映像檔已經在這台電腦上，沒有重複下載。"))
     else:
         print("隔離自測環境先前已準備好，這次沒有下載或建立任何東西。")
-    print(f"本機映像檔 {record['image_id']}\n名稱 {record['tag']}\n需要重新核對時，請執行 mah isolation check")
+    print(hint(f"本機映像檔 {record['image_id']}\n名稱 {record['tag']}\n需要重新核對時，請執行 mah isolation check"))
     return 0

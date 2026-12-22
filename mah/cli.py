@@ -760,7 +760,7 @@ def _command_hint(text, config_path):
     path = str(config_path)
     quoted = "'" + path.replace("'", "''") + "'" if os.name == "nt" else shlex.quote(path)
     prefix = f"python -B -m mah --config {quoted} "
-    return re.sub(r"mah (?=(?:team|joint|grant|audit|card)\b)", lambda _: prefix, text)
+    return re.sub(r"mah (?=(?:team|joint|grant|audit|card|isolation)\b)", lambda _: prefix, text)
 
 
 def _team_output(result, config_path):
@@ -904,7 +904,7 @@ def main(argv=None):
         if args.group == "isolation":
             from .isolation import command
 
-            return command(config.database.parent, args)
+            return command(config.database.parent, args, hint=lambda text: _command_hint(text, args.config))
         if args.group == "delegate":
             prepare_delegate(args, config)
             return 0
@@ -1100,7 +1100,7 @@ def main(argv=None):
         if args.group == "team":
             _team_error(args, exc, manager)
             return exc.code
-        message = _command_hint(str(exc), args.config) if args.group == "joint" else str(exc)
+        message = _command_hint(str(exc), args.config) if args.group in ("joint", "isolation") else str(exc)
         print(f"錯誤：{message}", file=sys.stderr)
         return exc.code
     except (OSError, ValueError, KeyError, TypeError, OverflowError, sqlite3.Error) as exc:
