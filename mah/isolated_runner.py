@@ -39,6 +39,7 @@ _TMPFS = "rw,noexec,nosuid,nodev,size=32m,mode=1777"
 _USER = "65534:65534"
 _TIMEOUT = 60
 _LIFETIME = 90
+_CONTAINER_NAME = re.compile(r"mah-test-[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}")
 # PID 1 also ends the container if the controller or Docker client disappears.
 _WATCHDOG = ("-I", "-S", "-B", "-c", f"import time; time.sleep({_LIFETIME})")
 
@@ -228,11 +229,9 @@ if not result.testsRun or result.skipped:
 class _Docker:
     """A local-only CLI with a fresh empty config and no inherited environment."""
 
-    def __init__(self, root, snapshot):
+    def __init__(self, root, untrusted):
         executable = _DOCKER.resolve()
-        _require(not any(executable.is_relative_to(p.resolve())
-                         for p in (snapshot.repo, snapshot.worktree_root, snapshot.runs_root)),
-                 "unsafe_backend")
+        _require(not any(executable.is_relative_to(p.resolve()) for p in untrusted), "unsafe_backend")
         self.root = root
         self.prefix = [str(executable), "--host", _ENDPOINT, "--config", str(root / "config")]
         (root / "config").mkdir()
@@ -240,13 +239,13 @@ class _Docker:
         if os.name == "nt":
             self.env.update(SystemRoot=os.environ["SystemRoot"], USERPROFILE=str(root))
 
-    def call(self, args, *, output=None):
+    def call(self, args, *, output=None, timeout=10):
         test = output is not None
         try:
             result = subprocess.run(
                 self.prefix + args, cwd=self.root, env=self.env, shell=False,
                 stdin=subprocess.DEVNULL, stdout=output if test else subprocess.PIPE,
-                stderr=subprocess.STDOUT if test else subprocess.DEVNULL, timeout=_TIMEOUT if test else 10,
+                stderr=subprocess.STDOUT if test else subprocess.DEVNULL, timeout=_TIMEOUT if test else timeout,
             )
         except FileNotFoundError:
             raise _Blocked("backend_missing") from None
@@ -261,8 +260,22 @@ class _Docker:
         _require(len(result.stdout) <= 128 * 1024, "oversize_evidence")
         return result.stdout
 
-    def execute(self, image, inputs, test, report, before_create):
+    def require_linux(self):
         _require(self.call(["version", "--format", "{{.Server.Os}}"]).strip() == b"linux", "backend_platform")
+
+    def remove(self, name):
+        try:
+            self.call(["rm", "--force", "--volumes", name])
+        except _Blocked as exc:
+            if str(exc) != "rm_failed":
+                raise
+            # An error alone cannot tell a missing container from a
+            # daemon failure. Require a successful, empty listing.
+            matches = self.call(["ps", "--all", "--filter", "name=" + name, "--quiet"])
+            _require(matches == b"", "cleanup_unconfirmed")
+
+    def execute(self, image, inputs, test, report, before_create):
+        self.require_linux()
         work = self.root / "work"
         name = "mah-test-" + uuid4().hex
         create = _create(name, work, image)
@@ -329,6 +342,7 @@ class IsolatedRunner:
     def __init__(self, snapshot, *, acceptance_plan, acceptance_paths, inputs, tests,
                  image_id=None, staging_root=None):
         self._snapshot = snapshot
+        self._untrusted = (snapshot.repo, snapshot.worktree_root, snapshot.runs_root)
         if isinstance(acceptance_paths, str) or isinstance(inputs, str):
             raise ValueError("Expected sequences of file paths")
         self._inputs = tuple(inputs)
@@ -347,21 +361,12 @@ class IsolatedRunner:
 
     def cleanup(self, name):
         """Retry just the recorded removal, even if the snapshot no longer exists."""
-        if type(name) is not str or not re.fullmatch(r"mah-test-[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}", name):
+        if type(name) is not str or not _CONTAINER_NAME.fullmatch(name):
             return dict(cleanup="rejected", reason="invalid_container_name")
         try:
             parent = _staging_parent(self._snapshot, self._staging_root)
             with TemporaryDirectory(dir=parent) as root:
-                docker = _Docker(dw._directory(root), self._snapshot)
-                try:
-                    docker.call(["rm", "--force", "--volumes", name])
-                except _Blocked as exc:
-                    if str(exc) != "rm_failed":
-                        raise
-                    # An error alone cannot tell a missing container from a
-                    # daemon failure. Require a successful, empty listing.
-                    matches = docker.call(["ps", "--all", "--filter", "name=" + name, "--quiet"])
-                    _require(matches == b"", "cleanup_unconfirmed")
+                _Docker(dw._directory(root), self._untrusted).remove(name)
             return dict(cleanup="removed", reason=None)
         except _Blocked as exc:
             return dict(cleanup="unconfirmed", reason=str(exc))
@@ -423,7 +428,7 @@ class IsolatedRunner:
             try:
                 root = dw._directory(tmp.name)
                 inputs = _stage(self._snapshot, receipt, base, paths, root / "work", expected_hashes)
-                _Docker(root, self._snapshot).execute(self._image, inputs, test, report, before_create)
+                _Docker(root, self._untrusted).execute(self._image, inputs, test, report, before_create)
                 _require(report["cleanup"] == "removed", "cleanup_unconfirmed")
             finally:
                 try:

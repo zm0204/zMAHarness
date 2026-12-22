@@ -102,12 +102,14 @@ class _CommandParser(argparse.ArgumentParser):
 
 def parser():
     from .external_cli import add_import_parser
+    from .isolation import add_commands as add_isolation_commands
 
     root = _CommandParser(prog="mah", description=f"{BRAND_NAME} 派工與授權")
     root.add_argument("--config", type=Path, help="本機 TOML 設定檔")
     groups = root.add_subparsers(dest="group", required=True)
     add_import_parser(groups)
     _team_commands(groups)
+    add_isolation_commands(groups)
     bundle = groups.add_parser("bundle").add_subparsers(dest="action", required=True)
     bundle_create = bundle.add_parser("create")
     bundle_create.add_argument("--repo", type=Path, required=True)
@@ -882,6 +884,10 @@ def main(argv=None):
         config = load_config(args.config)
         for warning in config.warnings:
             print(f"警告：{warning}", file=sys.stderr)
+        if args.group == "isolation":
+            from .isolation import command
+
+            return command(config.database.parent, args)
         if args.group == "delegate":
             prepare_delegate(args, config)
             return 0
