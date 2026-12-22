@@ -402,7 +402,10 @@ class DeliveryService:
                 _require(_result_document(raw[2], run, self.manager.max_summary_chars) is not None,
                          '執行結果不符合共通 schema')
                 binding = artifact.ExecutionBinding(*(sha256(b).hexdigest() for b in raw))
-                sealed = artifact.collect_candidate(authorization, snapshot, binding)
+                joint = scope.get('joint_task')
+                team_round = (isinstance(joint, dict) and joint.get('version') == 2
+                              and joint.get('kind') == 'round' and run['exit_code'] == 0)
+                sealed = artifact.collect_candidate(authorization, snapshot, binding, allow_no_change=team_round)
             except (LedgerError, OSError, ValueError) as exc:
                 if wrote_owner:
                     owner_path.unlink(missing_ok=True)
@@ -413,6 +416,13 @@ class DeliveryService:
                                              evidence={'diagnostic_sha256': digest(str(exc))})
                 raise LedgerError(30, '交付收集失敗，診斷證據已保留') from exc
             owner_path.unlink(missing_ok=True)
+            if sealed is None:
+                with transaction(self.manager.database) as db:
+                    current = self.manager._run(db, run_id)
+                    _require(current['state'] == 'COLLECTING', '收集期間 Run 狀態已變動，請重新查詢')
+                    self.manager._change(db, current, 'FAILED', reason='no_change',
+                                         evidence={'no_change_execution_sha256': digest(asdict(binding))})
+                return self.result(run_id)
             modules = [dict(name=m.identity[0], version=m.identity[1], ruleset_sha256=m.identity[2],
                             config_sha256=m.config_sha256) for m in runner.parse_modules(scope['policy']['modules'])]
             self.journal.seal(sealed, delivery_id=run_id, operation_id='seal:' + run_id,

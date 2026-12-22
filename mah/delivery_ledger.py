@@ -31,6 +31,7 @@ RESTART = {'previous_check_id', 'interrupted_launch_sha256'}
 DECISION_APPLY = {'expires_at'}
 DECISION_REPORT = {'report_sha256', 'acceptance_sha256'}
 JOINT_ONLY = '共同開發交付請改用 mah joint apply 或 mah joint reject'
+TEAM_ONLY = '團隊輪次與整合尚未開放作者決定，請保留交付，等待團隊採納流程'
 TERMINAL_EVIDENCE = 'interactive_terminal_confirmation'
 JOINT_ACCEPTANCE_MINUTES = 30
 _joint_execution = ContextVar('joint_execution', default=None)
@@ -112,19 +113,24 @@ def _managed_joint(joint):
     # The joint command freezes a plan on the Worker card and links the two
     # grants on the integration card. Standalone collaboration lacks both.
     managed = {'integration_acceptance_plan', 'joint_card_id', 'joint_card_sha256', 'joint_grant_id'}
-    return bool(managed.intersection(joint))
+    return joint.get('version') == 2 or bool(managed.intersection(joint))
 
 
 def _decision_grant(db, run_id):
-    grant = db.execute('SELECT g.card_id, g.approved_via, g.dispatch_scope_json FROM grants g '
-                       'JOIN runs r USING(grant_id) WHERE r.run_id=?', (run_id,)).fetchone()
+    grant = db.execute('SELECT g.card_id, g.approved_via, g.dispatch_scope_json, g.approval_evidence, c.content_json '
+                       'FROM grants g JOIN cards c USING(card_id) JOIN runs r USING(grant_id) WHERE r.run_id=?',
+                       (run_id,)).fetchone()
     _require(grant is not None, 'Missing delivery grant')
     scope = json.loads(grant['dispatch_scope_json'] or '{}').get('delivery_scope', {})
     joint = scope.get('joint_task', {})
+    original = json.loads(grant['content_json']).get('delivery_scope', {}).get('joint_task', {})
+    if original.get('version') == 2 or (grant['approval_evidence'] or '').startswith('derived:'):
+        _require(joint == original and joint.get('version') == 2, TEAM_ONLY)
     return grant, joint if _managed_joint(joint) else None
 
 
 def _manual_required(db, grant, joint):
+    _require(not joint or joint.get('version') != 2, TEAM_ONLY)
     _require(joint and joint.get('integrated') is True, JOINT_ONLY)
     original = _original_joint_grant(db, joint)
     return any(g['approved_via'] != 'codex_prompt' for g in (original, grant))
@@ -445,6 +451,7 @@ class DeliveryLedger:
     @staticmethod
     def require_direct_decision(db, run_id):
         _, joint = _decision_grant(db, run_id)
+        _require(not joint or joint.get('version') != 2, TEAM_ONLY)
         _require(joint is None, JOINT_ONLY)
 
     def record_joint_report(self, view, report):
@@ -620,6 +627,7 @@ class DeliveryLedger:
         if kind == 'decision':
             _require(run['acceptance_status'] == 'PENDING', 'A decision is already final')
             grant, joint = _decision_grant(db, run['run_id'])
+            _require(not joint or joint.get('version') != 2, TEAM_ONLY)
             _require(p['decision_ref'] not in {run['grant_id'], grant['card_id'], sealed['card_sha256']},
                      'Card approval cannot be reused as a final decision')
             if p['decision'] in {'accept', 'accept_and_apply'}:
@@ -654,7 +662,10 @@ class DeliveryLedger:
             grant = db.execute('SELECT dispatch_scope_json FROM grants WHERE grant_id=?', (run['grant_id'],)).fetchone()
             scope = json.loads(grant[0] or '{}').get('delivery_scope', {})
             joint = scope.get('joint_task', {})
-            if 'joint_card_id' in joint or 'joint_grant_id' in joint:
+            if joint.get('version') == 2:
+                # The first verification checks the complete team binding in _transition.
+                _require(not renewal, '團隊交付不支援單人重驗，請保留原驗收紀錄')
+            elif 'joint_card_id' in joint or 'joint_grant_id' in joint:
                 original = _original_joint_grant(db, joint)
                 # Check the original approval under the same writer lock as the new event.
                 expired = original['expires_at'] <= now

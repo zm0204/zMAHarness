@@ -161,6 +161,8 @@ def require_bound_workspace(value, scope):
 
 def bound_scope(content, card_sha256):
     """The Grant scope an approved card binds; snapshot_head joins it only when the card carries one."""
+    if _team_kind(content) == "team":
+        return {"card_sha256": card_sha256, "delivery_scope": content["delivery_scope"]}
     scope = {key: content[key] for key in BOUND_SCOPE_FIELDS} | {"card_sha256": card_sha256}
     if SNAPSHOT_HEAD_FIELD in content:
         scope[SNAPSHOT_HEAD_FIELD] = content[SNAPSHOT_HEAD_FIELD]
@@ -169,20 +171,35 @@ def bound_scope(content, card_sha256):
     return scope
 
 
+def _team_kind(content):
+    joint = content.get("delivery_scope", {}).get("joint_task")
+    if isinstance(joint, dict) and joint.get("version") == 2:
+        return joint.get("kind") or "invalid"
+
+
 def require_dispatch_scope(db, grant, adapter, *, workspace_path, task_sha256, timeout_seconds):
     via, evidence = grant["approved_via"], grant["approval_evidence"]
     policy = policy_for(adapter)
-    if via == "codex_prompt":
+    scope = _approved_scope(db, grant)[0] if grant["dispatch_scope_json"] is not None else None
+    kind = _team_kind(scope) if scope else None
+    if kind == "team":
+        raise LedgerError(10, "團隊授權不能直接派工，請先建立輪次卡或整合卡")
+    if kind:
+        from .team_plan import require_origin
+        require_origin(db, grant)
+    elif via == "codex_prompt":
         if evidence != DESKTOP_APPROVAL_EVIDENCE or grant["max_dispatches"] != 1:
             raise LedgerError(10, "Invalid Desktop approval source or dispatch limit")
     elif policy.attended_approval_only and (
             via != "manual_cli" or evidence not in (None, "interactive_terminal_confirmation")):
         raise LedgerError(10, f"Unsupported {adapter} approval source; local window interaction is synthetic-only")
-    if grant["dispatch_scope_json"] is None:
+    if scope is None:
+        row = db.execute("SELECT content_json FROM cards WHERE card_id=?", (grant["card_id"],)).fetchone()
+        if (evidence or "").startswith("derived:") or (row and _team_kind(json.loads(row[0]))):
+            raise LedgerError(10, "團隊授權缺少卡片範圍，請重新出卡")
         if policy.requires_dispatch_scope or via == "codex_prompt":
             raise LedgerError(10, "This grant lacks dispatch scope; create and approve a new card")
         return None
-    scope, _ = _approved_scope(db, grant)
     if type(timeout_seconds) is not int or timeout_seconds != scope["timeout_seconds"]:
         raise LedgerError(10, "Timeout differs from the approved scope")
     if not valid_id(SHA256, task_sha256) or not compare_digest(task_sha256, scope["task_sha256"]):
@@ -200,7 +217,7 @@ def _approved_scope(db, grant):
         content = json.loads(card["content_json"])
         expected_scope = bound_scope(content, card["content_sha256"])
         if (card["status"] != "APPROVED" or digest(card["content_json"]) != card["content_sha256"]
-                or scope != expected_scope
+                or dump(scope) != dump(expected_scope)
                 or grant["repo_root"] != content["repo_root"]
                 or grant["max_dispatches"] != content["max_dispatches"]
                 or json.loads(grant["allowed_templates"]) != content["allowed_templates"]
@@ -282,7 +299,10 @@ def _require_joint_verification(db, run, evidence, now):
         raise LedgerError(10, "Delivery no longer matches its approved card")
     scope = json.loads(card["content_json"]).get("delivery_scope", {})
     joint = scope.get("joint_task")
-    if joint and not joint.get("integrated"):
+    if _team_kind({"delivery_scope": scope}):
+        from .team_plan import verify_run
+        verify_run(db, run, sealed, now)
+    elif joint and not joint.get("integrated"):
         _joint_worker_grant(db, sealed["grant_id"], sealed["card_sha256"], now, verifying_run=run["run_id"])
     elif joint:
         _integration_origin(db, scope, run["repo_root"], now, run_id=run["run_id"])
@@ -324,6 +344,8 @@ class GrantLedger:
                     override_suggestion_limit=False, enabled_adapters=None,
                     timeout_seconds=None, workspace_path=None, task_sha256=None, snapshot_head=None, delivery_scope=None,
                     trigger_evidence=None, controller=None):
+        if isinstance(delivery_scope, dict) and _team_kind({"delivery_scope": delivery_scope}):
+            raise LedgerError(2, "一般出卡不接受團隊任務，請由團隊計畫建立卡片")
         if not valid_id(IDENTIFIER, card_id) or not valid_id(IDENTIFIER, task_key):
             raise LedgerError(2, "Invalid card or task identifier")
         if prepare_mode not in ("card", "prep_then_card", "explicit"):
@@ -401,27 +423,34 @@ class GrantLedger:
             scope["trigger_evidence"] = trigger_evidence
         if controller is not None:
             scope["controller"] = controller
-        content = dump({
+        content = {
             "card_id": card_id, "repo_root": repo, "task_key": task_key, "trigger_ids": trigger_ids,
             "prepare_mode": prepare_mode, "allowed_templates": allowed_templates,
             "allowed_targets": allowed_targets, "max_dispatches": max_dispatches, "ttl_minutes": ttl_minutes,
-        } | scope)
-        content_hash = digest(content)
+        } | scope
         with transaction(self.database) as db:
-            if db.execute("SELECT 1 FROM cards WHERE card_id = ?", (card_id,)).fetchone():
-                raise LedgerError(2, "Card ID already exists")
-            prior_cards = db.execute(
-                "SELECT count(*) FROM cards WHERE repo_root = ? AND task_key = ?", (repo, task_key),
-            ).fetchone()[0]
-            if prior_cards >= 2 and not override_suggestion_limit:
-                raise LedgerError(2, "Task already has two proposals; --override-suggestion-limit is required")
-            db.execute(
-                """INSERT INTO cards (card_id, created_at, repo_root, task_key, trigger_ids, prepare_mode,
-                                      content_json, content_sha256, status)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PROPOSED')""",
-                (card_id, timestamp(self.clock()), repo, task_key, dump(trigger_ids), prepare_mode,
-                 content, content_hash),
-            )
+            return self._insert_card(db, content, timestamp(self.clock()), override=override_suggestion_limit)
+
+    @staticmethod
+    def _insert_card(db, data, now, *, override=False, derived=False):
+        card_id, repo, task_key = data["card_id"], data["repo_root"], data["task_key"]
+        if db.execute("SELECT 1 FROM cards WHERE card_id = ?", (card_id,)).fetchone():
+            raise LedgerError(2, "Card ID already exists")
+        if not derived and not override and db.execute(
+            """SELECT count(*) FROM cards c WHERE repo_root = ? AND task_key = ?
+               AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.card_id=c.card_id
+                               AND g.approval_evidence GLOB 'derived:*')""", (repo, task_key),
+        ).fetchone()[0] >= 2:
+            raise LedgerError(2, "Task already has two proposals; --override-suggestion-limit is required")
+        content = dump(data)
+        content_hash = digest(content)
+        db.execute(
+            """INSERT INTO cards (card_id, created_at, repo_root, task_key, trigger_ids, prepare_mode,
+                                  content_json, content_sha256, status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (card_id, now, repo, task_key, dump(data["trigger_ids"]), data["prepare_mode"],
+             content, content_hash, "APPROVED" if derived else "PROPOSED"),
+        )
         return content_hash
 
     def get_card(self, card_id):
@@ -436,8 +465,7 @@ class GrantLedger:
             ).rowcount:
                 raise LedgerError(2, "Card is not pending")
 
-    @staticmethod
-    def _approval_card(db, card_id, content_sha256, via, *, window=False):
+    def _approval_card(self, db, card_id, content_sha256, via, *, window=False):
         allowed = ("windows_gui",) if window else ("manual_cli", "codex_prompt")
         if via not in allowed:
             raise LedgerError(10, "Unsupported approval source")
@@ -451,6 +479,14 @@ class GrantLedger:
             raise LedgerError(10, "Card hash does not match")
         content = json.loads(card["content_json"])
         joint = content.get("delivery_scope", {}).get("joint_task", {})
+        if _team_kind(content):
+            from .team_plan import validate_team
+            if window or _team_kind(content) != "team":
+                raise LedgerError(10, "請只在對話或終端核准完整的團隊卡，衍生卡不另核准")
+            validate_team(content, self.limits)
+            if any(card[k] != content[k] for k in ("repo_root", "task_key", "card_id")):
+                raise LedgerError(10, "團隊卡識別資料不符，請重新出卡")
+            return card
         if isinstance(joint, dict) and joint.get("integrated") and "joint_grant_id" in joint:
             original = db.execute("SELECT approved_via, card_id FROM grants WHERE grant_id=?",
                                   (joint["joint_grant_id"],)).fetchone()
@@ -525,7 +561,7 @@ class GrantLedger:
                 return None
             content = json.loads(card["content_json"])
             scope = None
-            if BOUND_SCOPE_FIELDS <= content.keys():
+            if BOUND_SCOPE_FIELDS <= content.keys() or _team_kind(content) == "team":
                 scope = bound_scope(content, content_sha256)
             now = self.clock()
             approved = timestamp(now)
@@ -590,7 +626,10 @@ class GrantLedger:
                 try:
                     scope = require_dispatch_scope(db, grant, adapter, workspace_path=workspace_path,
                                                    task_sha256=task_sha256, timeout_seconds=timeout_seconds)
-                    if scope:
+                    if scope and _team_kind(scope):
+                        from .team_plan import check_reservation
+                        check_reservation(db, grant, now, run_id, workspace_kind, adapter, model, effort)
+                    elif scope:
                         _integration_origin(db, scope.get("delivery_scope", {}), repo, now, run_id=run_id)
                 except LedgerError as exc:
                     failure = exc
@@ -685,6 +724,13 @@ class GrantLedger:
         if expected == "DELIVERED" and state == "SUCCEEDED":
             # Failure rolls back both the verified event and the Run. Local renewals leave SUCCEEDED intact.
             _require_joint_verification(db, run, evidence, now)
+        if reason == "no_change" and run["template"] == DELEGATE_TEMPLATE:
+            row = db.execute("SELECT approval_evidence FROM grants WHERE grant_id=?", (run["grant_id"],)).fetchone()
+            if row and (row[0] or "").startswith("derived:") and not (
+                expected == "COLLECTING" and state == "FAILED"
+                and valid_id(SHA256, (evidence or {}).get("no_change_execution_sha256"))
+            ):
+                raise LedgerError(20, "沒有本輪未改檔的收集證據，請重新收集或記錄實際失敗原因")
         changed = db.execute(
             """UPDATE runs SET state = ?, state_reason = ?,
                launched_at = COALESCE(?, launched_at),

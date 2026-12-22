@@ -245,14 +245,24 @@ def _closed(db, head, saved):
                                     redispatch_requires_user_approval=True)
 
 
+def _team_marker(tid):
+    return dict(task_id=tid, kind="team", next="team_only", action=None, reasons=["team_task"],
+                message="這是團隊任務，請依團隊卡確認進度。單一 Worker 指令無法接手。")
+
+
 def _tasks(manager):
     with closing(connect_read_only(manager.database)) as db:
         db.execute("BEGIN")
-        tasks = []
+        tasks, teams = [], set()
         for row in db.execute("SELECT task_key, content_json FROM cards ORDER BY created_at"):
             joint = (json.loads(row["content_json"]).get("delivery_scope") or {}).get("joint_task")
             tid = row["task_key"]
             if not joint or joint.get("integrated") or not identifier(tid):
+                continue
+            if joint.get("version") == 2:
+                if tid not in teams:
+                    tasks.append(_team_marker(tid))
+                    teams.add(tid)
                 continue
             try:
                 head, _, saved = _journal(db, tid)
@@ -322,6 +332,14 @@ def _command(manager, storage, args, invoke):
     if action == "list":
         return _tasks(manager)
     tid = args.task_id
+    # Team cards have no single-worker service file or controller lease.
+    with closing(connect_read_only(manager.database)) as db:
+        for row in db.execute("SELECT content_json FROM cards WHERE task_key=?", (tid,)):
+            joint = (json.loads(row["content_json"]).get("delivery_scope") or {}).get("joint_task")
+            if joint and joint.get("version") == 2:
+                if action in ("status", "takeover"):
+                    return _team_marker(tid)
+                raise LedgerError(10, "團隊任務不能用單一 Worker 指令操作，請依團隊卡確認下一步")
     confirmation = getattr(args, "confirm_controller_sha256", None)
     if action == "handoff":
         return transfer(manager, storage, tid, controller=args.controller, to=args.to,
@@ -444,18 +462,26 @@ def _direct_binding(db, args):
         raise LedgerError(10, "Invalid command card")
     content = json.loads(row["content_json"])
     scope = content.get("delivery_scope") or {}
+    joint = scope.get("joint_task")
+    team = isinstance(joint, dict) and joint.get("version") == 2
+    if team:
+        if joint.get("kind") not in ("round", "integration"):
+            raise LedgerError(10, "團隊授權不能直接派工，請先依團隊卡建立輪次卡")
+        if args.group in {"verify", "accept", "reject", "reject-result"}:
+            raise LedgerError(10, "團隊 Run 不接受一般驗收或採納決定，請依團隊卡進行驗收並保留成果")
+        if args.group == "dispatch" and joint["kind"] == "integration":
+            raise LedgerError(10, "整合只能由 mah 在本機執行，請依團隊卡進行整合")
     saved = json.loads(row["dispatch_scope_json"] or "{}")
-    if scope.get("joint_task") != (saved.get("delivery_scope") or {}).get("joint_task"):
+    if joint != (saved.get("delivery_scope") or {}).get("joint_task"):
         raise LedgerError(10, "Joint Grant binding mismatch")
     if "joint_task" not in scope:
         return None
-    joint = scope["joint_task"]
     tid = row["task_key"]
     try:
         target = scope["snapshot"]["run_id"]
         valid = (joint["task_id"] == tid == content["task_key"]
                  and saved == bound_scope(content, row["content_sha256"])
-                 and (joint.get("integrated") or joint["worker"]["run_id"] == target)
+                 and (team or joint.get("integrated") or joint["worker"]["run_id"] == target)
                  and (run is None or (run_id == target and run["task_sha256"] == content["task_sha256"])))
     except (KeyError, TypeError, ValueError):
         valid = False
