@@ -69,15 +69,18 @@ class SafeApplyTests(unittest.TestCase):
         self.prepare()
         before = self.service.history(self.run_id)
         (self.fx.snapshot.workspace / 'answer.txt').write_bytes(b'late worker change')
-        original_git = dw._git
+        original_command, commands = dw._git_command, set()
 
-        def read_only(repo, command, *args, **kwargs):
+        # Every source query is built here, including the batched blob reader.
+        def read_only(repo, command, *args):
             self.assertEqual(repo, self.repo)
             self.assertIn(command, {'rev-parse', 'ls-tree', 'ls-files', 'config', 'cat-file', 'check-ignore'})
-            return original_git(repo, command, *args, **kwargs)
+            commands.add(command)
+            return original_command(repo, command, *args)
 
-        with patch.object(dw, '_git', side_effect=read_only):
+        with patch.object(dw, '_git_command', side_effect=read_only):
             result = self.apply()
+        self.assertIn('cat-file', commands)
         self.assertEqual(result['phase'], 'applied')
         self.assertEqual(self.answer.read_bytes(), b'42\n')
         self.assertEqual(self.created.read_bytes(), '新增\n'.encode())

@@ -289,6 +289,7 @@
 !/tests/v2/test_joint_handoff_cli.py
 !/tests/v2/test_joint_handoff_renewal.py
 !/tests/v2/test_delegate_workspace.py
+!/tests/v2/test_git_batch.py
 !/tests/v2/test_collaboration.py
 !/tests/v2/test_joint_service.py
 !/tests/v2/test_joint_usability.py

@@ -212,16 +212,16 @@ class _Git:
         self.argv = [dw.TRUSTED_GIT, "--no-pager", "-c", "core.autocrlf=false", "-c", "core.safecrlf=false",
                      "-c", "core.quotePath=true", "-c", "core.fsmonitor=false", "-c", "diff.relative=false",
                      "-c", "diff.noprefix=false", "-c", "commit.gpgSign=false", "-c", "core.hooksPath=" + str(self.empty),
-                     "-c", "core.attributesFile=" + str(self.config)]
+                     "-c", "core.attributesFile=" + str(self.config), "-c", "fastimport.unpackLimit=1"]
         self.run("init", "--bare", "--object-format=sha1", "--template=" + str(self.empty), str(self.store))
         self.argv += ["--git-dir=" + str(self.store)]
-        self.env["GIT_ATTR_SOURCE"] = self.run("mktree", data=b"").decode().strip()
-        self.version = self.run("--version", maximum=4096).decode().strip()
+        self.env["GIT_ATTR_SOURCE"] = self.run("mktree").decode().strip()
 
-    def run(self, *args, data=b"", maximum=32 * MIB, index=None):
+    def run(self, *args, data=(), maximum=32 * MIB, index=None):
+        """data is bytes, or an iterable of bytes written one at a time."""
         env = self.env | ({"GIT_INDEX_FILE": str(index)} if index else {})
         with TemporaryFile() as stdin, TemporaryFile() as stderr:
-            stdin.write(data)
+            stdin.writelines([data] if isinstance(data, bytes) else data)
             stdin.seek(0)
             process = subprocess.Popen([*self.argv, *args], cwd=self.root, env=env, stdin=stdin,
                                        stdout=subprocess.PIPE, stderr=stderr, shell=False)
@@ -246,16 +246,28 @@ class _Git:
 
     def tree(self, root, manifest, modes, name):
         index = self.root / (name + ".index")
-        self.run("read-tree", "--empty", index=index)
-        rows = []
-        for path in sorted(manifest["files"]):
+        paths = sorted(manifest["files"])
+        if not paths or os.path.lexists(index):
+            self.run("read-tree", "--empty", index=index)
+        if paths:
+            # Git answers each blob with the object ID it stored.
+            oids = self.run("fast-import", "--quiet", "--done",
+                            data=self._blobs(root, manifest, paths), maximum=128 * len(paths)).split()
+            if len(oids) != len(paths):
+                _fail("incomplete Git import")
+            self.run("update-index", "-z", "--index-info", index=index, data=(
+                modes[path].encode() + b" " + oid + b"\t" + path.encode("utf-8") + b"\0"
+                for path, oid in zip(paths, oids)))
+        return self.run("write-tree", index=index, maximum=128).decode().strip(), index
+
+    @staticmethod
+    def _blobs(root, manifest, paths):
+        for number, path in enumerate(paths, 1):
             raw = dw._read(root, path)
             if raw is None or dw._entry(raw) != manifest["files"][path]:
                 _fail("sealed bytes changed before Git import")
-            oid = self.run("hash-object", "-w", "--no-filters", "--stdin", data=raw, maximum=128).strip()
-            rows.append(modes[path].encode() + b" " + oid + b"\t" + path.encode("utf-8") + b"\0")
-        self.run("update-index", "-z", "--index-info", data=b"".join(rows), index=index)
-        return self.run("write-tree", index=index, maximum=128).decode().strip(), index
+            yield b"blob\nmark :%d\ndata %d\n%b\nget-mark :%d\n" % (number, len(raw), raw, number)
+        yield b"done\n"
 
 
 def _diff(store, base_tree, candidate_tree, changes, limits):
@@ -280,6 +292,26 @@ def _diff(store, base_tree, candidate_tree, changes, limits):
     return patch
 
 
+def _materialize(store, tree, root):
+    actual, modes = {}, {}
+    with dw._Blobs([*store.argv, "cat-file", "--batch"], store.env, store.root) as objects:
+        for row in store.run("ls-tree", "-rz", "--full-tree", tree).split(b"\0")[:-1]:
+            meta, name = row.split(b"\t", 1)
+            mode, kind, oid = meta.decode("ascii").split()
+            if kind != "blob" or mode not in {"100644", "100755"}:
+                _fail("round-trip object type mismatch")
+            path = name.decode("utf-8")
+            blob = objects.read(oid, MIB)
+            target = root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(target, blob)
+            if os.name != "nt":
+                target.chmod(0o755 if mode == "100755" else 0o644)
+            actual[path] = dw._entry(blob)
+            modes[path] = mode
+    return actual, modes
+
+
 def _roundtrip(root, base_root, base, candidate, base_modes, candidate_modes, patch, candidate_tree):
     store = _Git(root)
     _, index = store.tree(base_root, base, base_modes, "roundtrip")
@@ -288,23 +320,12 @@ def _roundtrip(root, base_root, base, candidate, base_modes, candidate_modes, pa
     tree = store.run("write-tree", index=index, maximum=128).decode().strip()
     if tree != candidate_tree:
         _fail("round-trip tree mismatch")
-    actual, modes = {}, {}
     materialized = root / "materialized"
     materialized.mkdir()
-    for row in store.run("ls-tree", "-rz", "--full-tree", tree).split(b"\0")[:-1]:
-        meta, name = row.split(b"\t", 1)
-        mode, kind, oid = meta.decode("ascii").split()
-        if kind != "blob" or mode not in {"100644", "100755"}:
-            _fail("round-trip object type mismatch")
-        path = name.decode("utf-8")
-        blob = store.run("cat-file", "blob", oid, maximum=MIB)
-        target = materialized / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write(target, blob)
-        if os.name != "nt":
-            target.chmod(0o755 if mode == "100755" else 0o644)
-        actual[path] = dw._entry(blob)
-        modes[path] = mode
+    try:
+        actual, modes = _materialize(store, tree, materialized)
+    except subprocess.TimeoutExpired:
+        _fail("private Git timed out")
     if ({"files": actual} != candidate or modes != candidate_modes
             or dw.inventory(materialized) != candidate or _modes(materialized, actual, modes) != modes):
         _fail("round-trip bytes/modes mismatch")
@@ -494,7 +515,7 @@ def collect_candidate(run, snapshot, execution_evidence, *, allow_no_change=Fals
         # Rebuild from raw base bytes in a second, entirely independent store.
         roundtrip = _roundtrip(Path(temporary) / "roundtrip", pending / "base", base, candidate, receipt["modes"],
                                candidate_modes, patch, candidate_tree)
-        git_version = store.version
+        git_version = store.run("--version", maximum=4096).decode().strip()
     atomic_write(pending / "artifact.patch", patch)
     delivery = authorization | asdict(execution_evidence) | {"schema_version": "1.0", "workspace_format": "directory-v1", "complete": True,
         "created_at": operation["created_at"], "collector_version": COLLECTOR_VERSION,

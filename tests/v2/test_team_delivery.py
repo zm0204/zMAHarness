@@ -1,7 +1,7 @@
 """Offline team acceptance and one author decision on a real sealed candidate."""
 from dataclasses import asdict
 from datetime import datetime, timedelta
-from functools import cache, partial
+from functools import partial
 import json
 from pathlib import Path
 import shutil
@@ -26,15 +26,6 @@ class TeamDeliveryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.fixtures = {}
-        # Only Git blob lookups by immutable object ID repeat on every source check.
-        # Never cache HEAD, index, worktree or approval state.
-        git = dw._git
-        blob = cache(git)
-
-        def query(repo, *args, **kwargs):
-            return (blob if args[0] == "cat-file" else git)(repo, *args, **kwargs)
-
-        cls.enterClassContext(patch.object(dw, "_git", query))
 
     def integrate(self, mode="one", via="codex_prompt"):
         # Reuse only the expensive setup through collection. Restore the disposable

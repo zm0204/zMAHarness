@@ -598,7 +598,8 @@ print(json.dumps(report))
                     pass
                 return function(*args, **kwargs)
             return checked
-        with patch.object(dw, '_git', side_effect=unlocked(original_git)), patch.object(dw, 'inventory', side_effect=unlocked(original_inventory)):
+        with patch.object(dw, '_git', side_effect=unlocked(original_git)), \
+             patch.object(dw._Blobs, 'read', unlocked(dw._Blobs.read)), patch.object(dw, 'inventory', side_effect=unlocked(original_inventory)):
             self.dispatch()
             self.service.export(self.run_id, self.root / 'outside-lock.patch')
             path, _ = self.evidence()
