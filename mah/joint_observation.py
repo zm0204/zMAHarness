@@ -421,7 +421,7 @@ def plan(manager, obs, raw, head, presented, intent):
         step = action
     # The completed write intentionally changed the selected source. These
     # are terminal displays, never permission to repeat the final decision.
-    if obs.status["next"] in ("done", "rejected"):
+    if obs.status["next"] in ("done", "rejected", "acceptance_failed"):
         step = obs.status["next"]
     if integration:
         integration = {k: integration[k] for k in ("run_id", "state", "gate", "verified", "accepted",

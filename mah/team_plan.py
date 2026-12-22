@@ -258,10 +258,10 @@ def _parent(db, grant_id):
 def _inactive(parent, now=None):
     if parent["status"] == "SUPERSEDED" or parent["superseded_by"]:
         return "superseded"
+    if parent["status"] not in ("ACTIVE", "EXPIRED"):
+        return "closed"
     if parent["status"] == "EXPIRED" or (now is not None and parent["expires_at"] <= now):
         return "expired"
-    if parent["status"] != "ACTIVE":
-        return "closed"
 
 
 def _origin_fields(parent):

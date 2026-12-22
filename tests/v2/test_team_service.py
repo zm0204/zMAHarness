@@ -131,10 +131,13 @@ class TeamRoundTests(TeamCase):
         self.assertEqual(self.call("status")["stale"], ["worker-2"])
         self.assertTrue(self.round(2, "worker-2", {})["no_change"])
         state = self.call("status")
-        self.assertTrue(state["can_integrate"])
+        self.assertFalse(state["can_integrate"])
+        self.assertEqual(state["unchanged_controller_files"], ["main.txt"])
+        self.assertIn("main.txt", self.call("integrate", code=10)["error"])
         self.assertEqual(state["confirmations"][0]["round"], 2)
         self.assertIn("輪數", self.dispatch(3, "worker-1", {}, code=10)["error"])
         (self.controller / "main.txt").write_bytes(b"controller\n")
+        self.assertTrue(self.call("status")["can_integrate"])
         self.assertEqual(self.call("integrate")["gate"], "ready")
 
     def test_resume_issued_reserved_prepared_and_collected(self):

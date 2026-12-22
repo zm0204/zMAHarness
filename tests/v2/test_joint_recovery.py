@@ -39,8 +39,8 @@ class JointRecoveryTests(unittest.TestCase):
         self.auth = ["--controller", "bravo", "--lease", sent["lease"]]
 
     def apply(self, digest, expect=0):
-        self.command("apply", "--decision-ref", "final:once", "--reason", "作者確認採納並套用",
-                     "--report-sha256", digest, expect=expect)
+        return self.command("apply", "--decision-ref", "final:once", "--reason", "作者確認採納並套用",
+                            "--report-sha256", digest, expect=expect)
 
     def test_successor_cannot_apply_after_report_cache_reverts(self):
         f = self.case
@@ -75,7 +75,7 @@ class JointRecoveryTests(unittest.TestCase):
         self.assertEqual(safe_apply.status(self.service, self.rid)["phase"], "applying")
         self.assertEqual((self.case.repo / "src/api.py").read_bytes(), b"api = 2\n")
 
-    def check_recovery(self):
+    def check_recovery(self, phase):
         valid = self.auth[-1]
         self.auth[-1] = "0.invalid"
         self.command("recover", expect=10)
@@ -83,8 +83,13 @@ class JointRecoveryTests(unittest.TestCase):
         self.assertEqual(self.command("takeover")["next"], "recover_apply")
         self.assertEqual(self.command("status")["next"], "recover_apply")
         self.assertTrue(self.command("takeover", "--intent", "retry")["requires_user_approval"])
-        self.apply(self.report["report_sha256"], expect=10)
+        before = self.case.manager.database.read_bytes()
+        pending = safe_apply.status(self.service, self.rid)
+        self.assertEqual(pending["phase"], phase)
         with patch.object(safe_apply, "_install", side_effect=AssertionError("Unexpected install")):
+            self.assertEqual(self.apply(self.report["report_sha256"]), pending | {"next": "recover_apply"})
+            self.assertEqual(self.case.manager.database.read_bytes(), before)
+            self.assertEqual((self.case.repo / "src/api.py").read_bytes(), b"api = 2\n")
             self.assertEqual(self.command("recover")["phase"], "rolled_back")
         self.case.assert_source_untouched()
 
@@ -121,7 +126,7 @@ class JointRecoveryTests(unittest.TestCase):
         self.assertEqual(self.command("recover")["phase"], "recovery_required")
         self.assertEqual(target.read_bytes(), b"newer edit")
         displaced.replace(target)
-        self.check_recovery()
+        self.check_recovery("recovery_required")
 
     def test_recover_without_archived_report_after_transfer(self):
         self.transfer()
@@ -131,7 +136,7 @@ class JointRecoveryTests(unittest.TestCase):
         sent = self.command("handoff", "--to", "charlie", "--operation-id", "move-2")
         self.command("recover", expect=10)
         self.auth = ["--controller", "charlie", "--lease", sent["lease"]]
-        self.check_recovery()
+        self.check_recovery("applying")
 
 
 if __name__ == "__main__":

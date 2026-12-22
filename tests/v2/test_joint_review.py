@@ -26,6 +26,7 @@ class JointReviewTests(unittest.TestCase):
         self.config = f.root / "harness.local.toml"
         self.service = DeliveryService(f.manager)
         self.enterContext(patch.object(cli, "GrantLedger", return_value=f.ledger))
+        self.enterContext(patch("mah.cleanup.utc_now", side_effect=f.ledger.clock))
 
     def command(self, *args, mode="codex_prompt", terminal=None, expect=0):
         self.config.write_text(f'[paths]\nstate_dir = "state"\n[approval]\nmode = "{mode}"\n', encoding="utf-8")
@@ -124,9 +125,9 @@ class JointReviewTests(unittest.TestCase):
     def test_manual_reject_requires_typed_confirmation_and_records_mode(self):
         report = self.report()
         for terminal in (None, "deny"):
-            self.decide("reject", mode="manual_cli", terminal=terminal, expect=10)
+            self.decide("reject", report, mode="manual_cli", terminal=terminal, expect=10)
             self.assertEqual(self.history()[-1]["kind"], "verified")
-        out = self.decide("reject", mode="manual_cli", terminal="confirm")
+        out = self.decide("reject", report, mode="manual_cli", terminal="confirm")
         self.assertIn(report["text"], out)
         self.assertEqual(self.history()[-2]["payload"]["approved_via"], "manual_cli")
         self.f.assert_source_untouched()

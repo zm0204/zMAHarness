@@ -10,7 +10,7 @@ from contextlib import closing, contextmanager
 from contextvars import ContextVar
 import base64
 import binascii
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from hashlib import sha256
 import json
@@ -75,6 +75,42 @@ def _latest_joint_report(db, run_id):
     return json.loads(row[0]) if row else None
 
 
+CLOCK_ERROR = "系統時間早於驗收或報告時間，請先校正時間再試"
+ENDED = "任務已結束，專案沒有改變，不需要再拒絕"
+USED_REF = "這個決定代號已經用過，請核對原決定或使用新代號"
+SOURCE_CHANGED = "專案檔案、HEAD 或 index 已變動，無法採納。作者仍可拒絕（reject）"
+
+
+def current_report(pin, verification_sha):
+    if pin and pin["verification_receipt_sha256"] == verification_sha:
+        return pin
+
+
+def require_unused_ref(db, ref):
+    # The writer transaction serializes decisions across tasks. Older ledgers
+    # may contain duplicates, so do not impose a unique index on their history.
+    used = db.execute("""SELECT 1 FROM delivery_events WHERE kind='decision'
+                         AND json_extract(payload_json,'$.decision_ref')=?
+                         UNION ALL
+                         SELECT 1 FROM run_events WHERE to_state='REJECTED' AND actor='user'
+                         AND json_extract(detail_json,'$.decision.decision_ref')=? LIMIT 1""",
+                      (ref, ref)).fetchone()
+    _require(not used, USED_REF)
+
+
+def previous_decision(db, run_id, action, ref, reason, report_sha, *, conflict_code=10):
+    rows = db.execute("""SELECT payload_json FROM deliveries JOIN delivery_events USING(delivery_id)
+                         WHERE run_id=? AND kind='decision'""", (run_id,)).fetchall()
+    if not rows:
+        return False
+    _require(len(rows) == 1, "任務的最終決定紀錄不一致，請核對帳本")
+    saved = json.loads(rows[0][0])
+    if (saved["decision"], saved["decision_ref"], saved["reason"], saved.get("report_sha256")) != (
+            action, ref, reason, report_sha):
+        raise LedgerError(conflict_code, USED_REF if saved["decision_ref"] == ref else "任務已有最終決定，請核對原決定")
+    return True
+
+
 def _original_joint_grant(db, joint):
     original = db.execute(
         'SELECT g.*, c.status AS card_status FROM grants g JOIN cards c USING(card_id) '
@@ -93,6 +129,7 @@ class JointConfirmation:
     approval_evidence: str
     report_sha256: str | None
     acceptance_sha256: str | None
+    verification_sha256: str | None = field(default=None, kw_only=True)
 
 
 @contextmanager
@@ -458,6 +495,12 @@ class DeliveryLedger:
         with closing(connect(self.database)) as db:
             _require_joint_approval(db, *_decision_grant(db, run_id), payload)
 
+    def check_joint_source(self, sealed):
+        try:
+            self._source_binding(sealed)
+        except (LedgerError, OSError, ValueError) as exc:
+            raise LedgerError(20, SOURCE_CHANGED) from exc
+
     @staticmethod
     def require_direct_decision(db, run_id):
         _, joint = _decision_grant(db, run_id)
@@ -473,9 +516,11 @@ class DeliveryLedger:
             acceptance = receipt['acceptance']
             _, joint = _decision_grant(db, view['run_id'])
             team = joint and joint.get('version') == 2
+            previous = _latest_joint_report(db, view['run_id'])
+            reopening = bool(previous and previous['report_sha256'] == report['report_sha256'])
             if team:
                 from .team_delivery import require_team_report
-                require_team_report(db, self, view, report)
+                require_team_report(db, self, view, report, reopening=reopening)
             else:
                 _require(receipt.get('format') != 'team-report-v1', TEAM_ONLY)
             now = timestamp(self.ledger.clock())
@@ -484,14 +529,19 @@ class DeliveryLedger:
                      and latest['payload']['verified_at'] == acceptance['verified_at']
                      and now < joint_expiry(latest['payload']['verified_at']) == acceptance['expires_at'],
                      'Joint verification changed or expired before publication')
-            previous = _latest_joint_report(db, view['run_id'])
+            _require(now >= acceptance['verified_at'], CLOCK_ERROR)
+            if reopening:
+                return
+            # An older hash must never become current again, even if the clock repeats.
+            reused = db.execute("""SELECT 1 FROM run_events WHERE run_id=? AND to_state='JOINT_REPORTED'
+                                   AND json_extract(detail_json,'$.report_sha256')=? LIMIT 1""",
+                                (view['run_id'], report['report_sha256'])).fetchone()
+            _require(not reused, "報告版本已被取代，請先校正時間再試")
             pin = {key: receipt[key] for key in ('acceptance_sha256', 'subject_sha256', 'plan_sha256', 'gate_sha256')}
             pin.update(report_sha256=report['report_sha256'],
                        verification_receipt_sha256=latest['payload']['verification_receipt_sha256'])
             if team:
                 pin['discussion_head'] = receipt['summary']['discussion']['head']
-            if previous and previous['report_sha256'] == report['report_sha256']:
-                return
             event(db, view['run_id'], now, 'SUCCEEDED', 'JOINT_REPORTED', pin)
 
     @staticmethod
@@ -597,6 +647,7 @@ class DeliveryLedger:
                     _, joint = _decision_grant(db, run['run_id'])
                     if joint and joint.get('version') == 2:
                         now = timestamp(self.ledger.clock())
+                        _require(not view['verified'] or now >= view['verified_at'], CLOCK_ERROR)
                         if payload['decision'] != 'reject':
                             _require(view['verified_at'] <= now < joint_expiry(view['verified_at']),
                                      '團隊驗收已過期，請重新驗收')
@@ -655,6 +706,9 @@ class DeliveryLedger:
         if kind == 'decision':
             _require(run['acceptance_status'] == 'PENDING', 'A decision is already final')
             grant, joint = _decision_grant(db, run['run_id'])
+            require_unused_ref(db, p['decision_ref'])
+            if joint:
+                _require(not view['verified'] or now >= view['verified_at'], CLOCK_ERROR)
             if joint and joint.get('version') == 2:
                 from .team_delivery import require_team_decision
                 require_team_decision(db, self, run, p, consent)
@@ -680,9 +734,16 @@ class DeliveryLedger:
                 if p['decision'] == 'reject':
                     pin = _latest_joint_report(db, run['run_id'])
                     verified = next((e['payload'] for e in reversed(history) if e['kind'] == 'verified'), None)
+                    verification = verified and verified['verification_receipt_sha256']
+                    _require(consent and consent.verification_sha256 == verification, '確認期間驗收已更新，請重新確認')
+                    if joint.get('version') != 2:
+                        original = _original_joint_grant(db, joint)
+                        _require(original['status'] not in ('CLOSED', 'SUPERSEDED') and not original['superseded_by']
+                                 and not any(e['kind'] in ('discarded', 'invalidated') and
+                                             e['payload']['reason'] == 'verification_failed' for e in history), ENDED)
+                    pin = current_report(pin, verification)
                     _require((not pin and not DECISION_REPORT.intersection(p))
-                             or (pin and verified and all(p.get(k) == pin[k] for k in DECISION_REPORT)
-                                 and verified['verification_receipt_sha256'] == pin['verification_receipt_sha256']),
+                             or (pin and all(p.get(k) == pin[k] for k in DECISION_REPORT)),
                              '請重新查看最新報告，再確認拒絕')
             else:
                 _require('approval_evidence' not in p, '共同開發確認屬於另一項交付')

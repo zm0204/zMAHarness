@@ -5,7 +5,7 @@ identifies a dispatch by (task, participant, round), never by 'next available'.
 Only RESERVED and PREPARED can be launched. After the claim, retries can
 observe or collect evidence but must never run the Worker a second time.
 """
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import asdict
 from datetime import datetime
 import json
@@ -43,10 +43,19 @@ def _card_id(task_id, controller_id):
     return "team-" + digest(dump([task_id, controller_id]))[:48]
 
 
-def _find(manager, task_id, controller_id, *, lease=None, read=False):
+@contextmanager
+def _snapshot(database, db=None):
+    if db is not None:
+        yield db
+        return
+    with closing(connect_read_only(database)) as reader:
+        reader.execute("BEGIN")
+        yield reader
+
+
+def _find(manager, task_id, controller_id, *, lease=None, read=False, db=None):
     """Resolve case aliases and reject foreign joint tasks before touching storage."""
-    with closing(connect_read_only(manager.database)) as db:
-        db.execute("BEGIN")
+    with _snapshot(manager.database, db) as db:
         head, packet, origin = team_handoff.identity(db, task_id, controller_id, lease, read=read)
         found = None
         for row in db.execute("SELECT * FROM cards WHERE task_key=? COLLATE NOCASE", (task_id,)):
@@ -85,10 +94,9 @@ def _parent(manager, task_id, controller_id, *, lease=None, action=None, decisio
     return parent
 
 
-def _children(manager, parent):
+def _children(manager, parent, *, db=None):
     children = []
-    with closing(connect_read_only(manager.database)) as db:
-        db.execute("BEGIN")
+    with _snapshot(manager.database, db) as db:
         for grant in db.execute("SELECT * FROM grants WHERE approval_evidence=? ORDER BY rowid",
                                 ("derived:" + parent["grant_id"],)):
             scope, card = _approved_scope(db, grant)
@@ -240,22 +248,28 @@ def _state(manager, parent):
 def progress(manager, task_id, controller_id):
     """Return the same instructions for an action, its retry and a read-only query."""
     current = status(manager, task_id, controller_id)
-    return {key: current[key] for key in ("stage", "next_step", "message", "grant_id", "report_sha256", "expires_at",
-                                         "blockers", "stop_reason", "decision_steps", "next") if key in current}
+    fields = ("stage", "next_step", "message", "grant_id", "report_sha256", "expires_at", "blockers",
+              "stop_reason", "decision_steps", "next", "unchanged_controller_files")
+    return {key: current[key] for key in fields if key in current}
 
 
 def status(manager, task_id, controller_id, *, lease=None):
-    parent = _find(manager, task_id, controller_id, lease=lease, read=True)
+    with _snapshot(manager.database) as db:
+        parent = _find(manager, task_id, controller_id, lease=lease, read=True, db=db)
+        return _status(manager, db, parent, controller_id, timestamp(manager.ledger.clock()))
+
+
+def _status(manager, db, parent, controller_id, now):
     _require(parent, "找不到團隊卡，請先執行 mah team prepare", 2)
-    discussion = _discussion_status(manager.ledger, parent)
+    discussion = _discussion_status(manager.ledger, parent, db=db)
     if parent["head"]:
         discussion.update(controller_id=controller_id, handoff_epoch=parent["head"].handoff_epoch)
     if not parent["grant_id"]:
         return _proposal(manager, parent) | dict(discussion=discussion)
-    state = team_plan.team_status(manager.ledger, parent["grant_id"])
+    state = team_plan._project(db, parent, now)
     state.update(grant_id=parent["grant_id"], grant_expires_at=parent["expires_at"])
     runs = []
-    for child in _children(manager, parent):
+    for child in _children(manager, parent, db=db):
         scope = child["card"]["delivery_scope"]
         joint, run = scope["joint_task"], child["run"]
         runs.append(dict(kind=joint["kind"], participant=joint.get("participant"), round=joint.get("round"),
@@ -266,7 +280,7 @@ def status(manager, task_id, controller_id, *, lease=None):
         worker = state["workers"][spec["participant"]]
         worker["depends"] = spec["depends"]
         worker["message"] = team_plan.REASONS.get(worker["reason"])
-    state.update(_guidance(manager, parent, controller_id, state, runs, discussion))
+    state.update(_guidance(manager, parent, controller_id, state, runs, discussion, db=db, now=now))
     if discussion["open_disputes"]:
         state.setdefault("blockers", [m["ref"] for m in discussion["open_disputes"]])
     integrated = any(r["run_id"] == state["integration_run_id"] and r["gate"] for r in runs)
@@ -278,13 +292,39 @@ def _flags(task_id, controller_id, head):
     return flags + (f" --lease {_lease(head)}" if head else "")
 
 
-def _guidance(manager, parent, controller_id, state, runs, discussion, *, review=None):
+def _controller_pending(manager, parent, checkpoint=None):
+    if checkpoint is None:
+        # Use the same file and mode comparison as sealing, including mode-only edits.
+        controller = _controller_snapshot(manager, parent["card"])
+        receipt, _, base = dw._load(controller)
+        manifest, modes = candidate_review._tree(controller.workspace, dw._limits(receipt["limits"]), receipt["modes"])
+        paths = sorted(receipt["write_scope"])
+        changed = any(manifest["files"].get(p) != base["files"][p] or modes.get(p) != receipt["modes"][p]
+                      for p in paths)
+    else:
+        paths = sorted(checkpoint["controller_files"])
+        changed = bool(checkpoint["controller_changes"])
+    if not changed:
+        return dict(unchanged_controller_files=paths, message="請先修改主控工作副本中的檔案：" + "、".join(paths))
+
+
+def _guidance(manager, parent, controller_id, state, runs, discussion, *, db, now, checkpoint=None, review=None):
     """One command projection for status, takeover, and all command receipts."""
     head = parent["head"]
     flags = _flags(parent["team"]["task_id"], controller_id, head)
-    result = _delivery_progress(manager, parent, state, discussion, flags) if state["integration_run_id"] else {}
+    result = {}
+    if state["integration_run_id"]:
+        result = _delivery_progress(manager, parent, state, discussion, flags, db=db, now=now)
     if not result:
         result = _next(state, runs, discussion, parent["team"], flags, leased=bool(head))
+    if result["next_step"].startswith("mah team integrate ") and not state["integration_run_id"]:
+        if head and checkpoint is None:
+            with team_handoff._checked():
+                checkpoint, review = team_handoff._checkpoint(manager, parent)
+        pending = _controller_pending(manager, parent, checkpoint)
+        if pending:
+            state.update(can_integrate=False, integration_reason="controller_edit")
+            return dict(stage="developing", next="controller_edit", next_step="mah team status" + flags, **pending)
     if not head:
         return result
     command = result["next_step"]
@@ -381,78 +421,81 @@ def _failed_acceptance(events):
                for e in events)
 
 
-def _delivery_progress(manager, parent, state, discussion, flags):
+def _delivery_progress(manager, parent, state, discussion, flags, *, db, now):
     """Decisions and interrupted writes outlive both the grant and the acceptance window."""
     run_id = state["integration_run_id"]
-    with closing(connect_read_only(manager.database)) as db:
-        db.execute("BEGIN")
-        row = db.execute("SELECT * FROM deliveries WHERE run_id=?", (run_id,)).fetchone()
-        if not row:
-            return {}  # Integration reserved or collection interrupted.
-        events = delivery_ledger._events(db, row["delivery_id"])
-        view = delivery_ledger.project(events)
-        if view["accepted"] == "rejected":
-            return dict(stage="rejected", next_step="作者已拒絕，未寫回。若要修改請換新任務代號重新出卡")
-        if view["accepted"] == "accepted":
-            write = safe_apply._status(db, run_id)
-            _require(write, "已採納但缺少寫回紀錄，請保留帳本與備份並停止操作", 20)
-            phase = write["phase"]
-            if phase in safe_apply._PENDING:
-                pending = dict(stage="write_pending", writeback=write, next_step="mah team recover" + flags)
-                if write.get("conflicts"):
-                    pending["message"] = "撤回遇到衝突，請作者保留備份並核對下列項目後再復原。" + "、".join(write["conflicts"])
-                return pending
-            if phase == "applied":
-                return dict(stage="completed", writeback=write, next_step="寫回完成。請作者檢查工作目錄，尚未自動提交")
-            if phase == "aborted" and write.get("failure") == "acceptance_expired":
-                return dict(stage="write_expired", writeback=write, next_step="首次寫入前已到期，未寫回。請作者重新出卡")
-            _require(phase in ("aborted", "rolled_back"), "寫回狀態不明，請保留帳本與備份並停止操作", 20)
-            outcome = "寫回已撤回" if phase == "rolled_back" else "寫回已中止，未寫入"
-            return dict(stage="rolled_back", writeback=write, next_step=f"{outcome}。請核對專案，需繼續時重新出卡")
-        if _failed_acceptance(events):
-            return dict(stage="acceptance_failed", next_step="mah team accept" + flags,
-                        message="獨立驗收未通過。此指令只顯示原測試紀錄，請告知作者並重新出卡")
-        if view["gate"] == "pending":
-            return {}
-        if view["gate"] != "ready" or view["override_seq"] is not None:
-            check = next((e["payload"]["result"] for e in reversed(events) if e["kind"] == "check_finished"), {})
-            cause = check.get("category") or view["validity"]
-            return dict(stage="gate_blocked", next_step=f"閘門阻擋（{cause}）。請查閱 mah audit {run_id}，告知作者後重新出卡")
-        now = timestamp(manager.ledger.clock())
-        if state["stop_reason"] == "expired" and view["verified"]:
-            # Only an integration verified under its original grant can be renewed.
-            team_plan.verify_run(db, manager._run(db, run_id), events[0]["payload"], now, completed_integration=True)
-            state.update(team_plan._project(db, parent, now, completed_integration=True))
-        if state["stopped"]:
-            if state["stop_reason"] == "expired" and not view["verified"] and view["validity"] == "valid":
-                reason = "團隊授權已過期，無法首次驗收。請重新提案並核准，或由作者拒絕這份整合"
-                reject = f"mah team reject{flags} --decision-ref final:<決定代號> --reason <作者理由>"
-                return dict(stage="stopped", message=reason, next_step=reject if parent["head"] else f"{reason}。{reject}")
-            return {}
-        if not view["verified"]:
-            return dict(stage="pending_acceptance", next_step="mah team accept" + flags)
-        expires = delivery_ledger.joint_expiry(view["verified_at"])
-        if now >= expires:
-            return dict(stage="acceptance_expired", expires_at=expires, next_step="mah team accept" + flags,
-                        message=f"驗收已過期，重驗同一候選後用 mah team report{flags} 重出報告，請作者重新審閱")
-        pin = delivery_ledger._latest_joint_report(db, run_id)
-        if (not pin or pin["verification_receipt_sha256"] != events[-1]["payload"]["verification_receipt_sha256"]
-                or pin["discussion_head"] != discussion["head"]):
-            return dict(stage="pending_report", expires_at=expires, next_step="mah team report" + flags)
-        sha = pin["report_sha256"]
-        document = team_delivery._document(DeliveryService(manager).journal, run_id, sha)
-        blockers = document["receipt"]["blockers"]
-        args = f"{flags} --report-sha256 {sha} --decision-ref final:<決定代號> --reason <作者理由>"
-        if parent["head"]:
-            commands = dict(reject="mah team reject" + args)
-            if not blockers:
-                commands["apply"] = "mah team apply" + args
-            return dict(stage="awaiting_decision", report_sha256=sha, expires_at=expires, blockers=blockers,
-                        next_step="mah team report" + flags, decision_steps=commands,
-                        message="請作者審閱原報告。只有作者明確決定後，才可填入該次決定代號和理由。")
-        choices = ("仍有未解決項目，不能採納。" if blockers else f"作者明確採納並套用才執行 mah team apply{args}。")
+    row = db.execute("SELECT * FROM deliveries WHERE run_id=?", (run_id,)).fetchone()
+    if not row:
+        return {}  # Integration reserved or collection interrupted.
+    events = delivery_ledger._events(db, row["delivery_id"])
+    view = delivery_ledger.project(events)
+    if view["accepted"] == "rejected":
+        return dict(stage="rejected", next_step="作者已拒絕，未寫回。若要修改請換新任務代號重新出卡")
+    if view["accepted"] == "accepted":
+        write = safe_apply._status(db, run_id)
+        _require(write, "已採納但缺少寫回紀錄，請保留帳本與備份並停止操作", 20)
+        phase = write["phase"]
+        if phase in safe_apply._PENDING:
+            pending = dict(stage="write_pending", writeback=write, next_step="mah team recover" + flags)
+            if write.get("conflicts"):
+                pending["message"] = "撤回遇到衝突，請作者保留備份並核對下列項目後再復原。" + "、".join(write["conflicts"])
+            return pending
+        if phase == "applied":
+            return dict(stage="completed", writeback=write, next_step="寫回完成。請作者檢查工作目錄，尚未自動提交")
+        if phase == "aborted" and write.get("failure") == "acceptance_expired":
+            return dict(stage="write_expired", writeback=write, next_step="首次寫入前已到期，未寫回。請作者重新出卡")
+        _require(phase in ("aborted", "rolled_back"), "寫回狀態不明，請保留帳本與備份並停止操作", 20)
+        outcome = "寫回已撤回" if phase == "rolled_back" else "寫回已中止，未寫入"
+        return dict(stage="rolled_back", writeback=write, next_step=f"{outcome}。請核對專案，需繼續時重新出卡")
+    if state["stop_reason"] in ("closed", "superseded"):
+        return {}
+    if _failed_acceptance(events):
+        return dict(stage="acceptance_failed", next_step="mah team accept" + flags,
+                    message="獨立驗收未通過。此指令只顯示原測試紀錄，請告知作者並重新出卡")
+    if view["gate"] == "pending":
+        return {}
+    if view["gate"] != "ready" or view["override_seq"] is not None:
+        check = next((e["payload"]["result"] for e in reversed(events) if e["kind"] == "check_finished"), {})
+        cause = check.get("category") or view["validity"]
+        return dict(stage="gate_blocked", next_step=f"閘門阻擋（{cause}）。請查閱 mah audit {run_id}，告知作者後重新出卡")
+    if state["stop_reason"] == "expired" and view["verified"]:
+        # Only an integration verified under its original grant can be renewed.
+        team_plan.verify_run(db, manager._run(db, run_id), events[0]["payload"], now, completed_integration=True)
+        state.update(team_plan._project(db, parent, now, completed_integration=True))
+    if state["stopped"]:
+        if state["stop_reason"] == "expired" and not view["verified"] and view["validity"] == "valid":
+            reason = "團隊授權已過期，無法首次驗收。請重新提案並核准，或由作者拒絕這份整合"
+            reject = f"mah team reject{flags} --decision-ref final:<決定代號> --reason <作者理由>"
+            return dict(stage="stopped", message=reason, next_step=reject if parent["head"] else f"{reason}。{reject}")
+        return {}
+    if not view["verified"]:
+        return dict(stage="pending_acceptance", next_step="mah team accept" + flags)
+    if now < view["verified_at"]:
+        return dict(stage="clock_error", next_step=delivery_ledger.CLOCK_ERROR)
+    expires = delivery_ledger.joint_expiry(view["verified_at"])
+    if now >= expires:
+        return dict(stage="acceptance_expired", expires_at=expires, next_step="mah team accept" + flags,
+                    message=f"驗收已過期，重驗同一候選後用 mah team report{flags} 重出報告，請作者重新審閱")
+    pin = delivery_ledger._latest_joint_report(db, run_id)
+    if (not pin or pin["verification_receipt_sha256"] != events[-1]["payload"]["verification_receipt_sha256"]
+            or pin["discussion_head"] != discussion["head"]):
+        return dict(stage="pending_report", expires_at=expires, next_step="mah team report" + flags)
+    sha = pin["report_sha256"]
+    document = team_delivery._document(DeliveryService(manager).journal, run_id, sha)
+    if now < document["receipt"]["reported_at"]:
+        return dict(stage="clock_error", next_step=delivery_ledger.CLOCK_ERROR)
+    blockers = document["receipt"]["blockers"]
+    args = f"{flags} --report-sha256 {sha} --decision-ref final:<決定代號> --reason <作者理由>"
+    if parent["head"]:
+        commands = dict(reject="mah team reject" + args)
+        if not blockers:
+            commands["apply"] = "mah team apply" + args
         return dict(stage="awaiting_decision", report_sha256=sha, expires_at=expires, blockers=blockers,
-                    next_step=f"請作者審閱完整報告（可用 mah team report{flags} 取回）。{choices}若作者拒絕，執行 mah team reject{args}")
+                    next_step="mah team report" + flags, decision_steps=commands,
+                    message="請作者審閱原報告。只有作者明確決定後，才可填入該次決定代號和理由。")
+    choices = ("仍有未解決項目，不能採納。" if blockers else f"作者明確採納並套用才執行 mah team apply{args}。")
+    return dict(stage="awaiting_decision", report_sha256=sha, expires_at=expires, blockers=blockers,
+                next_step=f"請作者審閱完整報告（可用 mah team report{flags} 取回）。{choices}若作者拒絕，執行 mah team reject{args}")
 
 
 def _run_fake(manager, child, task, edits, *, posts=None):
@@ -672,6 +715,10 @@ def integrate(manager, task_id, controller_id, *, lease=None, confirmation=None)
         _require(not discussion["unprocessed"], "尚有留言未處理，請先執行 mah team accept-worker")
         _require(not discussion["needs_review"], "請檢查不合格留言並以 --close-reason 結案")
         _require(not discussion["open_disputes"], "尚有技術異議或需求歧義，請由主控裁決或記錄作者決定")
+        if state["can_integrate"] and not parent["head"]:
+            pending = _controller_pending(manager, parent)
+            if pending:
+                raise LedgerError(10, pending["message"])
         team_handoff.confirm_integration(manager, parent, state, confirmation)
         return _integrate(manager, parent, state) | progress(manager, task_id, controller_id)
 
@@ -800,6 +847,8 @@ def _finish(manager, task_id, controller_id, action, *, lease=None, **kwargs):
             result = safe_apply.status(service, replay) if action == "apply" else service.result(replay)
         else:
             operation = {"apply": team_delivery.apply, "reject": team_delivery.reject, "recover": team_delivery.recover}
+            if action == "reject":
+                kwargs["flags"] = _flags(task_id, controller_id, parent["head"])
             result = operation[action](manager, _root(manager, task_id), parent["grant_id"], **kwargs)
         output = (result or {}) | progress(manager, task_id, controller_id)
         if output.get("phase") == "recovery_required":
@@ -1041,10 +1090,9 @@ def _saved_posts(db, task, run_id):
         return result
 
 
-def _discussion_status(ledger, parent):
+def _discussion_status(ledger, parent, *, db=None):
     task = parent["team"]["task_id"]
-    with closing(connect_read_only(ledger.database)) as db:
-        db.execute("BEGIN")
+    with _snapshot(ledger.database, db) as db:
         _, snapshot = _board(ledger, parent, db)
         controller_id = db.execute("SELECT controller_id FROM team_controllers WHERE task_id=?", (task,)).fetchone()
         if not controller_id:

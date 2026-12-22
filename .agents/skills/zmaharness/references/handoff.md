@@ -76,14 +76,16 @@
 
 ## 驗收與作者決定
 
-驗收自通過起有效 30 分鐘，期限見 `integration.acceptance_expires_at`。換手與讀回報告都不延長效期。過期後依序重驗、出新報告，再請作者決定。每次套用都要帶作者看過的那一份報告的完整雜湊。若設定為 `manual_cli`，由作者在互動終端核對並親自輸入確認碼。
+驗收自通過起有效 30 分鐘，期限見 `integration.acceptance_expires_at`。換手與讀回報告都不延長效期。過期後若要採納，依序重驗、出新報告，再請作者決定。每次套用都要帶作者看過的那一份報告的完整雜湊。若設定為 `manual_cli`，由作者在互動終端核對並親自輸入確認碼。
 
 ```text
 python -B -m mah joint apply --task-id <任務> --controller bravo --lease <當前租約> --report-sha256 <作者看過的報告雜湊> --decision-ref final:<識別碼> --reason <理由>
-python -B -m mah joint reject --task-id <任務> --controller bravo --lease <當前租約> --decision-ref final:<識別碼> --reason <理由>
+python -B -m mah joint reject --task-id <任務> --controller bravo --lease <當前租約> --report-sha256 <最新報告完整雜湊> --decision-ref final:<識別碼> --reason <理由>
 ```
 
-Worker Grant 過期時，尚未整合或從未通過驗收的任務必須停止。已整合、封存且曾通過獨立驗收的候選，只要租約有效、來源、候選雜湊與凍結計畫都沒變，仍可依 `next` 本機重驗、出報告並等作者做最終決定。重驗不呼叫模型、不新增 Run、不消耗 Grant。舊報告一律不能寫回。
+整合過閘門後，作者可隨時拒絕。若目前驗收已有報告，須帶最新完整雜湊，驗收過期也一樣。首次驗收前、尚未出報告或重驗後還沒出新報告時，省略 `--report-sha256` 和其值。專案有新編輯仍可拒絕或取回原報告。驗收失敗時不需再拒絕。每次新決定都要使用同一本帳內從未用過的代號，交接後須帶現任主控與租約。
+
+Worker Grant 過期時，尚未整合或從未通過驗收的任務必須停止推進，整合已過閘門仍可拒絕。已整合、封存且曾通過獨立驗收的候選，只要租約有效、來源、候選雜湊與凍結計畫都沒變，仍可依 `next` 本機重驗、出報告並等作者做最終決定。重驗不呼叫模型、不新增 Run、不消耗 Grant。舊報告一律不能寫回。
 
 範圍不符或 `requires_user_approval` 為真時，停止並告知作者。重派、換模型、增加費用或擴權一律需要另外同意。可用 `takeover --intent retry` 查核限制，這不會執行重試或取得授權。
 
@@ -116,6 +118,8 @@ python -B -m mah team status --task-id sample --controller-id bravo --lease <租
 | `unprocessed`、`needs_review`、`open_disputes` | 收件並處理留言。須檢查時加 `--close-reason`。技術異議由主控裁決，需求歧義先問作者。 |
 | 開發中 | 依 `workers`、`stale` 和剩餘輪數派工、收件。完成主控分工並解決異議後才整合。已啟動的整合只接續原 Run。 |
 | `review_controller_changes` | 先核對主控檔案差異，再確認整合或再次交接。 |
+| `controller_edit` | 先在主控副本完成 `unchanged_controller_files` 列出的分工，再查進度。 |
+| `clock_error` | 校正系統時間後再查進度。 |
 | `pending_acceptance`、`pending_report` | 前者用 `accept` 在新副本獨立驗收，後者用 `report` 出報告。 |
 | `awaiting_decision` | 用 `report` 讀回原報告。等作者決定後才選 `decision_steps` 中的採納或拒絕指令。 |
 | `acceptance_expired` | 交接不延長 30 分鐘驗收期限。若要採納，先對同一候選重跑 `accept`、`report`，請作者重新決定。 |
@@ -167,7 +171,7 @@ python -B -m mah team report --task-id sample --controller-id charlie --lease <�
 python -B -m mah team apply --task-id sample --controller-id charlie --lease <新租約> --report-sha256 <report_sha256> --decision-ref final:yes-1 --reason 作者確認索引順序並採納
 ```
 
-若作者拒絕，改用下列指令，專案維持原樣。整合過閘門後即使未驗收或驗收已過期也能拒絕。尚未出報告時省略 `--report-sha256` 和其值，已有報告時須附最新完整雜湊。
+若作者拒絕，改用下列指令，專案維持原樣。整合過閘門後即使未驗收或驗收已過期也能拒絕。目前驗收已有報告時須附該份報告的最新完整雜湊。尚未出報告或重驗後還沒出新報告時，省略 `--report-sha256` 和其值，直接拒絕即可。請保留現任主控和租約，使用同一本帳內全新的決定代號。專案檔案、index 或 HEAD 有變更時仍可取回原報告和拒絕。驗收失敗、團隊關閉或被取代時，任務已結束，不須再拒絕。
 
 ```text
 python -B -m mah team reject --task-id sample --controller-id charlie --lease <新租約> --report-sha256 <report_sha256> --decision-ref final:no-1 --reason 作者拒絕此版
