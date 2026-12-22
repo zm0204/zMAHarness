@@ -294,36 +294,65 @@ def _strings(items):
     return type(items) is list and all(_text(s) for s in items)
 
 
-def _metrics(row):
+def _metrics(row, path="summary"):
     for key in _METRICS:
         value = row.get(key)
         _require(value is None or (type(value) is int and value >= 0)
                  or (key != "total_tokens" and type(value) is float and isfinite(value) and value >= 0),
-                 "無效的統計值 " + key)
+                 f"{path}.{key} 預期非負整數或 null" if key == "total_tokens" else
+                 f"{path}.{key} 預期有限的非負數或 null")
     return {key: row.get(key) for key in _METRICS}
 
 
-def _summary(row):
-    _fields(row, "goal", "controller", "worker", "risks", "objections", "unknowns", optional=(*_METRICS, "integration"))
-    _require(_text(row["goal"]) and all(row[k] is None or _strings(row[k])
-             for k in ("risks", "objections", "unknowns")), "無效的共同任務摘要")
+def _summary_fields(row, path, *required, optional=()):
+    _require(type(row) is dict, f"{path} 預期 JSON 物件")
+    for key in required:
+        _require(key in row, f"缺少 {path}.{key}，預期必填欄位 " + ", ".join(required))
+    allowed = required + optional
+    for key in row:
+        _require(key in allowed, f"多餘欄位 {path}.{key}，預期欄位 " + ", ".join(allowed))
+
+
+def _summary_text(value, path):
+    _require(_text(value), f"{path} 預期非空白、可顯示的單行字串")
+
+
+def _summary_list(items, path, *, nullable=False):
+    if nullable and items is None:
+        return
+    expected = "字串清單或 null" if nullable else "至少含一項的字串清單"
+    _require(type(items) is list and (nullable or items), f"{path} 預期{expected}")
+    for index, item in enumerate(items):
+        _summary_text(item, f"{path}[{index}]")
+
+
+def validate_summary(row):
+    """Check user input before merging measurements, and old receipts on replay."""
+    _summary_fields(row, "summary", "goal", "controller", "worker", "risks", "objections", "unknowns",
+                    optional=(*_METRICS, "integration"))
+    _summary_text(row["goal"], "summary.goal")
+    for key in ("risks", "objections", "unknowns"):
+        _summary_list(row[key], "summary." + key, nullable=True)
     result = row | _metrics(row)
     if "integration" in row:
-        _fields(row["integration"], optional=_METRICS)
-        result["integration"] = _metrics(row["integration"])
+        _summary_fields(row["integration"], "summary.integration", optional=_METRICS)
+        result["integration"] = _metrics(row["integration"], "summary.integration")
     for role in ("controller", "worker"):
-        part = row[role]
+        part, path = row[role], "summary." + role
         # Older sealed reports have no duration basis. Rebuild their original text unchanged.
         optional = (*_METRICS, "duration_basis") if role == "worker" else _METRICS
-        _fields(part, "goal", "changes", "self_tests", optional=optional)
+        _summary_fields(part, path, "goal", "changes", "self_tests", optional=optional)
         if "duration_basis" in part:
-            _require(part["duration_basis"] == "launch_to_delivery", "無效的 Worker 用時範圍")
-        _require(_text(part["goal"]) and _strings(part["changes"]) and part["changes"]
-                 and type(part["self_tests"]) is list, "無效的參與者摘要")
-        for test in part["self_tests"]:
-            _fields(test, "test_id", "status")
-            _require(_text(test["test_id"]) and test["status"] in tuple(_RESULTS), "無效的開發自測")
-        result[role] = part | _metrics(part)
+            _require(part["duration_basis"] == "launch_to_delivery", f"{path}.duration_basis 預期 launch_to_delivery")
+        _summary_text(part["goal"], path + ".goal")
+        _summary_list(part["changes"], path + ".changes")
+        _require(type(part["self_tests"]) is list, f"{path}.self_tests 預期測試物件清單，可為 []")
+        for index, test in enumerate(part["self_tests"]):
+            field = f"{path}.self_tests[{index}]"
+            _summary_fields(test, field, "test_id", "status")
+            _summary_text(test["test_id"], field + ".test_id")
+            _require(test["status"] in tuple(_RESULTS), f"{field}.status 預期 " + ", ".join(_RESULTS))
+        result[role] = part | _metrics(part, path)
     return result
 
 
@@ -566,7 +595,7 @@ def build_report(*, subject, summary, acceptance_plan, gate, acceptance, reporte
     blockers and is still eligible for a request for changes or rejection.
     """
     _subject(subject)
-    summary = _summary(summary)
+    summary = validate_summary(summary)
     gate_issues = _check_gate(gate, digest(subject))
     issues = gate_issues + _check_acceptance(acceptance, acceptance_plan, subject, gate, _time(reported_at))
     return _pack("joint-report-v1", subject, summary, acceptance_plan, gate, acceptance, reported_at, issues, gate_issues)
@@ -654,6 +683,7 @@ def validate_decision(report, decision, *, user_decision_sha256, current, prior_
         _require(not r["blockers"], "報告有未通過的檢核，不能採納")
     if apply or team:
         _require(all(current[k] == r[k] for k in pins), "目前交付、計畫、閘門或驗收證據已變動")
+    if apply:
         _require(when < _time(r["acceptance"]["expires_at"]), "獨立驗收已過期")
     return dict(decision=decision["decision"], decision_sha256=user_decision_sha256,
                 task_id=decision["task_id"], report_sha256=decision["report_sha256"],

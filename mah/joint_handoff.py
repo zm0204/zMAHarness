@@ -79,7 +79,8 @@ def _read_journal(db, task_id):
     if os.name == "nt":
         for row in db.execute("SELECT task_key, content_json FROM cards WHERE task_key=? COLLATE NOCASE "
                               "AND task_key<>?", (task_id, task_id)):
-            if (json.loads(row["content_json"]).get("delivery_scope") or {}).get("joint_task"):
+            joint = (json.loads(row["content_json"]).get("delivery_scope") or {}).get("joint_task")
+            if joint and joint.get("version") != 2:
                 if identifier(row["task_key"]):
                     raise HandoffError(f"Use the recorded task spelling: {row['task_key']}")
                 raise HandoffError("Check the original task spelling")
@@ -332,14 +333,21 @@ def _command(manager, storage, args, invoke):
     if action == "list":
         return _tasks(manager)
     tid = args.task_id
-    # Team cards have no single-worker service file or controller lease.
+    # Old ledgers may contain both kinds. Preserve the single Worker's original
+    # spelling, service binding and lease even when a team used the same name.
     with closing(connect_read_only(manager.database)) as db:
+        team_only = False
         for row in db.execute("SELECT content_json FROM cards WHERE task_key=?", (tid,)):
             joint = (json.loads(row["content_json"]).get("delivery_scope") or {}).get("joint_task")
+            if joint and joint.get("version") == 1 and not joint.get("integrated"):
+                team_only = False
+                break
             if joint and joint.get("version") == 2:
-                if action in ("status", "takeover"):
-                    return _team_marker(tid)
-                raise LedgerError(10, "團隊任務不能用單一 Worker 指令操作，請依團隊卡確認下一步")
+                team_only = True
+        if team_only:
+            if action in ("status", "takeover"):
+                return _team_marker(tid)
+            raise LedgerError(10, "團隊任務不能用單一 Worker 指令操作，請依團隊卡確認下一步")
     confirmation = getattr(args, "confirm_controller_sha256", None)
     if action == "handoff":
         return transfer(manager, storage, tid, controller=args.controller, to=args.to,
@@ -397,9 +405,10 @@ def _command(manager, storage, args, invoke):
                         from . import joint_service
 
                         require(not args.summary_file, "Cannot replace the pending report")
-                        built = joint_service._report(manager, joint_service._load(storage, tid))
+                        state = joint_service._load(storage, tid)
+                        built = joint_service._report(manager, state)
                         require(built["report_sha256"] == pinned, "Pending report changed")
-                        return dict(report_sha256=pinned, blockers=built["receipt"]["blockers"], text=built["text"])
+                        return joint_service.report_output(manager, state, built) | dict(next=result["next"])
                     if action == "apply":
                         require(getattr(args, "report_sha256", None) == pinned,
                                 "請用 --report-sha256 指定使用者看過的最新報告")
@@ -419,9 +428,36 @@ def _command(manager, storage, args, invoke):
                 require(confirmation is None, "No controller transfer recorded")
                 if action != "prepare":
                     _check_task(db, storage, tid)
-        if action == "integrate" and head:
-            with joint_checkpoint.bind(tid, result):
-                return invoke()
+        if action in ("accept-worker", "integrate", "accept", "report", "apply"):
+            from . import joint_service
+
+            if action == "integrate" and head:
+                with joint_checkpoint.bind(tid, result):
+                    output = invoke()
+            elif action == "report":
+                # Decode once here so explicit JSON null cannot select the default summary.
+                from .cli import _json_file
+
+                summary = None
+                if args.summary_file:
+                    summary = _json_file(args.summary_file, "報告摘要")
+                    if summary is None:
+                        raise LedgerError(2, "summary 預期 JSON 物件")
+                built = joint_service.report(manager, storage, tid, summary=summary)
+                output = joint_service.report_output(manager, joint_service._load(storage, tid), built)
+            else:
+                output = invoke()
+            if not isinstance(output, dict):
+                return output
+            if action == "accept":
+                output["tests"] = joint_service.acceptance_output(manager, storage, tid, output["tests"])
+            if head:
+                with transaction(manager.database) as db:
+                    progress = _closed(db, head, saved) or _takeover(
+                        manager, storage, head, events, saved, args.controller, args.lease)
+            else:
+                progress = joint_service.status(manager, storage, tid)
+            return output | dict(next=progress["next"])
         if action != "dispatch":
             return invoke()
     # Dispatch waits synchronously. A first transfer waits for a confirmed

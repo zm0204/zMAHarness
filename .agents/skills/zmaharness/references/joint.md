@@ -15,6 +15,7 @@
 - 原卡使用 `manual_cli`，或目前設定要求 `manual_cli` 時，整合卡也必須由使用者在互動終端親手核准。把 `integrate` 提示的 `mah grant approve … --via manual_cli` 指令交給使用者，核准後再執行 `integrate`。這個模式需要額外核准整合卡，請勿以此模式試用真實 Worker。
 - 報告的 `text` 要完整交給使用者。只有使用者對這份報告明確說「採納並套用」，才能執行 `apply`；說不要就執行 `reject`。沉默、先前的同意或核准共同開發卡，都不算採納。
 - 驗收失敗、閘門阻擋或來源已變動時不寫回。要照實告訴使用者，由主控繼續處理。
+- 判斷進度只看 `next`。其他狀態欄位是內部紀錄，供排查問題。`accept-worker`、`integrate`、`accept`、`report`、`apply` 都會回傳 `next`，不必每步另查 `status`。
 
 ## 步驟
 
@@ -33,6 +34,8 @@
    檔案參數都可以重複。只有使用者明確要求真實 Worker 時，才在上述準備指令加上 `--worker-adapter claude-print --worker-model <模型 ID> --worker-effort <思考程度>`。此時會檢查本機設定、執行檔與 Claude CLI 版本，不派工。
 
    可加 `--worker-timeout 300` 指定 Worker 逾時秒數。只接受正整數，上限依 `delegate-implement` 模板（目前 2700 秒）。`claude-print` 預設 180 秒，離線替身預設 60 秒。逾時在出卡時凍結，派工時不能更改。
+
+   設定檔 `[approval]` 的 `grant_ttl_minutes` 是授權期限上限。`prepare` 預設 120 分鐘，從核准時起算。可加 `--ttl-minutes 60` 指定分鐘數。若上限低於 120，需明確指定不超過上限的正整數。
 
    把完整的 `card_text` 給使用者看，包含專案路徑、有效期限、分工、可讀寫範圍、Worker 逾時、驗收指令與工作目錄，以及真實 Worker 的 Adapter、模型、effort 和 CLI 版本。可用 `mah card show <card_id>` 重看相同卡面。停下來等這張卡的核准。拒絕就不派工。
 
@@ -54,7 +57,7 @@
    python -B -m mah joint dispatch --task-id <任務識別碼> --task-file <任務檔> --worker-adapter claude-print
    ```
 
-   先查看 `status`。若 Worker 嘗試越界、回報失敗或結果不符格式，停止並檢查 `joint.reasons`，不得繼續整合。
+   `dispatch` 會等到 Worker 結束，期間沒有輸出。主控可以放到背景執行，同時在 `controller_workspace` 修改自己的部分。等待原指令完成，勿重複派工。再查看 `status` 的 `next`。若 Worker 嘗試越界、回報失敗或結果不符格式，停止並檢查 `joint.reasons`，不得繼續整合。
 
 4. 主控在 `controller_workspace` 完成自己的修改，然後依序執行：
 
@@ -65,10 +68,14 @@
    python -B -m mah joint report --task-id <任務識別碼>
    ```
 
-   `report` 可以加 `--summary-file`，提供雙方目標、修改、開發自測、風險、異議與未知事項。
+   - `accept-worker` 的 `worker_self_report` 顯示 Worker 自述的摘要、備註與待確認事項。現行模板把自行判斷和風險放在 `notes`，沒有獨立風險欄位時，`risks` 保留同一段原文。`boundary_attempts` 是執行紀錄中的越界嘗試次數，缺少紀錄時為 `null`。
+   - `accept` 的每項測試都有 `stdout_path`、`stderr_path`。對應的 `stdout_tail`、`stderr_tail` 各顯示最後 4,096 位元組中的最後 5 行，完整輸出請開啟紀錄檔查看。
+   - `report` 的 `patch_path` 可直接開啟整合修補檔。`changes` 列出每個檔案的路徑、增加行數和刪除行數。把修補檔路徑和行數一起交給作者檢閱，保留報告本文原樣。
+
+   `report` 可以加 `--summary-file summary.json`，提供雙方目標、修改、開發自測、風險、異議與未知事項。見下方[摘要檔範例](#摘要檔範例)。
    Worker 用時從啟動算到交付完成，包含等待收件與檢查的時間。本機整合用時採帳本的啟動與結束時間。整體用時從 Worker 啟動算到整合交付，包含等待。主控沒有獨立 Run。只有 Claude CLI 最後的成功結果提供可信數字時，才列出 Worker 用量或費用。缺少資料的欄位保留「未知」。
 
-   **獨立驗收自通過起有效 30 分鐘。** 重新出報告不會延長效期。`status` 顯示 `integration.acceptance_expired: true` 且 `next` 為 `accept` 時，直接執行以下兩步。
+   **獨立驗收自通過起有效 30 分鐘。** 重新出報告不會延長效期。驗收過期後，`next` 回到 `accept` 時，直接執行以下兩步。
 
    ```text
    python -B -m mah joint accept --task-id <任務識別碼>
@@ -83,6 +90,8 @@
 
 5. 交付完整的最新報告，同時記下該次輸出的 `report_sha256`。舊報告和舊回覆不得沿用。使用者對最新報告明確說「採納並套用」才執行 `apply`。**每次都必須帶入使用者看過的完整雜湊**，包含第一份報告。使用者拒絕則執行 `reject`。
 
+   使用者選「要求修改」時，先用 `reject` 拒絕這一份，再把修改要求寫進新任務，以新的任務識別碼重新出卡，等使用者核准後再派工。
+
    **只要原卡、整合卡任一張曾以 `manual_cli` 核准，或目前設定為 `manual_cli`，採納與拒絕都需要終端確認。** 把相應指令交給使用者，讓使用者在互動終端核對專案與最新報告後親手輸入確認碼。主控不得代輸或改用對話核准。若快取與帳本的最新報告不符，先停止，重新查看最新報告再請使用者決定。尚未出報告也可以拒絕。共同開發的最終決定只用以下指令。
 
    ```text
@@ -95,6 +104,7 @@
    - 尚未開始寫入且仍在效期內時，`recover` 會核對原決定、最新報告雜湊、封存候選和來源，開始寫回。
    - 尚未開始寫入就到期時，記錄「未寫回，任務已結束」。不得重驗、重送決定或延長效期。使用者要繼續時須重新出卡。
    - 已開始寫入後即使到期也要寫完。若中斷，復原已開始的寫入，不再套用一次。
+   - 寫回完成後不會自動提交 Git。可用 `git diff` 檢查專案中的修改。
 
 任何時候都可以用 `python -B -m mah joint status --task-id <任務識別碼>` 查看 `next`：
 
@@ -116,3 +126,40 @@
 | `expired_unapplied` | 首次寫回前驗收已到期。未寫回，任務已結束。若要繼續須重新出卡 |
 | `writeback_stopped` | 寫回已中止或完整復原。先檢查原因，勿重送決定。若舊決定缺少確認紀錄，須重新出卡 |
 | `done`／`rejected` | 已寫回／已拒絕 |
+
+## 摘要檔範例
+
+把以下 JSON 存為 UTF-8 的 `summary.json`，可直接用於 `python -B -m mah joint report --task-id <任務識別碼> --summary-file summary.json`。實際交付時請填寫本次觀察到的內容。
+
+```json
+{
+  "goal": "匯出清單時保留空欄位",
+  "controller": {
+    "goal": "串接清單匯出功能",
+    "changes": ["讓匯出按鈕傳送目前的欄位順序"],
+    "self_tests": [{"test_id": "preview", "status": "passed"}]
+  },
+  "worker": {
+    "goal": "保持每列欄位數一致",
+    "changes": ["將缺值轉成空字串", "保留列尾的空欄位"],
+    "self_tests": []
+  },
+  "risks": ["大量資料的匯出時間尚未量測"],
+  "objections": [],
+  "unknowns": null
+}
+```
+
+範例中的欄位都必填。文字須為非空白、可顯示的單行字串。請保留欄位名稱和層級，勿加其他說明欄位。
+
+| 欄位 | 內容 |
+| --- | --- |
+| `goal` | 共同目標 |
+| `controller`、`worker` | 分別填主控與 Worker 的物件。各自的 `goal` 說明分工目標 |
+| 各自的 `changes` | 至少一項修改的字串清單，不能是 `[]` 或 `null` |
+| 各自的 `self_tests` | 開發自測物件清單。沒有紀錄填 `[]`，不能填 `null`。自測不列入獨立驗收 |
+| 每項自測的 `test_id` | 測試名稱或識別碼，填字串 |
+| 每項自測的 `status` | 只可填 `passed`（通過）、`failed`（失敗）、`skipped`（略過）、`error`（錯誤）、`timed_out`（逾時）或 `unknown`（未知） |
+| `risks`、`objections`、`unknowns` | 分別列出未解風險、異議、未知事項。各填字串清單，確定沒有填 `[]`，情況未知填 `null` |
+
+用時、用量、費用由 mah 依據執行紀錄填入，摘要檔不必提供。若沿用既有摘要，最外層、雙方物件及選填的 `integration` 物件可含 `duration_seconds`、`cost_usd`（有限的非負數或 `null`）、`total_tokens`（非負整數或 `null`）。`worker.duration_basis` 若有提供，只可填 `launch_to_delivery`。出報告時仍以執行紀錄為準。

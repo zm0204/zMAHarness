@@ -1,5 +1,5 @@
 """Offline run lifecycle. This module never starts or reattaches a worker."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import asdict
 from datetime import datetime
 from errno import EACCES, ENOENT, ENOEXEC
@@ -308,6 +308,30 @@ class RunManager:
                 _publish(directory / "task.md", task)
             self._change(db, run, "PREPARED", reason="task_published")
 
+    def _cancel_stopped_team(self, db, run, grant, now):
+        from .team_plan import launch_failure
+
+        failure = launch_failure(db, grant, now)
+        if failure is not None:
+            self._change(db, run, "CANCELLED", reason="team_stopped_before_launch")
+            return failure
+
+    @contextmanager
+    def _launch_transaction(self, run_id):
+        with transaction(self.database) as db:
+            run = self._run(db, run_id)
+            grant = db.execute("SELECT * FROM grants WHERE grant_id = ?", (run["grant_id"],)).fetchone()
+            now = failure = None
+            if (run["state"] in ("RESERVED", "PREPARED") and grant
+                    and (grant["approval_evidence"] or "").startswith("derived:")):
+                now = timestamp(self.ledger.clock())
+                failure = self._cancel_stopped_team(db, run, grant, now)
+            if failure is None:
+                yield db, run, grant, now
+                return
+        # Propagate refusal only after the cancellation and refund commit.
+        raise failure
+
     def claim_launch(self, run_id, *, invocation=None):
         directory = self._directory(run_id)
         observed = self.ledger.get_run(run_id)
@@ -320,8 +344,7 @@ class RunManager:
             grant = self.ledger.get_grant(observed['grant_id'])
             scope = json.loads(grant['dispatch_scope_json']) if grant['dispatch_scope_json'] else None
             self._require_snapshot_head(observed, scope, observed['workspace_path'])
-        with transaction(self.database) as db:
-            run = self._run(db, run_id)
+        with self._launch_transaction(run_id) as (db, run, grant, now):
             if run["state"] != "PREPARED" or (not delegate and self._task_evidence(run) != "verified"):
                 raise LedgerError(20, "A prepared run with an intact task is required")
             for name in ("DONE", "result.json"):
@@ -330,11 +353,11 @@ class RunManager:
                 except FileNotFoundError:
                     continue
                 raise LedgerError(20, "Result artifacts already exist; do not launch")
-            grant = db.execute("SELECT * FROM grants WHERE grant_id = ?", (run["grant_id"],)).fetchone()
             scope = None
             if (invocation is not None or policy_for(run["adapter"]).requires_dispatch_scope
                     or (grant and grant["dispatch_scope_json"])):
-                if not grant or grant["status"] != "ACTIVE" or grant["expires_at"] <= timestamp(self.ledger.clock()):
+                if (not grant or grant["status"] != "ACTIVE"
+                        or grant["expires_at"] <= (now or timestamp(self.ledger.clock()))):
                     raise LedgerError(12, "Grant is no longer active at launch")
                 if invocation is None:
                     raise LedgerError(10, "A bound invocation is required to claim launch")
@@ -430,23 +453,21 @@ class RunManager:
         """Recheck the exact existing debit. Claiming launch still requires PREPARED under lock."""
         from . import team_plan
 
-        with closing(connect(self.database)) as db:
-            db.execute("BEGIN")
-            run = self._run(db, run_id)
+        with self._launch_transaction(run_id) as (db, run, current, now):
             expected = dict(grant_id=grant["grant_id"], repo_root=grant["repo_root"], template="delegate-implement",
                             workspace_kind="disposable_worktree", workspace_path=path_identity(workspace),
                             task_sha256=sha256(task).hexdigest(), dispatch_consumed=1,
                             adapter=adapter, model_requested=model, effort_requested=effort)
-            if (run["state"] not in ("RESERVED", "PREPARED") or grant["used_dispatches"] != 1
+            if (run["state"] not in ("RESERVED", "PREPARED") or current["used_dispatches"] != 1
                     or any(run[key] != value for key, value in expected.items())
                     or db.execute(BUSY_QUERY + " AND run_id<>? LIMIT 1", (*TERMINAL_STATES, run_id)).fetchone()):
                 raise LedgerError(10, "僅可接續原先保留且尚未啟動的團隊輪次，請查閱 Run")
-            require_dispatch_scope(db, grant, adapter, workspace_path=workspace,
+            require_dispatch_scope(db, current, adapter, workspace_path=workspace,
                                    task_sha256=run["task_sha256"], timeout_seconds=timeout_s)
-            parent, card = team_plan.require_origin(db, grant)
+            parent, card = team_plan.require_origin(db, current)
             if card["allowed_targets"] != [dict(adapter=adapter, model=model, effort_max=effort)]:
                 raise LedgerError(10, "請依原輪次卡的模型與思考程度接續派工")
-            team_plan._check_card(db, parent, card, timestamp(self.ledger.clock()), verifying=run_id)
+            team_plan._check_card(db, parent, card, now, verifying=run_id)
 
     def _dispatch_write(self, adapter, grant_id, run_id, repo_root, model, effort, task,
                         workspace, worktree_root, timeout_s):
@@ -909,6 +930,10 @@ class RunManager:
         state = run["state"]
         if run["template"] == "delegate-implement":
             if for_scan and state in ("RESERVED", "PREPARED"):
+                grant = db.execute("SELECT * FROM grants WHERE grant_id=?", (run["grant_id"],)).fetchone()
+                if (grant and (grant["approval_evidence"] or "").startswith("derived:")
+                        and self._cancel_stopped_team(db, run, grant, timestamp(self.ledger.clock()))):
+                    return self._run(db, run["run_id"])
                 return run
             if state in ("LAUNCHING", "RUNNING", "TIMED_OUT", "SUBMISSION_UNKNOWN"):
                 owner_status, _ = self._last_process(db, run, "LAUNCHING")

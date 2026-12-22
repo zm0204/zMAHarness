@@ -130,6 +130,14 @@ def _decision_grant(db, run_id):
     return grant, joint if _managed_joint(joint) else None
 
 
+def require_manual_discard(db, run):
+    if run['state'] == 'DELIVERED':
+        _, joint = _decision_grant(db, run['run_id'])
+        if joint and joint.get('version') == 2:
+            raise LedgerError(20, '已交付的團隊 Run 不能標記失敗。拒絕整合請用 mah team reject，'
+                                  f'放棄整個任務請用 mah grant close {joint["joint_grant_id"]}')
+
+
 def _manual_required(db, grant, joint):
     if joint and joint.get('version') == 2:
         _require(joint.get('kind') == 'integration' and joint.get('integrated') is True, TEAM_ONLY)
@@ -589,8 +597,9 @@ class DeliveryLedger:
                     _, joint = _decision_grant(db, run['run_id'])
                     if joint and joint.get('version') == 2:
                         now = timestamp(self.ledger.clock())
-                        _require(view['verified_at'] <= now < joint_expiry(view['verified_at']),
-                                 '團隊驗收已過期，請重新驗收')
+                        if payload['decision'] != 'reject':
+                            _require(view['verified_at'] <= now < joint_expiry(view['verified_at']),
+                                     '團隊驗收已過期，請重新驗收')
             except (TypeError, KeyError, AttributeError) as exc:
                 raise LedgerError(20, 'Malformed delivery evidence') from exc
             saved = self._insert(db, delivery_id, seq, operation_id, kind, actor, now, payload)
@@ -636,6 +645,9 @@ class DeliveryLedger:
             _, joint = _decision_grant(db, run['run_id'])
             if joint is not None:
                 _require_joint_execution(run['run_id'], p['observation_sha256'])
+        elif kind == 'discarded':
+            # A pending delivery may have become DELIVERED since resolve inspected it.
+            require_manual_discard(db, run)
         if kind == 'invalidated':
             return  # never rewrite success/acceptance history, but block future access
         _require(view['validity'] == 'valid' or (kind == 'decision' and p['decision'] == 'reject'),
@@ -682,6 +694,10 @@ class DeliveryLedger:
             joint = scope.get('joint_task', {})
             if joint.get('version') == 2:
                 # First verification also checks the complete team binding in _transition.
+                # The Git tree binds paths, blobs and executable bits, including mode-only changes.
+                _require(p['actual_tree'] == sealed['candidate_tree']
+                         and p['actual_manifest_sha256'] == sealed['candidate_manifest_sha256'],
+                         '團隊驗收的檔案與模式必須符合封存交付')
                 _require(not renewal or joint.get('kind') == 'integration', TEAM_ONLY)
                 if joint.get('kind') == 'integration':
                     from .team_delivery import require_team_verification

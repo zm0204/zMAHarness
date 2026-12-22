@@ -15,7 +15,7 @@ from . import delegate_workspace as dw, delivery_artifact as artifact
 from .atomic_io import atomic_write
 from .db import connect, transaction
 from .delivery_ledger import (CORE, FIELDS, ID, TEAM_ONLY, DeliveryLedger, _decision_grant, _events,
-                              _payload, _require, joint_expiry)
+                              _payload, _require, joint_expiry, require_manual_discard)
 from .delivery_protocol import runner, validator
 from .ledger import SHA256, LedgerError, event, path_identity, timestamp, valid_id
 from .process_identity import probe_process
@@ -648,8 +648,9 @@ class DeliveryService:
             raise LedgerError(20, '驗收目錄的換行被 Git 轉換（core.autocrlf），請以 core.autocrlf=false 重新建立驗收目錄')
         _require(digest(manifest) == data['applied_manifest_sha256'] and digest(modes) == data['applied_modes_sha256'],
                  '主控實際驗收目錄與證據不符')
-        _require((manifest == candidate and modes == receipt['candidate_modes']) or
-                 (isinstance(data.get('difference_reason'), str) and bool(data['difference_reason'].strip())), '請說明主控修改')
+        if manifest != candidate or modes != receipt['candidate_modes']:
+            _require(scope.get('joint_task', {}).get('version') != 2, '團隊驗收的檔案與模式必須符合封存交付')
+            _require(isinstance(data.get('difference_reason'), str) and data['difference_reason'].strip(), '請說明主控修改')
         with TemporaryDirectory() as temporary:
             store = artifact._Git(Path(temporary) / 'actual')
             tree, _ = store.tree(root, manifest, modes, 'actual')
@@ -773,10 +774,11 @@ class DeliveryService:
         return self.collect(run_id) if run['state'] == 'COLLECTING' else self.result(run_id)
 
     def _mark_failed(self, run_id, reason):
-        _require(isinstance(reason, str) and bool(reason.strip()), '標記失敗必須附原因')
         with transaction(self.manager.database) as db:
             run = self.manager._run(db, run_id)
             _require(run['template'] == 'delegate-implement', '需要實作交付 Run')
+            require_manual_discard(db, run)
+            _require(isinstance(reason, str) and bool(reason.strip()), '標記失敗必須附原因')
             state = run['state']
             _require(state != 'FAILED', 'Run 已結案')
             delivery = db.execute('SELECT delivery_id FROM deliveries WHERE run_id=?', (run_id,)).fetchone()
