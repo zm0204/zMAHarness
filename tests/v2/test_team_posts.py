@@ -87,6 +87,20 @@ class WorkerPostsTests(unittest.TestCase):
                 result = self.receive(MESSAGE, MESSAGE | dict(parent=f"{TASK}:{number}"))
                 self.assertEqual(result, Batch(issues=(Notice(2, "unavailable_reference"),)))
 
+    def test_decided_issue_summary_does_not_allow_references(self):
+        self.board = self.board.post(TASK, TWO, AT, MESSAGE | dict(kind="technical"))
+        issue = self.board.records[-1].ref
+        ruling_body = dict(kind="ruling", parent=issue, summary="保留", reason="相容")
+        self.board = self.board.post(TASK, LEAD, AT, ruling_body)
+        ruling = self.board.records[-1].ref
+        section = self.dispatch()
+        self.assertEqual(json.loads(section.data.splitlines()[-2])["issue_summary"], MESSAGE["summary"])
+        self.assertNotIn(issue, section.refs)
+        rejected = self.receive(MESSAGE | dict(kind="technical", parent=issue))
+        self.assertEqual(rejected, Batch(issues=(Notice(1, "unavailable_reference"),)))
+        reply = MESSAGE | dict(parent=ruling)
+        self.assertEqual(self.receive(reply), Batch(posts=(reply,)))
+
     def test_only_valid_positions_overtaken_by_a_decision_are_late(self):
         for issue, actor, decision in (
             ("technical", LEAD, dict(kind="ruling", reason="依合成測試")),

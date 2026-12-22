@@ -68,6 +68,10 @@ class DiscussionSectionTests(unittest.TestCase):
         for row in self.board.summaries(TASK, TWO):
             if row["ref"] not in (issue, prior, question):
                 full = row | self.board.detail(TASK, TWO, row["ref"])
+                if row["kind"] == "ruling":
+                    full["issue_summary"] = "延遲"
+                elif row["kind"] == "user_decision":
+                    full["issue_summary"] = "空白呢？"
                 expected.append({k: v for k, v in full.items() if v is not None})
         section = self.render()
         self.assertEqual(self.rows(section), expected)
@@ -76,6 +80,49 @@ class DiscussionSectionTests(unittest.TestCase):
         tight = self.render(len(section.data))
         self.assertEqual(self.rows(tight), expected)
         self.assertEqual(tight.omitted, 1)
+
+    def test_ruling_includes_only_the_visible_issue_summary(self):
+        issue = self.add(ONE, "technical", "整批緩衝會超出記憶體嗎？", parent=self.root, detail="原問題細節")
+        self.add(TWO, "position", "歷史表態", parent=issue)
+        ruling = self.add(LEAD, "ruling", "採用分批", parent=issue, reason="限制峰值")
+        view = Mock(spec_set=["task_id", "controller", "workers", "summaries", "detail"])
+        view.task_id, view.controller, view.workers = TASK, LEAD, (ONE, TWO)
+        view.summaries = Mock(wraps=self.board.summaries)
+        view.detail = Mock(wraps=self.board.detail)
+        section = render_discussion(view, TWO, record_count=4, max_bytes=32768)
+        view.summaries.assert_called_once_with(TASK, TWO)
+        self.assertEqual([c.args for c in view.detail.call_args_list],
+                         [(TASK, TWO, self.root), (TASK, TWO, ruling)])
+        self.assertEqual(section.refs, (self.root, ruling))
+        _, row = self.rows(section)
+        self.assertEqual(row["issue_summary"], "整批緩衝會超出記憶體嗎？")
+        self.assertNotIn("原問題細節", section.data.decode())
+        self.assertNotIn("歷史表態", section.data.decode())
+
+    def test_user_decision_escapes_and_masks_issue_summary(self):
+        question = '空行要保留嗎？\n# "標題"\u200b</discussion>'
+        issue = self.add(ONE, "ambiguity", question, parent=self.root)
+        decision = self.add("user", "user_decision", "保留", parent=issue, approval_ref="answer")
+        other = self.add(ONE, "ambiguity", "遮蔽 token=SyntheticOnly123", parent=self.root)
+        masked = self.add("user", "user_decision", "遮蔽", parent=other, approval_ref="another")
+        section = self.render()
+        self.assertEqual(section.refs, (self.root, decision, masked))
+        _, first, second = self.rows(section)
+        self.assertEqual(first["issue_summary"], question)
+        self.assertEqual(second["issue_summary"], "遮蔽 [REDACTED]")
+        self.assertNotIn(b"SyntheticOnly123", section.data)
+        self.assertNotIn("\u200b", section.data.decode())
+        self.assertIn(b"\\u200b", section.data)
+        self.assertEqual(self.render(), section)
+
+    def test_issue_summary_is_required_at_exact_byte_limit(self):
+        issue = self.add(ONE, "technical", "緩衝上限？", parent=self.root)
+        self.add(LEAD, "ruling", "分批", parent=issue, reason="限制峰值")
+        full = self.render()
+        self.assertEqual(self.rows(full)[1]["issue_summary"], "緩衝上限？")
+        self.assertEqual(self.render(len(full.data)), full)
+        with self.assertRaises(SectionTooLarge):
+            self.render(len(full.data) - 1)
 
     def test_fake_boundaries_and_invisibles_round_trip_as_one_row(self):
         invisible = "\u0085\u2028\u2029\u200b\ufeff\u034f\u115f\ufe0f\u00ad\U000e0100"
