@@ -55,8 +55,17 @@ def _team_commands(groups):
     dispatch.add_argument("--round", type=int, required=True)
     dispatch.add_argument("--instructions", default="")
     dispatch.add_argument("--edits-file", type=Path, help="離線替身的修改 JSON，未改檔用 {}")
+    dispatch.add_argument("--posts-file", type=Path, help="離線替身的 posts 欄位原文")
     accept = action("accept-worker", "驗收這一輪的交付")
     accept.add_argument("--run-id", required=True)
+    accept.add_argument("--close-reason", help="已查看不合格留言，記錄結案理由，不代為發布")
+    post = action("post", "發布主控訊息或技術裁決")
+    post.add_argument("--request-id", required=True, help="同一發言重跑時沿用的識別碼")
+    post.add_argument("--body-file", type=Path, required=True,
+                      help="一則 requirement、constraint、contract、message 或 ruling 的 JSON")
+    decide = action("decide", "記錄作者對需求歧義的決定")
+    decide.add_argument("--decision-ref", required=True)
+    decide.add_argument("--body-file", type=Path, required=True, help="一則 user_decision 的 JSON")
 
 
 def parser():
@@ -609,23 +618,46 @@ def _json_file(path, kind):
         raise LedgerError(2, f"無法讀取{kind} JSON：{path}") from exc
 
 
+def _team_json(path):
+    from .adapters.cli_common import _json
+
+    try:
+        return _json(path.read_text(encoding="utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise LedgerError(2, f"請檢查 UTF-8 JSON 格式及重複欄位 {path}") from exc
+
+
+def _confirm_decision(task_id, repo, body):
+    _require_terminal()
+    print(f"【團隊任務】{task_id}\n【專案】{repo}")
+    output(body)
+    _confirm("確認作者對這則需求歧義的決定", "DECIDE", task_id)
+    return "interactive_terminal_confirmation"
+
+
 def team_command(manager, config, args):
     from . import team_service as service
 
     common = dict(task_id=args.task_id, controller_id=args.controller_id)
     if args.action == "prepare":
         return service.prepare(manager, args.repo, **common, task=args.task_file.read_bytes(),
-                               workers=_json_file(args.workers_file, "Worker 設定"),
-                               plan=_json_file(args.plan_file, "驗收計畫"), controller_files=args.controller_file,
+                               workers=_team_json(args.workers_file),
+                               plan=_team_json(args.plan_file), controller_files=args.controller_file,
                                shared=args.shared_file, ttl_minutes=args.ttl_minutes, config=config)
     if args.action == "status":
         return service.status(manager, **common)
     if args.action == "dispatch":
         return service.dispatch(manager, **common, worker=args.worker, number=args.round,
                                 instructions=args.instructions, config=config,
-                                edits=_json_file(args.edits_file, "離線修改") if args.edits_file else None)
+                                posts=args.posts_file.read_bytes() if args.posts_file else None,
+                                edits=_team_json(args.edits_file) if args.edits_file else None)
     if args.action == "accept-worker":
-        return service.accept_worker(manager, **common, run_id=args.run_id)
+        return service.accept_worker(manager, **common, run_id=args.run_id, close_reason=args.close_reason)
+    if args.action in ("post", "decide"):
+        decision = args.action == "decide"
+        return service.post(manager, **common, request_id=args.decision_ref if decision else args.request_id,
+                            body=_team_json(args.body_file), decision=decision,
+                            manual=config.values["approval"]["mode"] == "manual_cli", confirm=_confirm_decision)
     raise LedgerError(2, "請選擇團隊指令")
 
 

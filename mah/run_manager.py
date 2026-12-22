@@ -19,7 +19,8 @@ from .db import connect, transaction
 from .executable_path import refuse_inside_roots
 from .ledger import (READ_ONLY_TEMPLATES, BUSY_QUERY, RUN_ID, SHA256, SNAPSHOT_HEAD_FIELD, TARGET_ID, TEMPLATE_TIMEOUTS,
                      EXECUTION_TERMINAL_STATES as TERMINAL_STATES,
-                     LedgerError, dump, event, grant_failure, path_identity, require_dispatch_scope, timestamp, valid_id)
+                     LedgerError, _team_kind, dump, event, grant_failure, path_identity, require_dispatch_scope,
+                     timestamp, valid_id)
 from .process_identity import probe_process
 
 RESULT_STATES = {"RUNNING", "TIMED_OUT", "SUBMISSION_UNKNOWN", "COLLECTING"}
@@ -125,6 +126,96 @@ def _result_document(data, run, max_summary_chars):
         or not isinstance(result["template_payload"], dict)):
         return None
     return result
+
+
+def _publish_round_posts(directory, capture, raw):
+    """Keep the optional posts envelope separate from the strict common result."""
+    _publish(directory / "posts.json", raw)
+    capture["posts_sha256"] = sha256(raw).hexdigest()
+
+
+def _decode_round_posts(raw):
+    """Reject the complete batch on duplicate keys, retaining one-based post indices."""
+    from .adapters.cli_common import _invalid_constant, _unique_fields
+    from .team_posts import Notice
+
+    duplicate, found = object(), False
+
+    def unique(pairs):
+        nonlocal found
+        try:
+            return _unique_fields(pairs)
+        except ValueError:
+            found = True
+            return duplicate
+
+    try:
+        output = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=_invalid_constant)
+    except (ValueError, RecursionError):
+        return {}, (Notice(0, "invalid_posts"),)
+    if found:
+        def has_duplicate(post):
+            pending = [post]
+            while pending:
+                value = pending.pop()
+                if value is duplicate:
+                    return True
+                if isinstance(value, list):
+                    pending.extend(value)
+                elif isinstance(value, dict):
+                    pending.extend(value.values())
+            return False
+
+        posts = output.get("posts") if isinstance(output, dict) else None
+        indices = [i for i, post in enumerate(posts, 1) if has_duplicate(post)] if isinstance(posts, list) else []
+        return {}, tuple(Notice(i, "duplicate_key") for i in indices or [0])
+    if not isinstance(output, dict) or output.keys() - {"posts"}:
+        return {}, (Notice(0, "invalid_posts"),)
+    return output, ()
+
+
+def read_round_output(manager, run_id, *, db):
+    """Authenticate posts through either the delivery seal or a no-change Run event."""
+    from . import delegate_workspace as dw, delivery_artifact as artifact
+    from .delivery_ledger import DeliveryLedger
+    from .ledger import _approved_scope
+
+    run = manager._run(db, run_id)
+    grant = db.execute("SELECT * FROM grants WHERE grant_id=?", (run["grant_id"],)).fetchone()
+    scope, _ = _approved_scope(db, grant)
+    if (_team_kind(scope) != "round" or scope["delivery_scope"]["snapshot"]["run_id"] != run_id
+            or run["exit_code"] != 0):
+        raise LedgerError(20, "只能檢查正常結束的團隊輪次留言")
+    directory = manager._directory(run_id)
+
+    def evidence(folder, name):
+        raw = dw._read(folder, name, 8 * artifact.MIB, check_streams=True)
+        if raw is None:
+            raise LedgerError(20, f"缺少團隊輪次證據 {name}，請保留 Run 檢查")
+        return raw
+
+    delivery = db.execute("SELECT * FROM deliveries WHERE run_id=?", (run_id,)).fetchone()
+    if delivery and run["state"] in ("DELIVERED", "SUCCEEDED"):
+        sealed = DeliveryLedger(manager.ledger, manager.root)._seal(delivery)
+        receipt = artifact.verify_delivery(sealed)
+        capture_raw = evidence(sealed.path / "evidence", "capture.json")
+        if sha256(capture_raw).hexdigest() != receipt["capture_sha256"]:
+            raise LedgerError(20, "團隊輪次封存證據不符，請保留 Run 檢查")
+    elif not delivery and run["state"] == "FAILED" and run["state_reason"] == "no_change":
+        detail = manager._last_event_detail(db, run, "FAILED")
+        raw = {name: evidence(directory, name) for name in artifact.EVIDENCE_FILES[:-1]}
+        binding = artifact.ExecutionBinding(*(sha256(data).hexdigest() for data in raw.values()))
+        if dw._digest(asdict(binding)) != detail.get("no_change_execution_sha256"):
+            raise LedgerError(20, "未改檔輪次執行證據與帳本不符，請保留 Run 檢查")
+        capture_raw = raw["capture.json"]
+    else:
+        raise LedgerError(20, "缺少正常結束的團隊輪次證據，請檢查 Run 狀態")
+    capture = artifact._json(capture_raw)
+    posts = evidence(directory, "posts.json")
+    if (capture.get("run_id") != run_id or capture.get("task_sha256") != run["task_sha256"]
+            or capture.get("posts_sha256") != sha256(posts).hexdigest()):
+        raise LedgerError(20, "留言與團隊輪次證據不符，請保留 Run 檢查")
+    return _decode_round_posts(posts)
 
 
 class RunManager:
@@ -335,15 +426,41 @@ class RunManager:
             raise LedgerError(21, "Cannot seal the process observation; keep the partial evidence") from exc
         return adapter.collect_saved(run_id)
 
+    def _check_reserved_round(self, grant, run_id, adapter, model, effort, task, workspace, timeout_s):
+        """Recheck the exact existing debit. Claiming launch still requires PREPARED under lock."""
+        from . import team_plan
+
+        with closing(connect(self.database)) as db:
+            db.execute("BEGIN")
+            run = self._run(db, run_id)
+            expected = dict(grant_id=grant["grant_id"], repo_root=grant["repo_root"], template="delegate-implement",
+                            workspace_kind="disposable_worktree", workspace_path=path_identity(workspace),
+                            task_sha256=sha256(task).hexdigest(), dispatch_consumed=1,
+                            adapter=adapter, model_requested=model, effort_requested=effort)
+            if (run["state"] not in ("RESERVED", "PREPARED") or grant["used_dispatches"] != 1
+                    or any(run[key] != value for key, value in expected.items())
+                    or db.execute(BUSY_QUERY + " AND run_id<>? LIMIT 1", (*TERMINAL_STATES, run_id)).fetchone()):
+                raise LedgerError(10, "僅可接續原先保留且尚未啟動的團隊輪次，請查閱 Run")
+            require_dispatch_scope(db, grant, adapter, workspace_path=workspace,
+                                   task_sha256=run["task_sha256"], timeout_seconds=timeout_s)
+            parent, card = team_plan.require_origin(db, grant)
+            if card["allowed_targets"] != [dict(adapter=adapter, model=model, effort_max=effort)]:
+                raise LedgerError(10, "請依原輪次卡的模型與思考程度接續派工")
+            team_plan._check_card(db, parent, card, timestamp(self.ledger.clock()), verifying=run_id)
+
     def _dispatch_write(self, adapter, grant_id, run_id, repo_root, model, effort, task,
                         workspace, worktree_root, timeout_s):
         from .delivery_service import DeliveryService, checked_snapshot
 
         grant = self.ledger.get_grant(grant_id)
         failure = grant_failure(grant, timestamp(self.ledger.clock()), path_identity(repo_root))
-        if failure is not None:
+        if failure is not None and (failure.code != 11 or grant["status"] != "ACTIVE"
+                                    or not (grant["approval_evidence"] or "").startswith("derived:")):
             raise failure
         scope = json.loads(grant["dispatch_scope_json"] or "{}")
+        team_round = _team_kind(scope) == "round"
+        if failure is not None and not team_round:
+            raise failure
         delivery_scope = scope.get("delivery_scope", {})
         if delivery_scope.get("workspace_format") != "directory-v1":
             raise LedgerError(10, "缺少 directory-v1 實作快照授權")
@@ -356,19 +473,22 @@ class RunManager:
         if not valid_id(TARGET_ID, model) or effort not in adapter.efforts:
             raise LedgerError(2, "Invalid Claude model or effort")
         check_write_task(task, adapter.max_task_bytes)
+        if failure is not None:
+            self._check_reserved_round(grant, run_id, adapter.id, model, effort, task, workspace, timeout_s)
         executable = adapter.resolve_executable()
         refuse_inside_roots(executable, (repo_root, workspace, worktree_root, self.root))
         version = adapter.check_write_version(executable)
         if delivery_scope.get("cli_version") != version:
             raise LedgerError(10, "Claude CLI 版本與核准卡片不同，請重新出卡")
-        self.ledger.check_and_reserve(grant_id, run_id, repo_root=repo_root, template="delegate-implement",
-            adapter=adapter.id, model=model, effort=effort, workspace_kind="disposable_worktree",
-            workspace_path=workspace, task_sha256=sha256(task).hexdigest(), timeout_seconds=timeout_s)
+        if failure is None:
+            self.ledger.check_and_reserve(grant_id, run_id, repo_root=repo_root, template="delegate-implement",
+                adapter=adapter.id, model=model, effort=effort, workspace_kind="disposable_worktree",
+                workspace_path=workspace, task_sha256=sha256(task).hexdigest(), timeout_seconds=timeout_s)
         try:
             self.prepare(run_id, task)
             return adapter.dispatch_write(DeliveryService(self), run_id, task, executable, version, timeout_s)
         except (OSError, ValueError, KeyboardInterrupt):
-            if self.ledger.get_run(run_id)["state"] in ("RESERVED", "PREPARED"):
+            if not team_round and self.ledger.get_run(run_id)["state"] in ("RESERVED", "PREPARED"):
                 self.cancel(run_id)
             raise
 

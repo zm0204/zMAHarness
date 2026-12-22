@@ -6,19 +6,23 @@ Only RESERVED and PREPARED can be launched. After the claim, retries can
 observe or collect evidence but must never run the Worker a second time.
 """
 from contextlib import closing
+from dataclasses import asdict
+from datetime import datetime
 from hashlib import sha256
 import json
 from pathlib import Path
 from uuid import uuid4
 
 from . import collaboration, delegate_workspace as dw, delivery_artifact, joint_service, team_plan
-from .db import connect_read_only
+from . import run_manager, shared_discussion, team_discussion, team_posts
+from .db import connect_read_only, transaction
 from .delegate_card import delegate_card_text
 from .delegate_prepare import check_t5_cooldown, check_write_version, claude_write_adapter
 from .delivery_service import DeliveryService
+from .handoff_packet import identifier
 from .joint_handoff import _writer
 from .ledger import (DELEGATE_TEMPLATE, IDENTIFIER, LedgerError, _approved_scope, digest, dump,
-                     path_identity, valid_id)
+                     path_identity, timestamp, valid_id)
 from .run_manager import check_write_task
 
 
@@ -67,6 +71,7 @@ def _find(manager, task_id, controller_id):
 def _parent(manager, task_id, controller_id):
     parent = _find(manager, task_id, controller_id)
     _require(parent and parent["grant_id"], "請先用 mah team prepare 建立團隊卡，再由作者核准")
+    _controller(manager.ledger, parent, controller_id)
     return parent
 
 
@@ -145,6 +150,7 @@ def prepare(manager, repo, *, task_id, controller_id, task, controller_files, sh
             ttl_minutes, config):
     with _writer(manager, task_id):
         ledger = manager.ledger
+        _validate_controller(task_id, controller_id)
         _require(valid_id(IDENTIFIER, controller_id) and 1 <= ttl_minutes <= ledger.limits.ttl_minutes,
                  "請核對主控代號與有效期間", 2)
         root = _root(manager, task_id)
@@ -170,6 +176,7 @@ def prepare(manager, repo, *, task_id, controller_id, task, controller_files, sh
                                    integration_acceptance_plan=plan, shared=shared, ttl_minutes=ttl_minutes,
                                    card_id=_card_id(task_id, controller_id), max_task_bytes=limit)
             existing = _find(manager, task_id, controller_id)
+        _discussion_init(ledger, task_id, existing["sha"], controller_id)
         return _proposal(manager, existing)
 
 
@@ -197,6 +204,8 @@ def status(manager, task_id, controller_id):
     parent = _find(manager, task_id, controller_id)
     _require(parent, "找不到團隊卡，請先執行 mah team prepare", 2)
     result = _proposal(manager, parent)
+    discussion = _discussion_status(manager.ledger, parent)
+    result["discussion"] = discussion
     if not parent["grant_id"]:
         return result
     state = team_plan.team_status(manager.ledger, parent["grant_id"])
@@ -212,7 +221,24 @@ def status(manager, task_id, controller_id):
         worker = state["workers"][spec["participant"]]
         worker["depends"] = spec["depends"]
         worker["message"] = team_plan.REASONS.get(worker["reason"])
-    return result | state | dict(runs=runs, next_step=_next(state, runs))
+    next_step = _next(state, runs)
+    if not state["stopped"] and not state["integration_run_id"]:
+        if discussion["unprocessed"]:
+            next_step = "mah team accept-worker --run-id " + discussion["unprocessed"][0]
+        elif discussion["needs_review"]:
+            next_step = ("檢查留言後執行 mah team accept-worker --run-id "
+                         + discussion["needs_review"][0] + " --close-reason <理由>")
+        elif discussion["open_disputes"]:
+            issue = discussion["open_disputes"][0]
+            action = "decide" if issue["status"] == "pending_user" else "post"
+            next_step = f"請用 mah team {action} 處理 {issue['ref']}"
+        if discussion["unprocessed"] or discussion["needs_review"] or discussion["open_disputes"]:
+            state.update(can_integrate=False, integration_reason=state["integration_reason"] or "discussion")
+        if discussion["unprocessed"]:
+            for worker in state["workers"].values():
+                if worker["can_dispatch"]:
+                    worker.update(can_dispatch=False, reason="unprocessed", message=next_step)
+    return result | state | dict(runs=runs, next_step=next_step)
 
 
 def _next(state, runs):
@@ -236,7 +262,7 @@ def _next(state, runs):
     return team_plan.REASONS[state["integration_reason"]]
 
 
-def _run_fake(manager, child, task, edits):
+def _run_fake(manager, child, task, edits, *, posts=None):
     card = child["card"]
     scope, target = card["delivery_scope"], card["allowed_targets"][0]
     snapshot = team_plan._binding(scope)
@@ -267,7 +293,7 @@ def _run_fake(manager, child, task, edits):
     collaboration._run_offline_writer(
         manager, run_id=run_id, workspace=snapshot.workspace, task_sha256=card["task_sha256"],
         timeout_seconds=card["timeout_seconds"], invocation_hash=dw._hash(invocation), edits=edits,
-        scenario="success", summary="Offline team " + joint["kind"])
+        scenario="success", summary="Offline team " + joint["kind"], posts_raw=posts)
 
 
 def _collect(manager, run_id):
@@ -283,24 +309,31 @@ def _collect(manager, run_id):
 
 def _round_card(manager, parent, spec, state, number, instructions):
     ledger, role, team = manager.ledger, spec["participant"], parent["team"]
+    waiting = _discussion_status(ledger, parent)["unprocessed"]
     for child in _children(manager, parent):
         card = child["card"]
         joint = card["delivery_scope"]["joint_task"]
         if (joint.get("participant"), joint.get("round")) != (role, number):
+            if joint["kind"] == "round" and not child["run"] and child["grant_status"] == "ACTIVE":
+                raise LedgerError(10, f"請先接續 {joint['participant']} 第 {joint['round']} 輪的未使用卡片")
             continue
         if child["run"] and not child["run"]["dispatch_consumed"]:
             continue
-        _require(joint["instructions"] == instructions, "這一輪的指示已凍結，請使用原指示重跑")
+        _require(joint["instructions"] == _round_instructions(instructions), "這一輪的指示已凍結，請使用原指示重跑")
         if child["run"] and child["run"]["state"] not in ("RESERVED", "PREPARED"):
             return child, None
         _require(child["grant_status"] == "ACTIVE", "這張輪次卡已失效，請核對團隊授權")
-        task = team_plan._round_bytes(team, spec, number, joint["inputs"], joint["instructions"], b"")
+        _require(not waiting, "先用 mah team accept-worker 處理留言 " + "、".join(waiting))
+        data = _restore_discussion(ledger, parent, joint)
+        task = team_plan._round_bytes(team, spec, number, joint["inputs"], joint["instructions"], data)
         return child, task
     reason = state["reason"]
     if reason:
         raise LedgerError(12 if reason == "insufficient_time" else 10,
                           "、".join([role, *spec["depends"]]) + " " + team_plan.REASONS[reason])
     _require(number == state["used"] + 1, f"請指定 {role} 第 {state['used'] + 1} 輪", 2)
+    _require(not waiting, "先用 mah team accept-worker 處理留言 " + "、".join(waiting))
+    discussion = _round_discussion(ledger, parent, role, instructions)
     controller = _controller_snapshot(manager, parent["card"])
     writes = spec["write_scope"]
     snapshot = dw.prepare_snapshot(
@@ -310,23 +343,26 @@ def _round_card(manager, parent, spec, state, number, instructions):
     _require(dw.check_snapshot(snapshot).get("overlay_sources", []) == state["inputs"],
              "疊加來源與最新成果不符，請核對輪次")
     issued = team_plan.derive_round(ledger, parent["grant_id"], participant=role, snapshot=snapshot,
-                                    instructions=instructions, inputs=state["inputs"])
+                                    inputs=state["inputs"], **discussion)
     child = next(c for c in _children(manager, parent) if c["grant_id"] == issued["grant_id"])
     return child, issued["task"]
 
 
-def dispatch(manager, task_id, controller_id, *, worker, number, instructions, edits, config):
+def dispatch(manager, task_id, controller_id, *, worker, number, instructions, edits, config, posts=None):
     with _writer(manager, task_id):
         parent = _parent(manager, task_id, controller_id)
         state = _state(manager, parent)["workers"][worker]
         spec = next(w for w in parent["team"]["workers"] if w["participant"] == worker)
         if spec["adapter"] == "fake":
+            _require(posts is None or len(posts) <= 1024 * 1024, "請將離線留言輸入限制在 1 MiB 以內", 16)
             _require(isinstance(edits, dict) and all(path in spec["write_scope"] and isinstance(text, str)
                                                     for path, text in edits.items()),
                      "離線替身需要 --edits-file，內容為授權檔案到文字的對照表，未改檔請用 {}", 2)
         else:
-            _require(edits is None, "claude-print 不接受離線修改", 2)
-        child, task = _round_card(manager, parent, spec, state, number, instructions)
+            _require(edits is None and posts is None, "claude-print 不接受離線修改或留言", 2)
+        # Release the publication lock before launching. A ruling can arrive while a Worker runs.
+        with _board_writer(manager, task_id):
+            child, task = _round_card(manager, parent, spec, state, number, instructions)
         card = child["card"]
         scope = card["delivery_scope"]
         snapshot = team_plan._binding(scope)
@@ -338,7 +374,7 @@ def dispatch(manager, task_id, controller_id, *, worker, number, instructions, e
             for source in _overlays(manager, inputs):
                 delivery_artifact.verify_delivery(source.delivery)
             if spec["adapter"] == "fake":
-                _run_fake(manager, child, task, edits)
+                _run_fake(manager, child, task, edits, posts=posts)
             else:
                 adapter = claude_write_adapter(config, spec["model"], spec["effort"], manager=manager)
                 manager.dispatch(adapter, grant_id=child["grant_id"], run_id=snapshot.run_id, repo_root=snapshot.repo,
@@ -368,16 +404,298 @@ def _check_worker(manager, result):
     return no_change
 
 
-def accept_worker(manager, task_id, controller_id, *, run_id):
+def accept_worker(manager, task_id, controller_id, *, run_id, close_reason=None):
     with _writer(manager, task_id):
         parent = _parent(manager, task_id, controller_id)
         _state(manager, parent)
         child = next((c for c in _children(manager, parent) if c["run"] and c["run"]["run_id"] == run_id
                       and c["card"]["delivery_scope"]["joint_task"]["kind"] == "round"), None)
         _require(child, "請從 mah team status 選擇本任務的 Worker Run")
+        if close_reason is not None:
+            posts = _close_review(manager.ledger, parent, controller_id, run_id, close_reason)
+            return dict(run_id=run_id, posts=posts, next_step="mah team status")
         result = _collect(manager, run_id)
         no_change = _check_worker(manager, result)
         if not no_change and result["state"] != "SUCCEEDED":
             joint_service._verify(manager, _root(manager, task_id), task_id, run_id,
                                   task_sha256=child["card"]["task_sha256"], plan=[])
-        return dict(run_id=run_id, no_change=no_change, accepted=True, next_step="mah team status")
+        posts = _process_posts(manager.ledger, parent, run_id, manager)
+        return dict(run_id=run_id, no_change=no_change, accepted=True, posts=posts, next_step="mah team status")
+
+
+def _board_writer(manager, task_id):
+    return _writer(manager, "posts-" + digest(task_id)[:48])
+
+
+def post(manager, task_id, controller_id, *, request_id, body, decision=False, manual=False, confirm=None):
+    with _board_writer(manager, task_id):
+        parent = _parent(manager, task_id, controller_id)
+        state = _state(manager, parent)
+        _require(not state["integration_run_id"], "整合已開始，請查看整合 Run")
+        if decision:
+            _require(isinstance(body, dict) and request_id and body.get("approval_ref", request_id) == request_id,
+                     "請提供作者這次決定的識別碼", 2)
+            body = body | dict(approval_ref=request_id)
+            if manual or parent["approved_via"] == "manual_cli":
+                _require(confirm and confirm(task_id, parent["repo_root"], body) == "interactive_terminal_confirmation",
+                         "需要作者在終端機確認決定")
+        receipt = _publish(manager.ledger, parent, controller_id, body, request_id=request_id, decision=decision)
+        return receipt | dict(next_step="mah team status")
+
+
+# A Worker may have no publishable posts. In particular, a batch consisting only
+# of late positions has no journal rows but must still have a durable receipt.
+_DISCUSSION_STORAGE = (
+    """CREATE TABLE IF NOT EXISTS team_controllers (
+        task_id TEXT PRIMARY KEY NOT NULL REFERENCES team_discussions(task_id),
+        controller_id TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS team_publications (
+        task_id TEXT NOT NULL REFERENCES team_controllers(task_id), actor TEXT NOT NULL,
+        request_id TEXT NOT NULL, request_sha256 TEXT NOT NULL, ref TEXT NOT NULL,
+        PRIMARY KEY(task_id, actor, request_id))""",
+    """CREATE TABLE IF NOT EXISTS team_post_receipts (
+        run_id TEXT PRIMARY KEY NOT NULL REFERENCES runs(run_id),
+        task_id TEXT NOT NULL REFERENCES team_controllers(task_id), result_json TEXT NOT NULL,
+        processed_at TEXT NOT NULL, closed_reason TEXT, closed_at TEXT)""",
+)
+
+
+def _validate_controller(task_id, controller_id):
+    shared_discussion.Discussion(task_id, "controller", team_plan.WORKERS)
+    team_discussion.Source("controller", controller_id=controller_id, handoff_epoch=0).validate()
+
+
+def _discussion_init(ledger, task_id, card_sha256, controller_id):
+    _validate_controller(task_id, controller_id)
+    with transaction(ledger.database) as db:
+        team_discussion.TeamDiscussion(ledger.database, task_id, card_sha256, clock=ledger.clock).create(db=db)
+        for statement in _DISCUSSION_STORAGE:
+            db.execute(statement)
+        db.execute("INSERT OR IGNORE INTO team_controllers VALUES (?,?)", (task_id, controller_id))
+        _check_controller(db, task_id, controller_id)
+
+
+def _check_controller(db, task_id, controller_id):
+    row = db.execute("SELECT controller_id FROM team_controllers WHERE task_id=?", (task_id,)).fetchone()
+    if not row or row[0] != controller_id:
+        raise LedgerError(10, "主控代號與團隊紀錄不符，請使用出卡時的代號")
+
+
+def _controller(ledger, parent, controller_id):
+    with closing(connect_read_only(ledger.database)) as db:
+        _check_controller(db, parent["team"]["task_id"], controller_id)
+
+
+def _board(ledger, parent, db=None):
+    store = team_discussion.TeamDiscussion(ledger.database, parent["team"]["task_id"],
+                                           parent["sha"], clock=ledger.clock)
+    snapshot = store.load(db=db)
+    if snapshot is None:
+        raise LedgerError(10, "團隊討論紀錄遺失，請檢查帳本與原始卡片")
+    return store, snapshot
+
+
+def _round_instructions(instructions):
+    return (
+        f"結果可省略 posts，也可附最多 {team_posts.MAX_POSTS} 則公開留言。每則都要有 kind、parent"
+        "（本輪討論可見的 ref）、summary（至多 512 字），可附 detail（至多 2048 字）。"
+        "沒有可引用的 ref 就省略 posts。一般訊息用 message，可加 to 指定 controller、worker-1 或 "
+        "worker-2，進度用 progress。技術異議用 technical，需求歧義用 ambiguity。"
+        "對未決爭議表態用 position，parent 指向該爭議。不要附私人對話、推理過程或憑證。\n"
+        + instructions
+    )
+
+
+def _render(board, participant, count, budget):
+    try:
+        return team_posts.render_discussion(board, participant, record_count=count, max_bytes=max(0, budget))
+    except team_posts.SectionTooLarge as exc:
+        raise LedgerError(16, f"{participant} 放不下必讀討論，請縮短指示或待發布內容") from exc
+
+
+def _round_discussion(ledger, parent, participant, instructions):
+    instructions = _round_instructions(instructions)
+    budget = team_plan.discussion_budget(ledger, parent["grant_id"], participant=participant,
+                                         instructions=instructions)
+    _, snapshot = _board(ledger, parent)
+    section = _render(snapshot.discussion, participant, snapshot.head.seq, budget)
+    metadata = dict(record_count=section.record_count, max_bytes=budget, sha256=section.sha256)
+    return dict(instructions=instructions, discussion=metadata, discussion_data=section.data)
+
+
+def _restore_discussion(ledger, parent, joint):
+    # New posts may follow card issuance. Reproduce only the authenticated prefix.
+    metadata = team_plan._discussion(joint["discussion"])
+    if not metadata:
+        raise LedgerError(10, "輪次卡缺少討論紀錄，請檢查原卡")
+    _, snapshot = _board(ledger, parent)
+    count = metadata["record_count"]
+    original = team_posts._at_dispatch(snapshot.discussion, count)
+    section = _render(original, joint["participant"], count, metadata["max_bytes"])
+    return team_plan._section(metadata, section.data)
+
+
+def _check_publication_budget(team, board):
+    # The other Worker can still be running or waiting on a dependency. Use
+    # team_plan's longest header as in _check_headroom, plus room for the guide
+    # and 1 KiB of controller instructions even after new overlays arrive.
+    for worker in team["workers"]:
+        roles = list(worker["depends"])
+        if worker["max_rounds"] > 1:
+            roles.append(worker["participant"])
+        inputs = [dict(participant=p, round=1) for p in sorted(roles)]
+        fixed = team_plan._round_bytes(team, worker, worker["max_rounds"], inputs, _round_instructions(""), b"")
+        _render(board, worker["participant"], len(board.records), team["max_task_bytes"] - len(fixed) - 1024)
+
+
+def _discussion_time(ledger, board):
+    # Clamp a clock rollback exactly as the journal does before persisting.
+    now = ledger.clock()
+    return max(now, datetime.fromisoformat(board.records[-1].at)) if board.records else now
+
+
+def _publish(ledger, parent, controller_id, body, *, request_id, decision=False):
+    task = parent["team"]["task_id"]
+    actor = "user" if decision else "controller"
+    allowed = ("user_decision",) if decision else ("requirement", "constraint", "contract", "message", "ruling")
+    if type(body) is not dict or body.get("kind") not in allowed:
+        raise LedgerError(10, "發布權限不符，技術異議由主控裁決，需求歧義請用 team decide")
+    if decision:
+        if not request_id or request_id != body.get("approval_ref"):
+            raise LedgerError(2, "請指定與作者這次決定相符的識別碼")
+    elif not identifier(request_id):
+        raise LedgerError(2, "請提供有效的發布識別碼")
+    key = (task, actor, request_id)
+    request_sha = digest(dump(body))
+    with transaction(ledger.database) as db:
+        _check_controller(db, task, controller_id)
+        store, snapshot = _board(ledger, parent, db)
+        saved = db.execute("""SELECT request_sha256, ref FROM team_publications
+                              WHERE task_id=? AND actor=? AND request_id=?""", key).fetchone()
+        if saved:
+            if saved[0] != request_sha:
+                raise LedgerError(10, "發布識別碼已用於其他內容，請檢查原紀錄")
+            return dict(request_id=request_id, ref=saved[1])
+        board = snapshot.discussion
+        try:
+            preview = board.post(task, actor, _discussion_time(ledger, board), body)
+        except shared_discussion.DiscussionError as exc:
+            raise LedgerError(10, f"無法發布，請確認內容、裁決權與引用的發言（{exc}）") from exc
+        if body["kind"] != "message":
+            _check_publication_budget(parent["team"], preview)
+        if decision:
+            receipt = store.post_user_decision(body, expected=snapshot.head, db=db)
+        else:
+            receipt = store.post_controller(controller_id, 0, [body], expected=snapshot.head, db=db)
+        ref, = receipt.refs
+        db.execute("INSERT INTO team_publications VALUES (?,?,?,?,?)", (*key, request_sha, ref))
+        return dict(request_id=request_id, ref=ref)
+
+
+def _finished_rounds(db, parent):
+    if not parent.get("grant_id"):
+        return
+    rows = db.execute("""SELECT r.*, d.delivery_id, c.content_json FROM runs r
+                         JOIN grants g USING(grant_id) JOIN cards c USING(card_id)
+                         LEFT JOIN deliveries d USING(run_id)
+                         WHERE g.approval_evidence=? AND r.dispatch_consumed=1
+                         AND r.state IN ('DELIVERED', 'SUCCEEDED', 'FAILED') ORDER BY r.rowid""",
+                      ("derived:" + parent["grant_id"],))
+    for row in rows:
+        joint = json.loads(row["content_json"])["delivery_scope"]["joint_task"]
+        if joint["kind"] == "round" and not team_plan._failed(db, row):
+            yield row
+
+
+def _saved_posts(db, task, run_id):
+    saved = db.execute("SELECT result_json, closed_reason FROM team_post_receipts WHERE task_id=? AND run_id=?",
+                       (task, run_id)).fetchone()
+    if saved:
+        result = json.loads(saved[0])
+        if saved[1] is not None:
+            result.update(status="closed", reason=saved[1])
+        return result
+
+
+def _discussion_status(ledger, parent):
+    task = parent["team"]["task_id"]
+    with closing(connect_read_only(ledger.database)) as db:
+        db.execute("BEGIN")
+        _, snapshot = _board(ledger, parent, db)
+        controller_id = db.execute("SELECT controller_id FROM team_controllers WHERE task_id=?", (task,)).fetchone()
+        if not controller_id:
+            raise LedgerError(10, "主控紀錄遺失，請檢查帳本")
+        processed, unprocessed = {}, []
+        for row in _finished_rounds(db, parent):
+            run = row["run_id"]
+            saved = _saved_posts(db, task, run)
+            if saved is None:
+                unprocessed.append(run)
+            else:
+                processed[run] = saved
+    board = snapshot.discussion
+    messages = [row | board.detail(task, "controller", row["ref"]) for row in board.summaries(task, "controller")]
+    return dict(controller_id=controller_id[0], messages=messages, processed=processed, unprocessed=unprocessed,
+                needs_review=[run for run, result in processed.items() if result["status"] == "needs_review"],
+                open_disputes=[m for m in messages if m.get("status") in ("pending_user", "pending_controller")])
+
+
+def _process_posts(ledger, parent, run_id, manager):
+    for attempt in range(2):
+        try:
+            with transaction(ledger.database) as db:
+                return _record_posts(db, ledger, parent, run_id, manager)
+        except team_discussion.StaleHead:
+            if attempt:
+                raise
+
+
+def _record_posts(db, ledger, parent, run_id, manager):
+    task = parent["team"]["task_id"]
+    saved = _saved_posts(db, task, run_id)
+    if saved is not None:
+        return saved
+    row = next((r for r in _finished_rounds(db, parent) if r["run_id"] == run_id), None)
+    if not row or row["state"] == "DELIVERED":
+        raise LedgerError(10, "只處理已驗收或正常未改檔的團隊輪次，請先查看 team status")
+    grant = db.execute("SELECT * FROM grants WHERE grant_id=?", (row["grant_id"],)).fetchone()
+    origin, card = team_plan.require_origin(db, grant)
+    scope = card["delivery_scope"]
+    joint = scope["joint_task"]
+    if (origin["sha"] != parent["sha"] or scope["snapshot"]["run_id"] != run_id
+            or row["task_sha256"] != card["task_sha256"] or not joint.get("discussion")):
+        raise LedgerError(10, "留言與輪次卡不符，請核對原卡與執行紀錄")
+    store, snapshot = _board(ledger, parent, db)
+    output, issues = run_manager.read_round_output(manager, run_id, db=db)
+    worker = joint["participant"]
+    at = _discussion_time(ledger, snapshot.discussion)
+    if issues:
+        batch = team_posts.Batch(issues=issues)
+    else:
+        batch = team_posts.read_posts(snapshot.discussion, worker, at, output, **joint["discussion"])
+    refs = []
+    if batch.posts:
+        receipt = store.post_worker(worker, run_id, batch.posts, expected=snapshot.head, db=db)
+        refs = list(receipt.refs)
+    result = dict(status=batch.status, refs=refs, issues=[asdict(n) for n in batch.issues],
+                  late=[asdict(n) for n in batch.late])
+    db.execute("INSERT INTO team_post_receipts(run_id,task_id,result_json,processed_at) VALUES (?,?,?,?)",
+               (run_id, task, dump(result), timestamp(at)))
+    return result
+
+
+def _close_review(ledger, parent, controller_id, run_id, reason):
+    task = parent["team"]["task_id"]
+    reason = shared_discussion._text(reason, 2048)
+    if not reason.replace("[REDACTED]", "").strip():
+        raise LedgerError(2, "請附上可公開的結案理由")
+    with transaction(ledger.database) as db:
+        _check_controller(db, task, controller_id)
+        saved = _saved_posts(db, task, run_id)
+        if saved and saved.get("reason") == reason:
+            return saved
+        if not saved or saved["status"] != "needs_review":
+            raise LedgerError(10, "此輪沒有待檢查的留言，請查看 team status")
+        db.execute("UPDATE team_post_receipts SET closed_reason=?, closed_at=? WHERE task_id=? AND run_id=?",
+                   (reason, timestamp(ledger.clock()), task, run_id))
+        return dict(saved, status="closed", reason=reason)

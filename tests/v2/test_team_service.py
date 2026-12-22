@@ -70,12 +70,16 @@ class TeamCase(unittest.TestCase):
         self.ledger = GrantLedger(load_config(self.config).database)
         self.manager = RunManager(self.ledger)
 
-    def dispatch(self, number, worker, edits, code=0):
-        return self.call("dispatch", "--worker", worker, "--round", number,
-                         "--edits-file", self.json_file(edits), code=code)
+    def publish(self, body, request_id):
+        return self.call("post", "--request-id", request_id, "--body-file", self.json_file(body))
 
-    def round(self, number, worker, edits):
-        run = self.dispatch(number, worker, edits)["run_id"]
+    def dispatch(self, number, worker, edits, posts=None, code=0):
+        optional = ["--posts-file", self.json_file(posts)] if posts is not None else []
+        return self.call("dispatch", "--worker", worker, "--round", number,
+                         "--edits-file", self.json_file(edits), *optional, code=code)
+
+    def round(self, number, worker, edits, posts=None):
+        run = self.dispatch(number, worker, edits, posts=posts)["run_id"]
         return self.call("accept-worker", "--run-id", run)
 
 
@@ -151,3 +155,36 @@ class TeamRoundTests(TeamCase):
         self.dispatch(1, "worker-1", {}, code=10)
         self.dispatch(1, "worker-2", {}, code=10)
         self.assertEqual(self.call("status"), state)
+
+    def test_manual_decision_needs_author_at_terminal(self):
+        self.start()
+        self.publish(dict(kind="requirement", summary="Choose ordering", detail="Sort rows", approval_ref="approved"),
+                     "spec")
+        self.round(1, "worker-1", {"one.txt": "ok"}, posts=[
+            dict(kind="ambiguity", parent="sample:1", summary="Order of ties?")])
+        with self.config.open("a", encoding="utf-8") as config:
+            config.write('[approval]\nmode="manual_cli"\n')
+        decision = dict(kind="user_decision", parent="sample:2", summary="Stable")
+        args = ("decide", "--decision-ref", "decision-1", "--body-file", self.json_file(decision))
+        self.call(*args, code=10)
+        self.assertTrue(self.call("status")["discussion"]["open_disputes"])
+        with patch("mah.cli._confirm_decision", return_value="interactive_terminal_confirmation") as confirm:
+            self.call(*args)
+        confirm.assert_called_once()
+        self.assertFalse(self.call("status")["discussion"]["open_disputes"])
+
+    def test_malformed_or_duplicate_posts_are_quarantined_without_losing_delivery(self):
+        self.start()
+        for role, file, raw in (("worker-1", "one.txt", b"[broken"),
+                                ("worker-2", "two.txt", b'[{"kind":"message","kind":"position"}]')):
+            fixture = self.json_file([])
+            fixture.write_bytes(raw)
+            launched = self.call("dispatch", "--worker", role, "--round", 1, "--posts-file", fixture,
+                                 "--edits-file", self.json_file({file: "ok"}))
+            if role == "worker-1":
+                self.dispatch(1, "worker-2", {}, code=10)
+            result = self.call("accept-worker", "--run-id", launched["run_id"])
+            self.assertTrue(result["accepted"])
+            self.assertEqual(result["posts"]["status"], "needs_review")
+            self.assertEqual(result["posts"]["issues"][0]["code"],
+                             "invalid_posts" if role == "worker-1" else "duplicate_key")

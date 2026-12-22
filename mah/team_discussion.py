@@ -281,9 +281,15 @@ class TeamDiscussion:
             db.execute("BEGIN")
             return _read(db, self._empty, self._card)
 
-    def load(self):
-        """Return a verified Snapshot, or None if there is no discussion."""
-        journal = self._query()
+    def load(self, *, db=None):
+        """Read the verified Snapshot, optionally in the host's ledger transaction."""
+        if db is None:
+            journal = self._query()
+        else:
+            if not db.in_transaction:
+                raise DiscussionError("An open ledger transaction is required")
+            with _safe_storage():
+                journal = _read(db, self._empty, self._card)
         return journal.resume() if journal else None
 
     def audit(self):
