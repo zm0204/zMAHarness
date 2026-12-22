@@ -41,7 +41,7 @@ class TeamHandoffContentionTests(TeamCase):
         command = shlex.split(pending["next_step"])
         self.assertEqual(command[:3], ["mah", "team", "accept-worker"])
         self.assertEqual(command[command.index("--run-id") + 1], run["run_id"])
-        self.assertTrue(self.cli(*command[1:])["accepted"])
+        self.assertTrue(self.cli(*command[1:])["received"])
         final = self.call("status")
         self.assertEqual(final["workers"]["worker-1"]["used"], 1)
         self.assertEqual([(r["run_id"], r["state"]) for r in final["runs"]], [(run["run_id"], "SUCCEEDED")])

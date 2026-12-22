@@ -20,6 +20,13 @@ class TeamExamplesTests(TeamCase):
         guide = GUIDE.read_text(encoding="utf-8")
         files = re.findall(r"^`([\w-]+\.json)`\n\n```json\n(.*?)\n```$", guide, re.M | re.S)
         self.assertEqual(len(files), guide.count("```json"))
+        skill = (GUIDE.parents[1] / "SKILL.md").read_text(encoding="utf-8")
+        examples = re.findall(r'`(\{"kind":.*?\})`', skill)
+        self.assertEqual({json.loads(s)["kind"] for s in examples},
+                         {"requirement", "constraint", "contract", "message", "progress", "technical",
+                          "ambiguity", "position", "ruling", "user_decision"})
+        for example in examples:
+            self.assertIn(example, guide)
         for name, content in files:
             (self.root / name).write_bytes(content.encode())
         workers = json.loads((self.root / "workers.json").read_bytes())
@@ -50,10 +57,20 @@ class TeamExamplesTests(TeamCase):
                 ids["<run_id>"] = result["run_id"]
             elif action == "accept-worker":
                 self.assertEqual(result["posts"]["status"], "ok")
+                self.assertTrue(result["received"])
+                self.assertNotIn("accepted", result)
+                self.assertIn("沒有執行測試", result["notice"])
+                self.assertTrue(Path(result["patch_path"]).read_bytes().startswith(b"diff --git "))
+                self.assertGreaterEqual(result["duration_seconds"], 0)
+                self.assertEqual((result["total_tokens"], result["cost_usd"]), ("未知", "未知"))
+                change, = result["changes"]
+                self.assertEqual((change["added_lines"], change["deleted_lines"]), (1, 1))
+                self.assertIn(change["path"], ("one.txt", "two.txt"))
             elif action == "decide":
                 index.write_bytes(controller_edit)
                 self.assertEqual(index.read_bytes(), b"Zebra\nApple\n")
             elif action == "integrate":
+                self.assertEqual(result["adapter"], "mah 本機整合")
                 self.assertEqual(result["gate"], "ready")
             elif action == "accept":
                 test, = result["tests"]
@@ -61,7 +78,10 @@ class TeamExamplesTests(TeamCase):
                 self.assertIn("index OK", test["stdout_tail"])
             elif action == "report":
                 self.assertEqual(result["blockers"], [])
-                for field in ("sample:2", "sample:3", "check-index-order", "第 2 輪"):
+                self.assertNotIn("作者已核准團隊任務", result["text"])
+                for field in ("sample:2", "sample:3", "check-index-order", "第 2 輪", "answer-1", "answer-2",
+                              "名稱之間可插入空行嗎？", "名稱之間不加空行。", "brief-1", "每個名稱獨占一行。",
+                              "case-1", "名稱不可轉換大小寫。"):
                     self.assertIn(field, result["text"])
                 self.assertTrue(Path(result["patch_path"]).is_file())
                 ids["<report_sha256>"] = result["report_sha256"]

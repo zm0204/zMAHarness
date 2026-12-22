@@ -149,6 +149,24 @@ T4 與 T5 可用 `mah route --task delegate_implement --mode worktree` 檢查具
 
 主控與一位 Worker 分工時用 `mah joint`。只有作者明確要求主控和兩位 Worker 組隊開發時，才依 [團隊開發](references/team.md) 用 `mah team` 管理輪次、討論、整合與寫回。
 
+實測每派一輪連收件約多 1 分鐘、約 0.08 美元，兩位 Worker 目前輪流執行。主控幾分鐘內能做完的工作就不派。分工清楚、各自有足夠工作量且能獨立驗收時才值得派。每輪收件後，主控先開啟 `patch_path` 看差異、在隔離副本自己跑測試，再看 `worker_statement` 的風險與未解問題，決定是否需要下一輪。
+核准後首次發言或派工自動建立可引用的任務需求。規格不明時主控和 Worker 都可提出 ambiguity，由作者回答後用 decide 記錄。
+
+以下沿用[團隊範例](references/team.md#2-主控發言派工與收件)的留言編號。各列只列必填欄位，實作請替換成當前可見的 `parent` 與作者實際決定的代號。
+
+| 來源 | 最小 JSON |
+| --- | --- |
+| 主控 post | `{"kind":"requirement","summary":"索引列出兩筆名稱","detail":"每個名稱獨占一行。","approval_ref":"brief-1"}` |
+| 主控 post | `{"kind":"constraint","summary":"保留大小寫","detail":"名稱不可轉換大小寫。","approval_ref":"case-1"}` |
+| 主控 post | `{"kind":"contract","summary":"索引格式","detail":"以換行分隔名稱。"}` |
+| 主控 post | `{"kind":"ruling","parent":"sample:2","summary":"三檔都用 LF","reason":"沿用原檔的行尾格式。"}` |
+| 主控或 Worker | `{"kind":"message","parent":"sample:1","summary":"草稿還要核對大小寫。"}` |
+| 主控或 Worker | `{"kind":"ambiguity","parent":"sample:1","summary":"索引依檔案順序或字母排序？"}` |
+| Worker posts 陣列中的一項 | `{"kind":"technical","parent":"sample:1","summary":"換行用 LF 或 CRLF？"}` |
+| Worker posts 陣列中的一項 | `{"kind":"progress","parent":"sample:1","summary":"已完成草稿。"}` |
+| Worker posts 陣列中的一項 | `{"kind":"position","parent":"sample:11","summary":"建議不加空行。"}` |
+| 作者回答後 decide 加 --decision-ref | `{"kind":"user_decision","parent":"sample:3","summary":"先列 one.txt，再列 two.txt。"}` |
+
 ## 輕量主控
 
 只有自然觸發 T1、T2 或 T5 時，才直接讀取 `%LOCALAPPDATA%\zMAHarness\harness.local.toml` 的

@@ -2,6 +2,8 @@
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+import os
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -30,7 +32,7 @@ class TeamCase(unittest.TestCase):
                      ["-c", "user.name=Fixture", "-c", "user.email=test@example.com", "-c", "commit.gpgSign=false",
                       "-c", "core.hooksPath=disabled", "commit", "-qm", "base"]):
             subprocess.run(["git", "-C", self.repo, *args], check=True, timeout=20)
-        self.config = self.root / "harness.local.toml"
+        self.config = self.root / "團隊 設定.toml"
         self.config.write_text('[paths]\nstate_dir="state"\nworktree_root="worktrees"\n', encoding="utf-8")
         self.task = self.root / "task.md"
         self.task.write_bytes(b"Update the three files.")
@@ -51,6 +53,16 @@ class TeamCase(unittest.TestCase):
         if args[0] == "team":
             result = json.loads(out.getvalue())
             self.assertTrue(result["next_step"])
+            # Verify the executable prefix before comparing task-specific arguments.
+            self.raw_result = json.loads(out.getvalue())
+            path = f"'{self.config}'" if os.name == "nt" else shlex.quote(str(self.config))
+            prefix = f"python -B -m mah --config {path} "
+            self.assertEqual(shlex.split(prefix), ["python", "-B", "-m", "mah", "--config", str(self.config)])
+            for row in (result, result.get("decision_steps", {}), *result.get("workers", {}).values()):
+                for key in ("next_step", "message", "show_card", "apply", "reject"):
+                    if isinstance(row.get(key), str):
+                        self.assertNotRegex(row[key], r"mah (team|card|grant|audit) ")
+                        row[key] = row[key].replace(prefix, "mah ")
             return result
         return out.getvalue()
 
@@ -95,6 +107,7 @@ class TeamRoundTests(TeamCase):
         self.assertIn("worker-2", proposed["card_text"])
         self.assertIn("smoke", proposed["card_text"])
         self.assertEqual(self.call("status")["card_status"], "PROPOSED")
+        self.assertEqual(self.call("status")["discussion"]["messages"], [])
         self.call("decide", "--body-file", self.json_file({}), code=2)
         self.dispatch(1, "worker-1", {}, code=10)
         self.task.write_bytes(b"Different task")
@@ -129,7 +142,11 @@ class TeamRoundTests(TeamCase):
         self.round(1, "worker-2", {"two.txt": "second\n"})
         self.round(2, "worker-1", {"one.txt": "revised\n"})
         self.assertEqual(self.call("status")["stale"], ["worker-2"])
-        self.assertTrue(self.round(2, "worker-2", {})["no_change"])
+        receipt = self.round(2, "worker-2", {})
+        self.assertTrue(receipt["no_change"])
+        self.assertIsNone(receipt["patch_path"])
+        self.assertEqual(receipt["changes"], [])
+        self.assertEqual(receipt["total_tokens"], "未知")
         state = self.call("status")
         self.assertTrue(state["can_integrate"])
         self.assertEqual(state["confirmations"][0]["round"], 2)
@@ -166,6 +183,7 @@ class TeamRoundTests(TeamCase):
             for _ in range(2):
                 self.call("accept-worker", "--run-id", run)
         self.assertEqual(self.call("status")["workers"]["worker-1"]["used"], 1)
+        self.assertEqual(len(self.call("status")["discussion"]["messages"]), 1)
 
     def test_unknown_run_cannot_be_relaunched(self):
         self.start()
@@ -190,7 +208,7 @@ class TeamRoundTests(TeamCase):
             dict(kind="ambiguity", parent="sample:1", summary="Order of ties?")])
         with self.config.open("a", encoding="utf-8") as config:
             config.write('[approval]\nmode="manual_cli"\n')
-        decision = dict(kind="user_decision", parent="sample:2", summary="Stable")
+        decision = dict(kind="user_decision", parent="sample:3", summary="Stable")
         args = ("decide", "--decision-ref", "decision-1", "--body-file", self.json_file(decision))
         self.call(*args, code=10)
         self.assertTrue(self.call("status")["discussion"]["open_disputes"])
@@ -211,7 +229,7 @@ class TeamRoundTests(TeamCase):
             if role == "worker-1":
                 self.dispatch(1, "worker-2", {}, code=10)
             result = self.call("accept-worker", "--run-id", launched["run_id"])
-            self.assertTrue(result["accepted"])
+            self.assertTrue(result["received"])
             self.assertEqual(result["posts"]["status"], "needs_review")
             self.assertEqual(result["posts"]["issues"][0]["code"],
                              "invalid_posts" if role == "worker-1" else "duplicate_key")
@@ -230,4 +248,4 @@ class TeamRoundTests(TeamCase):
         self.call("accept-worker", "--run-id", state["runs"][0]["run_id"], code=10)
         self.dispatch(1, "worker-2", {}, code=10)
         self.assertEqual(state["discussion"]["processed"], {})
-        self.assertFalse(state["discussion"]["messages"])
+        self.assertEqual([m["summary"] for m in state["discussion"]["messages"]], ["作者已核准團隊任務"])

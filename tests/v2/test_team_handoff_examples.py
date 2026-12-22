@@ -70,7 +70,7 @@ class TeamHandoffExamplesTests(TeamCase):
                 ids["<run_id>"] = result["run_id"]
                 worker = result["worker"]
             elif action == "accept-worker":
-                self.assertTrue(result["accepted"])
+                self.assertTrue(result["received"])
                 if worker == "worker-2":
                     index.write_bytes(controller)
             elif action == "integrate":

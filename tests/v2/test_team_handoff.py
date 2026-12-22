@@ -96,7 +96,7 @@ class TeamHandoffTests(TeamCase):
         self.assertEqual((self.controller / "main.txt").read_bytes(), b"base\n")
         self.common = current
         self.assertEqual(self.call("status"), before)
-        self.assertTrue(self.call("accept-worker", "--run-id", run)["accepted"])
+        self.assertTrue(self.call("accept-worker", "--run-id", run)["received"])
 
     def test_missing_foreign_and_reused_alias_leases(self):
         self.start()
@@ -152,17 +152,17 @@ class TeamHandoffTests(TeamCase):
         self.assertEqual(self.call(*close), self.call(*close))
         self.publish(RULING, "ruling")
         self.call("post", "--request-id", "other", "--body-file",
-                  self.json_file(RULING | dict(parent="sample:3")), code=10)
+                  self.json_file(RULING | dict(parent="sample:4")), code=10)
         self.call("integrate", code=10)
         self.assertEqual(self.call("takeover")["next"], "await_user_decision")
-        body = dict(kind="user_decision", parent="sample:3", summary="Stable")
+        body = dict(kind="user_decision", parent="sample:4", summary="Stable")
         decide = ("decide", "--decision-ref", "user-choice", "--body-file", self.json_file(body))
         self.assertEqual(self.call(*decide), self.call(*decide))
         board = team_discussion.TeamDiscussion(self.ledger.database, "sample", self.prepared["card_sha256"])
         sources = board.audit().sources
         self.assertEqual([(s.controller_id, s.handoff_epoch) for s in sources if s.actor == "controller"],
-                         [("lead", 0), ("third", 2)])
-        self.assertEqual(len(sources), 5)
+                         [("lead", 0), ("lead", 0), ("third", 2)])
+        self.assertEqual(len(sources), 6)
         self.assertFalse(self.call("takeover")["discussion"]["open_disputes"])
 
     def test_changed_files_require_current_review_even_on_retransfer_and_seal(self):

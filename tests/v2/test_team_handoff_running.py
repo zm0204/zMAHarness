@@ -44,7 +44,7 @@ class TeamHandoffRunningTests(TeamCase):
                 self.call("accept-worker", "--run-id", run["run_id"], code=10)
                 self.call("integrate", code=10)
                 self.call("post", "--request-id", "spec", "--body-file", self.json_file(BRIEF), code=10)
-                decision = dict(kind="user_decision", parent="sample:2", summary="Stable")
+                decision = dict(kind="user_decision", parent="sample:3", summary="Stable")
                 self.call("decide", "--decision-ref", "tie", "--body-file", self.json_file(decision), code=10)
                 self.assertEqual(self.call("status"), before)
                 resume.touch()
@@ -59,7 +59,7 @@ class TeamHandoffRunningTests(TeamCase):
             self.assertEqual(self.call("takeover")["next"], "accept_worker")
             self.cli("team", "accept-worker", "--task-id", "sample", "--controller-id", "lead",
                      "--run-id", run["run_id"], code=10)
-            self.assertTrue(self.call("accept-worker", "--run-id", run["run_id"])["accepted"])
+            self.assertTrue(self.call("accept-worker", "--run-id", run["run_id"])["received"])
             self.assertEqual(self.call("status")["workers"]["worker-2"]["used"], 1)
             spawn.assert_called_once()
 

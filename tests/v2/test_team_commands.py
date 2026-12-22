@@ -83,7 +83,11 @@ class ManagedTeamCommands(unittest.TestCase):
         for role, number, *_ in rounds:
             run = command("dispatch", "--worker", role, "--round", number)["run_id"]
             self.assertEqual(launched[-1], run)
-            statement = command("accept-worker", "--run-id", run)["worker_statement"]
+            received = command("accept-worker", "--run-id", run)
+            self.assertIn(run, command("status")["review_reminder"])
+            self.assertEqual((received["total_tokens"], received["cost_usd"]), rounds[len(launched) - 1][3:])
+            self.assertEqual(received["boundary_attempts"], 0)
+            statement = received["worker_statement"]
             self.assertEqual(statement["source"], "Worker 自述")
             self.assertEqual(statement["summary"], f"{role} revision {number}")
             self.assertIn("legacy format", statement["risks"])

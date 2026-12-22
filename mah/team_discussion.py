@@ -21,6 +21,11 @@ from .ledger import digest, dump, timestamp, utc_now
 from .shared_discussion import Discussion, DiscussionError, _ISSUES, _OUTCOMES
 
 
+TASK_APPROVAL = "approved-team-task"
+TASK_POST = dict(kind="requirement", summary="作者已核准團隊任務", detail="需求全文請見本輪任務。",
+                 approval_ref=TASK_APPROVAL)
+
+
 _CONTROLLER = "controller"
 _WORKERS = ("worker-1", "worker-2")
 _ROSTER = dump([_CONTROLLER, *_WORKERS])
@@ -102,6 +107,7 @@ class Audit:
     records: tuple[dict, ...] = field(repr=False)
     sources: tuple[Source, ...]
     missing_refs: tuple[str, ...]
+    approved_details: dict = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def decisions(self):
@@ -250,7 +256,8 @@ def _verify(db, empty, card):
     # Replay the complete prefix only. Never synthesize a missing body or
     # expose a partial Discussion as a continuation of the recorded history.
     discussion = empty.replay(pairs)
-    audit = Audit(head, tuple(records), tuple(sources), tuple(missing))
+    details = {a["ref"]: p["detail"] for a, p in pairs if a["kind"] in ("requirement", "constraint")}
+    audit = Audit(head, tuple(records), tuple(sources), tuple(missing), details)
     return _Journal(audit, None if missing else discussion, runs)
 
 

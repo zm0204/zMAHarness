@@ -7,10 +7,10 @@ from test_team_service import TeamCase
 
 ONE, TWO = "worker-1", "worker-2"
 REQUIREMENT = dict(kind="requirement", summary="順序", detail="保留資料原本的順序。", approval_ref="brief")
-MESSAGE = dict(kind="message", parent="sample:1", summary="輸出沿用輸入順序")
-TECHNICAL = dict(kind="technical", parent="sample:1", summary="相同鍵值怎麼排")
-POSITION = dict(kind="position", parent="sample:2", summary="保留原順序")
-RULING = dict(kind="ruling", parent="sample:2", summary="使用穩定排序", reason="維持相同鍵值的順序")
+MESSAGE = dict(kind="message", parent="sample:2", summary="輸出沿用輸入順序")
+TECHNICAL = dict(kind="technical", parent="sample:2", summary="相同鍵值怎麼排")
+POSITION = dict(kind="position", parent="sample:3", summary="保留原順序")
+RULING = dict(kind="ruling", parent="sample:3", summary="使用穩定排序", reason="維持相同鍵值的順序")
 
 
 class TeamMessagesTests(TeamCase):
@@ -55,7 +55,7 @@ class TeamMessagesTests(TeamCase):
         before = self.board()
         self.assertEqual(before["open_disputes"][0]["status"], "pending_user")
         self.post_error(RULING)
-        answer = dict(kind="user_decision", parent="sample:2", summary="依加入順序", approval_ref="answer")
+        answer = dict(kind="user_decision", parent="sample:3", summary="依加入順序", approval_ref="answer")
         self.post_error(answer)
         self.assertEqual(self.board(), before)
         self.call("integrate", code=10)
@@ -64,7 +64,7 @@ class TeamMessagesTests(TeamCase):
         self.call(*args)
         board = self.board()
         self.assertEqual(board["open_disputes"], [])
-        self.assertEqual([r["actor"] for r in board["messages"]], ["controller", ONE, "user"])
+        self.assertEqual([r["actor"] for r in board["messages"]], ["controller", "controller", ONE, "user"])
         self.call("integrate")
 
     def test_invalid_second_post_withholds_batch_until_review_closed(self):
@@ -86,7 +86,7 @@ class TeamMessagesTests(TeamCase):
         board = self.board()
         self.assertEqual(board["needs_review"], [])
         self.assertEqual(board["processed"][run], result | dict(status="closed", reason=reason))
-        self.assertEqual(len(board["messages"]), 1)
+        self.assertEqual(len(board["messages"]), 2)
         self.call("integrate")
 
     def test_late_position_preserves_ordinary_post_in_same_batch(self):
@@ -102,7 +102,7 @@ class TeamMessagesTests(TeamCase):
             run = self.dispatch(1, TWO, {"two.txt": "second\n"}, posts=[POSITION, MESSAGE])["run_id"]
         result = self.call("accept-worker", "--run-id", run)["posts"]
         self.assertEqual(result["late"], [dict(index=1, code="late_position")])
-        self.assertEqual(result["refs"], ["sample:4"])
+        self.assertEqual(result["refs"], ["sample:5"])
         self.assertEqual(self.board()["messages"][-1]["summary"], MESSAGE["summary"])
 
     def test_all_late_no_change_batch_still_gets_one_receipt(self):
@@ -133,14 +133,14 @@ class TeamMessagesTests(TeamCase):
         args = ("accept-worker", "--run-id", run)
         with patch.object(team_discussion.TeamDiscussion, "post_worker", interrupt_once):
             result = self.call(*args)["posts"]
-        self.assertEqual(attempts, [("sample:3",), ("sample:3",)])
+        self.assertEqual(attempts, [("sample:4",), ("sample:4",)])
         self.publish(RULING, "ruling")
         with (patch.object(run_manager, "read_round_output", side_effect=AssertionError("read twice")),
               patch.object(team_posts, "read_posts", side_effect=AssertionError("rechecked after ruling"))):
             self.assertEqual(self.call(*args)["posts"], result)
         self.assertEqual(result["late"], [])
-        self.assertEqual(result["refs"], ["sample:3"])
-        self.assertEqual(len(self.board()["messages"]), 4)
+        self.assertEqual(result["refs"], ["sample:4"])
+        self.assertEqual(len(self.board()["messages"]), 5)
 
     def test_publication_retries_and_budget_check_even_for_second_reader_only(self):
         before = self.board()
@@ -151,7 +151,7 @@ class TeamMessagesTests(TeamCase):
         self.assertEqual(self.board(), before)
         self.publish(MESSAGE, "reusable")
         self.publish(MESSAGE, "reusable")
-        self.assertEqual(len(self.board()["messages"]), 2)
+        self.assertEqual(len(self.board()["messages"]), 3)
 
     def test_unused_round_card_recovers_its_original_discussion_prefix(self):
         derive = team_plan.derive_round
@@ -170,5 +170,5 @@ class TeamMessagesTests(TeamCase):
         self.assertEqual(run, original["run_id"])
         self.assertNotIn(extra["summary"], self.round_task(run))
         result = self.call("accept-worker", "--run-id", run)["posts"]
-        self.assertEqual(result["refs"], ["sample:3"])
+        self.assertEqual(result["refs"], ["sample:4"])
         self.assertEqual(result["issues"], [])

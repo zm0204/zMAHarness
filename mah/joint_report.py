@@ -23,6 +23,7 @@ from math import isfinite
 import re
 
 from .delegate_card import LOCAL_ACCEPTANCE_NOTICE
+from .team_discussion import TASK_POST
 
 
 ACTIONS = {"accept_and_apply": "採納並套用", "request_changes": "要求修改", "reject": "拒絕"}
@@ -185,19 +186,25 @@ def discussion_head(audit):
 def team_summary(team, rounds, audit, *, self_tests=None):
     """Use the approved team, ledger-derived rounds, and TeamDiscussion.audit().
 
-    Only project disputes and their outcomes. Do not copy ordinary chat, task
-    excerpts, or unrelated approval records into the sealed report.
+    Include author decisions and disputes, excluding routine chat and the task marker.
     """
     head = discussion_head(audit)
-    issues = []
+    issues, requirements = [], []
     if audit is not None:
         decisions = {row["parent"]: row for row in audit.decisions}
         for row in audit.records:
+            if row["kind"] in ("requirement", "constraint"):
+                item = {key: row[key] for key in ("kind", "summary", "approval_ref")}
+                item["detail"] = audit.approved_details[row["ref"]]
+                if item != TASK_POST or row is not audit.records[0]:
+                    requirements.append(dict(ref=row["ref"], **item))
             if row["kind"] not in _ISSUES:
                 continue
             decision = decisions.get(row["ref"])
             issue = {key: row[key] for key in ("ref", "kind", "actor", "summary", "detail")}
             issue["outcome"] = decision and {key: decision[key] for key in ("summary", "detail", "reason")}
+            if decision and row["kind"] == "ambiguity":
+                issue["outcome"]["approval_ref"] = decision["approval_ref"]
             issues.append(issue)
     _fields(rounds, *_WORKERS)
     tests = {} if self_tests is None else self_tests
@@ -208,7 +215,7 @@ def team_summary(team, rounds, audit, *, self_tests=None):
         workers[role] = dict(write_scope=spec["write_scope"], self_tests=tests.get(role, []),
                              adapter=spec["adapter"], rounds=[row | _metrics(row) for row in rounds[role]])
     controller = dict(write_scope=team["controller"]["write_scope"], self_tests=tests.get("controller", []))
-    return dict(controller=controller, workers=workers, discussion=dict(head=head, issues=issues))
+    return dict(controller=controller, workers=workers, discussion=dict(head=head, issues=issues, requirements=requirements))
 
 
 def _team_participants(subject, summary):
@@ -267,12 +274,19 @@ def _team_participants(subject, summary):
 
 
 def _discussion_blockers(discussion):
-    _fields(discussion, "head", "issues")
+    _fields(discussion, "head", "issues", optional=("requirements",))
+    requirements = discussion.get("requirements", [])
+    _require(type(requirements) is list, "無效的需求決定")
+    for item in requirements:
+        _fields(item, "kind", "ref", "summary", "detail", "approval_ref")
+        _require(item["kind"] in ("requirement", "constraint") and _identifier(item["ref"])
+                 and _text(item["approval_ref"]) and all(type(item[k]) is str and item[k].strip()
+                                                        for k in ("summary", "detail")), "無效的需求決定")
     head, issues = discussion["head"], discussion["issues"]
     _fields(head, "seq", "sha256")
     _require(type(head["seq"]) is int and head["seq"] >= 0
              and (_hash(head["sha256"]) or (head["seq"] == 0 and head["sha256"] is None))
-             and type(issues) is list and len(issues) <= head["seq"], "無效的討論位置")
+             and type(issues) is list and len(issues) + len(requirements) <= head["seq"], "無效的討論位置")
     blockers = []
     for issue in issues:
         _fields(issue, "ref", "kind", "actor", "summary", "detail", "outcome")
@@ -282,7 +296,11 @@ def _discussion_blockers(discussion):
         if decision is None:
             blockers.append(f"{_ISSUES[issue['kind']][0]} {issue['ref']} 尚未解決")
         else:
-            _fields(decision, "summary", "detail", "reason")
+            keys = ["summary", "detail", "reason"]
+            if "requirements" in discussion and issue["kind"] == "ambiguity":
+                keys.append("approval_ref")
+                _require(_text(decision.get("approval_ref")), "缺少作者決定代號")
+            _fields(decision, *keys)
             reason = decision["reason"]
             _require((type(reason) is str and reason.strip()) if issue["kind"] == "technical" else reason is None,
                      "無效的討論裁決")
@@ -521,7 +539,11 @@ def _render_team(r):
         lines.append("兩位 Worker 使用同一家服務，額度可能共用。")
     lines.extend(["", "【討論摘要】"])
     discussion = summary["discussion"]
-    if not discussion["issues"]:
+    for item in discussion.get("requirements", []):
+        label = "需求" if item["kind"] == "requirement" else "限制"
+        lines.append(f"  • {label} {item['ref']}（作者決定 {item['approval_ref']}）　{item['summary']!r}")
+        lines.append(f"    詳情　{item['detail']!r}")
+    if not discussion["issues"] and not discussion.get("requirements"):
         lines.append("無" if discussion["head"]["seq"] == 0 else "本次討論沒有技術異議或需求歧義。")
     for issue in discussion["issues"]:
         kind, outcome = _ISSUES[issue["kind"]]
@@ -534,6 +556,8 @@ def _render_team(r):
             lines.append(f"    尚未解決，等待{outcome}")
         else:
             lines.append(f"    {outcome}　{decision['summary']!r}")
+            if "approval_ref" in decision:
+                lines.append(f"    作者決定代號　{decision['approval_ref']}")
             if decision["detail"]:
                 lines.append(f"    詳情　{decision['detail']!r}")
             if decision["reason"]:
@@ -620,6 +644,17 @@ def _seal(receipt, gate_issues):
     text = _render_team(receipt) if receipt["format"] == _TEAM else _render(receipt, gate_issues)
     receipt["text_sha256"] = sha256(text.encode("utf-8")).hexdigest()
     return dict(text=text, receipt=json.loads(_canonical(receipt)), report_sha256=digest(receipt))
+
+
+def _legacy_team_report(rebuilt):
+    """Recreate the earlier projection from fresh evidence for a pinned report."""
+    receipt = json.loads(_canonical(rebuilt["receipt"]))
+    discussion = receipt["summary"]["discussion"]
+    del discussion["requirements"]
+    for issue in discussion["issues"]:
+        if issue["outcome"]:
+            issue["outcome"].pop("approval_ref", None)
+    return _seal(receipt, [])
 
 
 def _legacy_report(rebuilt):
