@@ -70,14 +70,16 @@ class TeamMessagesTests(TeamCase):
     def test_invalid_second_post_withholds_batch_until_review_closed(self):
         posts = [MESSAGE, MESSAGE | dict(actor="user")]
         run = self.dispatch(1, ONE, {"one.txt": "first\n"}, posts=posts)["run_id"]
-        self.dispatch(1, TWO, {}, code=10)
+        other = self.dispatch(1, TWO, {"two.txt": "second\n"})["run_id"]
+        self.assertEqual(self.board()["unprocessed"], [run, other])
+        self.call("accept-worker", "--run-id", other)
         self.assertEqual(self.board()["unprocessed"], [run])
         args = ("accept-worker", "--run-id", run)
         result = self.call(*args)["posts"]
         self.assertEqual(result["issues"], [dict(index=2, code="invalid_fields")])
         self.assertEqual(result["refs"], [])
         self.assertEqual(self.board()["needs_review"], [run])
-        self.round(1, TWO, {"two.txt": "second\n"})
+        self.assertEqual(self.board()["processed"][other]["status"], "ok")
         self.call("integrate", code=10)
         reason = "不代發缺少授權的發言"
         for _ in range(2):

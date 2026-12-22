@@ -416,8 +416,17 @@ class TeamPlanTests(unittest.TestCase):
 
     def test_two_processes_only_one_reserves_round(self):
         self.approve()
-        first = self.derive()
-        second = self.derive()
+        self.assertEqual(self.reserve_pair(self.derive(), self.derive()), [0, 13])
+        self.assertEqual(self.status()["workers"][FIRST]["used"], 1)
+        self.assertEqual(self.count(), (3, 3, 1))
+
+    def test_two_processes_reserve_distinct_workers_once_each(self):
+        self.approve()
+        self.assertEqual(self.reserve_pair(self.derive(), self.derive(SECOND)), [0, 0])
+        self.assertEqual([w["used"] for w in self.status()["workers"].values()], [1, 1])
+        self.assertEqual(self.count(), (3, 3, 2))
+
+    def reserve_pair(self, first, second):
         context = get_context("spawn")
         ready, results = context.Barrier(2), context.Queue()
         processes = [context.Process(target=reserve_process, args=(self.ledger.database, ready, results, args))
@@ -428,15 +437,76 @@ class TeamPlanTests(unittest.TestCase):
             for process in processes:
                 process.join(timeout=90)
                 self.assertEqual(process.exitcode, 0)
-            self.assertEqual(sorted(results.get(timeout=5) for _ in processes), [0, 13])
-            self.assertEqual(self.status()["workers"][FIRST]["used"], 1)
-            self.assertEqual(self.count(), (3, 3, 1))
+            return sorted(results.get(timeout=5) for _ in processes)
         finally:
             for process in processes:
                 if process.is_alive():
                     process.terminate()
                     process.join(timeout=5)
             results.close()
+
+    def test_only_independent_sibling_can_reserve_and_resume(self):
+        from mah.run_manager import RunManager
+
+        self.approve()
+        self.finish()
+        self.finish(SECOND)
+        first, second, third, integration = self.derive(), self.derive(SECOND), self.derive(), self.derive("integration")
+
+        def blocked(args):
+            with self.assertRaises(LedgerError) as exc:
+                self.ledger.check_and_reserve(**args)
+            self.assertEqual(exc.exception.code, 13)
+            self.assertEqual(self.ledger.get_grant(args["grant_id"])["used_dispatches"], 0)
+            self.assertIsNone(self.ledger.get_run(args["run_id"]))
+
+        self.ledger.check_and_reserve(**first)
+        blocked(integration)
+        blocked(third)
+        self.assertTrue(self.status()["workers"][SECOND]["can_dispatch"])
+        self.ledger.check_and_reserve(**second)
+        blocked(third)
+        self.assertFalse(self.status()["can_integrate"])
+        parent = self.ledger.get_card(self.proposal["card_id"])
+        team_data = json.loads(parent["content_json"])["delivery_scope"]["joint_task"]
+        for spec, args in zip(team_data["workers"], (first, second)):
+            grant = self.ledger.get_grant(args["grant_id"])
+            scope = json.loads(grant["dispatch_scope_json"])["delivery_scope"]
+            task = team._round_bytes(team_data, spec, 2, scope["joint_task"]["inputs"], "", b"")
+            RunManager(self.ledger)._check_reserved_round(
+                grant, args["run_id"], args["adapter"], args["model"], args["effort"],
+                task, args["workspace_path"], args["timeout_seconds"])
+            self.assertEqual(grant["used_dispatches"], 1)
+
+    def test_failed_worker_refunds_parked_peer_in_same_transaction(self):
+        self.approve()
+        first = self.ledger.check_and_reserve(**self.derive())
+        second = self.ledger.check_and_reserve(**self.derive(SECOND))
+        for rid in (first, second):
+            self.ledger.transition(rid, "RESERVED", "PREPARED")
+        self.ledger.transition(first, "PREPARED", "LAUNCHING")
+        self.ledger.transition(first, "LAUNCHING", "SUBMISSION_UNKNOWN")
+        peer = self.ledger.get_run(second)
+        self.assertEqual((peer["state"], peer["dispatch_consumed"]), ("CANCELLED", 0))
+        self.assertEqual(self.ledger.get_grant(peer["grant_id"])["used_dispatches"], 0)
+        self.assertEqual(self.status()["failed_runs"], [first])
+
+    def test_dependent_and_unrelated_tasks_never_share_a_slot(self):
+        self.approve(dependent=True)
+        self.finish()
+        first, second = self.derive(), self.derive(SECOND)
+        self.repo = self.root / "other"
+        self.repo.mkdir()
+        self.controller = self.snapshot("controller")
+        self.approve(task_id="other")
+        other = self.derive(SECOND)
+        self.ledger.check_and_reserve(**first)
+        for args in (second, other):
+            with self.assertRaises(LedgerError) as exc:
+                self.ledger.check_and_reserve(**args)
+            self.assertEqual(exc.exception.code, 13)
+            self.assertEqual(self.ledger.get_grant(args["grant_id"])["used_dispatches"], 0)
+        self.assertEqual(self.status()["workers"][SECOND]["reason"], "busy")
 
     def test_discussion_schema_and_exact_budget(self):
         self.approve()

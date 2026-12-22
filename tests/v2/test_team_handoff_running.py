@@ -17,6 +17,8 @@ BRIEF = dict(kind="requirement", summary="Order", detail="Sort rows", approval_r
 class TeamHandoffRunningTests(TeamCase):
     def setUp(self):
         super().setUp()
+        # Keep the serial handoff contract for a downstream Worker.
+        self.workers[1]["depends"] = ["worker-1"]
         self.start()
 
     def transfer(self, code=0):

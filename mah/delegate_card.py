@@ -33,15 +33,29 @@ def _team_card_text(card, joint, limits, analysis):
             lines.append(_acceptance_line(plan))
         return "\n".join(lines)
 
+    from .team_plan import parallel_rounds
+
     workers = joint["workers"]
     controller = joint["controller"]["write_scope"]
     paths = set(controller).union(joint["shared"], *(w["write_scope"] for w in workers))
     rounds = sum(w["max_rounds"] for w in workers)
-    seconds = sum(w["max_rounds"] * w["timeout_seconds"] for w in workers)
+    budgets = [w["max_rounds"] * w["timeout_seconds"] for w in workers]
+    seconds = sum(budgets)
     integration = joint["integration_timeout_seconds"]
+    parallel = parallel_rounds(joint)
+    if parallel:
+        limit = (f"【派工上限】兩位 Worker 可以同時執行，每人一次一輪，合計最多 {rounds} 次。"
+                 f"兩位同時開始且各輪緊接執行時，Worker 最長 {max(budgets)} 秒，"
+                 f"含本機整合最長 {max(budgets) + integration} 秒。"
+                 f"依序執行含整合最長 {seconds + integration} 秒。以上不含準備與收件等待，仍受授權期限限制。")
+    else:
+        limit = (f"【派工上限】依序派工，合計最多 {rounds} 次。Worker 最長共 {seconds} 秒，"
+                 f"含本機整合最長 {seconds + integration} 秒")
     cost = "事前未知，依 CLI 回報。"
     if workers[0]["adapter"] == workers[1]["adapter"]:
         cost += "兩位 Worker 使用同一家服務時，額度可能共用。"
+        if parallel:
+            cost += "若使用同一帳號，同時執行會一起消耗額度。"
     lines = [
         "【zMAHarness 共同開發團隊卡】",
         f"【專案】{card['repo_root']}",
@@ -61,7 +75,7 @@ def _team_card_text(card, joint, limits, analysis):
             f"{wait}，最多 {worker['max_rounds']} 輪，單輪逾時 {worker['timeout_seconds']} 秒",
         ])
     return "\n".join(lines + [
-        f"【派工上限】依序派工，合計最多 {rounds} 次。Worker 最長共 {seconds} 秒，含本機整合最長 {seconds + integration} 秒",
+        limit,
         f"【費用】{cost}",
         "【權限】Worker 只能修改自己負責的既有檔案，不能新增或刪除檔案、執行指令或連網",
         f"【規模上限】{limits}",

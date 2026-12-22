@@ -322,8 +322,40 @@ def expire_grants(db, now):
     db.execute("UPDATE grants SET status = 'EXPIRED' WHERE status = 'ACTIVE' AND expires_at <= ?", (now,))
 
 
-def inactive_team_reservations(db, now):
-    """Only unclaimed team debits whose child or parent authorization ended."""
+def execution_busy(db, *, grant=None, parent=None, role=None, ignore=()):
+    """Use the caller's transaction. Only one authenticated sibling can share the ledger."""
+    active = [row for row in db.execute(BUSY_QUERY.replace("SELECT 1", "SELECT *"), EXECUTION_TERMINAL_STATES)
+              if row["run_id"] not in ignore]
+    if not active:
+        return False
+    if len(active) != 1 or active[0]["template"] != DELEGATE_TEMPLATE or not active[0]["dispatch_consumed"]:
+        return True
+    from .team_plan import WORKERS, parallel_rounds, require_origin
+
+    if grant is not None:
+        if not (grant["approval_evidence"] or "").startswith("derived:"):
+            return True
+        parent, card = require_origin(db, grant)
+        joint = card["delivery_scope"]["joint_task"]
+        role = joint.get("participant") if joint["kind"] == "round" else None
+    if not parent or role not in WORKERS or not parallel_rounds(parent["team"]):
+        return True
+    run = active[0]
+    sibling = db.execute("SELECT * FROM grants WHERE grant_id=? AND approval_evidence=?",
+                         (run["grant_id"], "derived:" + parent["grant_id"])).fetchone()
+    if not sibling or sibling["used_dispatches"] != 1:
+        return True
+    _, card = require_origin(db, sibling)
+    scope = card["delivery_scope"]
+    joint = scope["joint_task"]
+    return not (joint["kind"] == "round" and joint.get("participant") in WORKERS
+                and joint["participant"] != role and scope["snapshot"]["run_id"] == run["run_id"]
+                and card["workspace_path"] == run["workspace_path"] and card["task_sha256"] == run["task_sha256"]
+                and run["repo_root"] == parent["repo_root"] and run["workspace_kind"] == "disposable_worktree")
+
+
+def inactive_team_reservations(db, now, *, failed_grant=None):
+    """Only unclaimed team debits whose authorization ended or whose peer failed."""
     rows = db.execute("""
         SELECT r.*, g.dispatch_scope_json, p.grant_id AS parent_id
         FROM runs r JOIN grants g USING(grant_id)
@@ -334,8 +366,9 @@ def inactive_team_reservations(db, now):
           AND NOT EXISTS (SELECT 1 FROM run_events e WHERE e.run_id=r.run_id
                           AND e.to_state NOT IN ('RESERVED','PREPARED'))
           AND (g.status IN ('CLOSED','EXPIRED','SUPERSEDED') OR g.expires_at<=?
-               OR p.status IN ('CLOSED','EXPIRED','SUPERSEDED') OR p.expires_at<=?)
-        """, (now, now))
+               OR p.status IN ('CLOSED','EXPIRED','SUPERSEDED') OR p.expires_at<=?
+               OR g.approval_evidence=(SELECT approval_evidence FROM grants WHERE grant_id=?))
+        """, (now, now, failed_grant))
     stale = {}
     for run in rows:
         scope = json.loads(run["dispatch_scope_json"] or "{}")
@@ -641,8 +674,8 @@ class GrantLedger:
             expire_grants(db, timestamp(self.clock()))
             return db.execute(GRANTS_WITH_CARD_HASH + " ORDER BY approved_at, grant_id").fetchall()
 
-    def _cancel_inactive_teams(self, db, now):
-        for run in inactive_team_reservations(db, now).values():
+    def _cancel_inactive_teams(self, db, now, *, failed_grant=None):
+        for run in inactive_team_reservations(db, now, failed_grant=failed_grant).values():
             self._transition(db, run, "CANCELLED", reason="team_stopped_before_launch")
 
     def clear_inactive_teams(self):
@@ -722,7 +755,7 @@ class GrantLedger:
             return LedgerError(2, "Run ID has already been reserved")
         if failure is not None:
             return failure
-        if db.execute(BUSY_QUERY + " LIMIT 1", EXECUTION_TERMINAL_STATES).fetchone():
+        if execution_busy(db, grant=grant):
             return LedgerError(13, "Another run is still active")
         return None
 
@@ -839,3 +872,8 @@ class GrantLedger:
                    WHERE grant_id = ? AND status = 'ACTIVE' AND used_dispatches = max_dispatches""",
                 (run["grant_id"],),
             )
+        if (run["template"] == DELEGATE_TEMPLATE and state in ("FAILED", "TIMED_OUT", "SUBMISSION_UNKNOWN")
+                and reason != "no_change"):
+            # A sibling can be parked at PREPARED after its dispatch process exited.
+            # Claimed launchers must still prove refusal and tree emptiness themselves.
+            self._cancel_inactive_teams(db, now, failed_grant=run["grant_id"])

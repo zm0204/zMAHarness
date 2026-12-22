@@ -28,9 +28,13 @@ class TeamHandoffContentionTests(TeamCase):
                 return nullcontext(held.enter_context(writer(*lock_args, **lock_kwargs)))
 
             with patch.object(joint_handoff, "_writer", hold):
-                self.assertEqual(self.call("takeover")["next"], "observe")
+                view = self.call("takeover")
+                self.assertEqual(view["next"], "dispatch")
+                self.assertIn("--worker worker-2 --round 1", view["next_step"])
+                self.assertEqual(view["runs"][0]["state"], "RUNNING")
 
-        with ExitStack() as held, patch.object(team_handoff.DispatchLock, "mark_write_releasing", contend):
+        with (ExitStack() as held, patch.object(team_handoff, "DISPATCH_WAIT_SECONDS", 0.1),
+              patch.object(team_handoff.DispatchLock, "mark_write_releasing", contend)):
             self.call("dispatch", "--worker", "worker-1", "--round", 1, *options, code=30)
 
         pending = self.call("status")

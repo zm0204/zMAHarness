@@ -6,6 +6,7 @@ that lock, and it may publish execution evidence, not advance the team.
 """
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from copy import copy
+from time import monotonic, sleep
 from types import SimpleNamespace
 
 from . import delivery_ledger, handoff_packet as packet, joint_checkpoint, joint_handoff as journal
@@ -111,6 +112,13 @@ def publication_lock(manager, task_id, lease):
         yield
 
 
+DISPATCH_WAIT_SECONDS = 30
+
+
+class _ExitPending(LedgerError):
+    """Another dispatch still needs to commit its exit evidence."""
+
+
 class DispatchLock(ExitStack):
     """A per-launch manager view for the two existing writer adapters."""
 
@@ -128,7 +136,7 @@ class DispatchLock(ExitStack):
         self.released = False
 
     def __enter__(self):
-        self.enter_context(journal._writer(self.manager, self.task_id))
+        self.enter_context(journal._writer(self.manager, self.task_id, wait=DISPATCH_WAIT_SECONDS))
         return self
 
     def mark_write_releasing(self, run_id, process):
@@ -145,9 +153,19 @@ class DispatchLock(ExitStack):
 
     def resume(self):
         if self.released:
-            self.enter_context(journal._writer(self.manager, self.task_id))
+            self.enter_context(journal._writer(self.manager, self.task_id, wait=DISPATCH_WAIT_SECONDS))
             self.released = False
-            service._parent(self.manager, self.task_id, self.controller_id, lease=self.lease, action="collect")
+            deadline = monotonic() + DISPATCH_WAIT_SECONDS
+            while True:
+                try:
+                    service._parent(self.manager, self.task_id, self.controller_id, lease=self.lease, action="collect")
+                    return
+                except _ExitPending:
+                    # Exit is recorded before reacquiring the lock. Reopen the read snapshot
+                    # and repeat all lease and evidence checks after the sibling commits.
+                    if monotonic() >= deadline:
+                        raise
+                    sleep(0.05)
 
 
 _FINISHED = {"done", "rejected", "expired_unapplied", "writeback_stopped"}
@@ -205,7 +223,7 @@ def _integration(manager, db, parent, run, *, expired, failed, now):
     return "await_user_decision", info
 
 
-def _progress(manager, db, parent, *, now, transferring=False, inspecting=False):
+def _progress(manager, db, parent, *, now, transferring=False, inspecting=False, collecting=False):
     task = parent["team"]["task_id"]
     state = team_plan._project(db, parent, now)
     closed = inspecting and state["stop_reason"] in ("closed", "superseded")
@@ -238,6 +256,8 @@ def _progress(manager, db, parent, *, now, transferring=False, inspecting=False)
             status, evidence = manager._last_process(db, run, "RUNNING")
             if manager._write_launch_detail(db, run, evidence).get("stage") != "release_pending":
                 raise LedgerError(30, "尚未確認啟動，請稍後再查，不能重派")
+            if collecting and status == "gone" and manager._last_process(db, run, "LAUNCHING")[0] == "alive":
+                raise _ExitPending(30, "另一位 Worker 的退出紀錄尚未完成，請查詢原 Run 再接續收件")
             packet.require(status == "alive" and evidence["pid"] == run["pid"],
                            "Cannot verify Worker process. Inspect the existing Run")
             phase = "observe"
@@ -259,7 +279,7 @@ def _progress(manager, db, parent, *, now, transferring=False, inspecting=False)
     # Declining a delivery records a discard. Its terminal receipt must remain
     # observable even though the scheduler will never dispatch another round.
     terminal = phase in _FINISHED or phase == "acceptance_failed"
-    if stop and not closed and not terminal and phase != "recover_apply" and not (
+    if stop and not collecting and not closed and not terminal and phase != "recover_apply" and not (
             stop == "expired" and integration and (integration["verification_sha256"] or phase == "reject")):
         raise LedgerError(12 if stop in ("expired", "closed") else 10, team_plan.REASONS[stop])
     head = db.execute("SELECT seq, head_sha256 FROM team_discussion_heads WHERE task_id=?", (task,)).fetchone()
@@ -284,7 +304,13 @@ def guard(manager, parent, action, decision=None):
         db.execute("BEGIN")
         if action == "reject" and team_plan._inactive(parent) in ("closed", "superseded"):
             raise LedgerError(12, delivery_ledger.ENDED)
-        pins, _, _, phase, integration = _progress(manager, db, parent, now=timestamp(manager.ledger.clock()))
+        parallel = team_plan.parallel_rounds(parent["team"])
+        pins, _, rows, phase, integration = _progress(
+            manager, db, parent, now=timestamp(manager.ledger.clock()), collecting=parallel and action == "collect")
+        if parallel and phase == "observe" and all(r["kind"] == "round" for r in rows):
+            # Per-round checks still fence the running participant and its frozen inputs.
+            if action in ("post", "decide", "accept-worker", "dispatch", "collect"):
+                return
         if phase == "clock_error":
             raise LedgerError(10, delivery_ledger.CLOCK_ERROR)
         if phase == "acceptance_failed" and action == "reject":

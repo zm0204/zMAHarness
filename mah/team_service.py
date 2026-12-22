@@ -202,7 +202,8 @@ def prepare(manager, repo, *, task_id, controller_id, task, controller_files, sh
             team = existing["team"]
             requested = team_plan._team_card(card["card_id"], path_identity(repo), task_id, ttl_minutes,
                                              task, team["controller"] | dict(write_scope=controller_files),
-                                             shared, specs, team["baseline"], plan, ledger.limits, limit)
+                                             shared, specs, team["baseline"], plan, ledger.limits, limit,
+                                             legacy="parallel_rounds" not in team)
             _require(dump(requested) == dump(card), "同一任務的提案內容不同，請核對原卡或改用新任務代號")
         else:
             paths = [*controller_files, *shared, *(p for w in specs for p in w["write_scope"])]
@@ -360,6 +361,11 @@ def _guidance(manager, parent, controller_id, state, runs, discussion, *, db, no
     return result
 
 
+def _dispatch_step(flags, spec, worker):
+    edits = " --edits-file <修改檔.json>" if spec["adapter"] == "fake" else ""
+    return f"mah team dispatch{flags} --worker {spec['participant']} --round {worker['used'] + 1}{edits}"
+
+
 def _next(state, runs, discussion, team, flags, *, leased):
     def step(text, stage="developing", **extra):
         return dict(stage=stage, next_step=text, **extra)
@@ -369,11 +375,17 @@ def _next(state, runs, discussion, team, flags, *, leased):
         if state["failed_runs"]:
             why += "（" + "、".join(state["failed_runs"]) + "）。請作者核對紀錄，需繼續時換新任務代號重新出卡"
         return step(why, "stopped")
+    running = [r for r in runs if r["state"] in ("RUNNING", "LAUNCHING", "SUBMISSION_UNKNOWN")]
+    parallel = team_plan.parallel_rounds(team)
+
+    def observe():
+        if leased:
+            return step("mah team status" + flags, next="observe", message="等待原 Run，勿重派")
+        return step("等待原 Run，勿重派。用 mah team status" + flags + " 查詢")
+
+    if running and (not parallel or len(running) == 2):
+        return observe()
     for run in runs:
-        if run["state"] in ("RUNNING", "LAUNCHING", "SUBMISSION_UNKNOWN"):
-            if leased:
-                return step("mah team status" + flags, next="observe", message="等待原 Run，勿重派")
-            return step("等待原 Run，勿重派。用 mah team status" + flags + " 查詢")
         if run["state"] in ("RESERVED", "PREPARED", "COLLECTING", "unreserved") and run["grant_status"] != "CLOSED":
             reason = (state["integration_reason"] if run["kind"] == "integration"
                       else state["workers"][run["participant"]]["reason"])
@@ -381,9 +393,9 @@ def _next(state, runs, discussion, team, flags, *, leased):
                 return step(team_plan.REASONS[reason])
             if run["kind"] == "integration":
                 return step("mah team integrate" + flags)
+            if run["state"] == "COLLECTING" and (leased or parallel):
+                return step(f"mah team accept-worker{flags} --run-id {run['run_id']}")
             if leased:
-                if run["state"] == "COLLECTING":
-                    return step(f"mah team accept-worker{flags} --run-id {run['run_id']}")
                 spec = next(w for w in team["workers"] if w["participant"] == run["participant"])
                 edits = " --edits-file <修改檔.json>" if spec["adapter"] == "fake" else ""
                 return step(f"mah team dispatch{flags} --worker {run['participant']} --round {run['round']}{edits}",
@@ -396,10 +408,17 @@ def _next(state, runs, discussion, team, flags, *, leased):
         state.update(can_integrate=False, integration_reason=state["integration_reason"] or "discussion")
     if pending:
         action = f"mah team accept-worker{flags} --run-id {pending[0]}"
-        for worker in state["workers"].values():
-            if worker["can_dispatch"]:
+        owners = {r["participant"] for r in runs if r["run_id"] in pending}
+        for role, worker in state["workers"].items():
+            if worker["can_dispatch"] and (not parallel or role in owners):
                 worker.update(can_dispatch=False, reason="unprocessed", message=action)
         return step(action)
+    if running:
+        for spec in team["workers"]:
+            role = spec["participant"]
+            worker = state["workers"][role]
+            if worker["can_dispatch"]:
+                return step(_dispatch_step(flags, spec, worker))
     if review:
         command = f"mah team accept-worker{flags} --run-id {review[0]} --close-reason <公開理由>"
         return step(command, message="請先檢查留言") if leased else step("檢查留言後執行 " + command)
@@ -418,8 +437,9 @@ def _next(state, runs, discussion, team, flags, *, leased):
         role = spec["participant"]
         worker = state["workers"][role]
         if worker["can_dispatch"] and (not worker["latest"] or worker["stale"]):
-            edits = " --edits-file <修改檔.json>" if spec["adapter"] == "fake" else ""
-            return step(f"mah team dispatch{flags} --worker {role} --round {worker['used'] + 1}{edits}")
+            return step(_dispatch_step(flags, spec, worker))
+    if running:
+        return observe()
     if state["integration_reason"] in ("missing", "stale"):
         for role, worker in state["workers"].items():
             if (worker["stale"] or not worker["latest"]) and worker["reason"] in ("exhausted", "insufficient_time"):
@@ -546,6 +566,14 @@ def _run_fake(manager, child, task, edits, *, posts=None):
 def _collect(manager, run_id):
     service = DeliveryService(manager)
     result = service.result(run_id)
+    if result["state"] == "RUNNING":
+        # A previous dispatch may have died after publishing DONE but before recording exit.
+        with transaction(manager.database) as db:
+            current = manager._run(db, run_id)
+            if current["state"] == "RUNNING":
+                manager._delegate_takeover_closeout(db, current)
+        result = service.result(run_id)
+    _require(result["state"] not in ("LAUNCHING", "RUNNING"), "等待原 Run，勿重派")
     if result["state"] == "COLLECTING" and not result["delivery"]:
         result = service.collect(run_id)
     if result["delivery"] and result["gate"] == "pending":
@@ -557,9 +585,17 @@ def _collect(manager, run_id):
 def _round_card(manager, parent, spec, state, number, instructions):
     ledger, role, team = manager.ledger, spec["participant"], parent["team"]
     waiting = _discussion_status(ledger, parent)["unprocessed"]
-    for child in _children(manager, parent):
+    parallel = team_plan.parallel_rounds(team)
+    children = _children(manager, parent)
+    if parallel:
+        peers = {c["run"]["run_id"] for c in children if c["run"]
+                 and c["card"]["delivery_scope"]["joint_task"].get("participant") != role}
+        waiting = [rid for rid in waiting if rid not in peers]
+    for child in children:
         card = child["card"]
         joint = card["delivery_scope"]["joint_task"]
+        if parallel and joint["kind"] == "round" and joint["participant"] != role:
+            continue
         if (joint.get("participant"), joint.get("round")) != (role, number):
             if joint["kind"] == "round" and not child["run"] and child["grant_status"] == "ACTIVE":
                 raise LedgerError(10, f"請先接續 {joint['participant']} 第 {joint['round']} 輪的未使用卡片")
@@ -615,7 +651,7 @@ def dispatch(manager, task_id, controller_id, *, worker, number, instructions, e
         else:
             _require(edits is None and posts is None, "claude-print 不接受離線修改或留言", 2)
         # Release the publication lock before launching. A ruling can arrive while a Worker runs.
-        with _board_writer(manager, task_id):
+        with _board_writer(manager, task_id, wait=team_handoff.DISPATCH_WAIT_SECONDS):
             child, task = _round_card(manager, parent, spec, state, number, instructions)
         card = child["card"]
         scope = card["delivery_scope"]
@@ -723,8 +759,8 @@ def accept_worker(manager, task_id, controller_id, *, run_id, close_reason=None,
                     worker_statement=statement) | progress(manager, task_id, controller_id)
 
 
-def _board_writer(manager, task_id):
-    return _writer(manager, "posts-" + digest(task_id)[:48])
+def _board_writer(manager, task_id, *, wait=0):
+    return _writer(manager, "posts-" + digest(task_id)[:48], wait=wait)
 
 
 def integrate(manager, task_id, controller_id, *, lease=None, confirmation=None):

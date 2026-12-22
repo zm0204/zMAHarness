@@ -19,8 +19,8 @@ from .db import connect, transaction
 from .executable_path import refuse_inside_roots
 from .ledger import (READ_ONLY_TEMPLATES, BUSY_QUERY, RUN_ID, SHA256, SNAPSHOT_HEAD_FIELD, TARGET_ID, TEMPLATE_TIMEOUTS,
                      EXECUTION_TERMINAL_STATES as TERMINAL_STATES,
-                     LedgerError, _team_kind, dump, event, grant_failure, path_identity, require_dispatch_scope,
-                     timestamp, valid_id)
+                     LedgerError, _team_kind, dump, event, execution_busy, grant_failure, path_identity,
+                     require_dispatch_scope, timestamp, valid_id)
 from .process_identity import probe_process
 
 RESULT_STATES = {"RUNNING", "TIMED_OUT", "SUBMISSION_UNKNOWN", "COLLECTING"}
@@ -326,6 +326,8 @@ class RunManager:
             run = self._run(db, run_id)
             grant = db.execute("SELECT * FROM grants WHERE grant_id = ?", (run["grant_id"],)).fetchone()
             now = failure = None
+            if run["state"] == "CANCELLED" and run["state_reason"] == "team_stopped_before_launch":
+                raise LedgerError(10, "團隊授權已結束或同隊輪次失敗，未啟動的輪次已退回")
             if (run["state"] in ("RESERVED", "PREPARED") and grant
                     and (grant["approval_evidence"] or "").startswith("derived:")):
                 now = timestamp(self.ledger.clock())
@@ -472,7 +474,7 @@ class RunManager:
                             adapter=adapter, model_requested=model, effort_requested=effort)
             if (run["state"] not in ("RESERVED", "PREPARED") or current["used_dispatches"] != 1
                     or any(run[key] != value for key, value in expected.items())
-                    or db.execute(BUSY_QUERY + " AND run_id<>? LIMIT 1", (*TERMINAL_STATES, run_id)).fetchone()):
+                    or execution_busy(db, grant=current, ignore=(run_id,))):
                 raise LedgerError(10, "僅可接續原先保留且尚未啟動的團隊輪次，請查閱 Run")
             require_dispatch_scope(db, current, adapter, workspace_path=workspace,
                                    task_sha256=run["task_sha256"], timeout_seconds=timeout_s)
