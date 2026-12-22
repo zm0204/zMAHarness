@@ -327,3 +327,6 @@
 !/tests/v2/test_task_retention.py
 !/tests/v2/test_writer_containment.py
 !/tests/v2/test_joint_evidence_fixes.py
+!/mah/team_discussion.py
+!/tests/v2/test_team_discussion.py
+!/tests/v2/test_team_discussion_process.py
