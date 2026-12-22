@@ -35,6 +35,11 @@ _METRICS = ("duration_seconds", "total_tokens", "cost_usd")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 
 
+_TEAM = "team-report-v1"
+_WORKERS = ("worker-1", "worker-2")
+_ISSUES = {"technical": ("技術異議", "主控裁決"), "ambiguity": ("需求歧義", "作者決定")}
+
+
 class ReportError(ValueError):
     """Malformed evidence or a decision that must not be consumed."""
 
@@ -137,6 +142,152 @@ def subject_from_review(review, *, candidate_sha256, task_sha256, source_sha256)
         raise ReportError("整合候選收據不完整") from exc
     _subject(result)
     return result
+
+
+def team_subject_from_review(review, *, candidate_sha256, source_sha256):
+    """Project only the verified, externally pinned team candidate."""
+    _require(type(review) is dict and review.get("format") == "team-candidate-v1"
+             and digest(review) == candidate_sha256, "團隊整合候選收據不符")
+    try:
+        result = {key: review[key] for key in ("task_id", "task_sha256", "source_head", "base_manifest_sha256",
+                                              "controller_run_id")}
+        candidate = review["candidate"]
+        _require(type(candidate["modes"]) is dict and
+                 all(c["action"] == "modify" for c in candidate["changes"].values()),
+                 "團隊候選只能修改既有檔案")
+        result.update(source_sha256=source_sha256, candidate_sha256=candidate_sha256,
+                      candidate_manifest_sha256=candidate["manifest_sha256"],
+                      candidate_modes_sha256=digest(candidate["modes"]),
+                      candidate_patch_sha256=candidate["patch_sha256"],
+                      controller_patch_sha256=review["controller"]["patch_sha256"],
+                      controller_changes=review["controller"]["changes"], workers={})
+        for role in _WORKERS:
+            row = review["workers"][role]
+            result["workers"][role] = {key: row[key] for key in
+                                       ("run_id", "round", "patch_sha256", "receipt_sha256", "changes")}
+    except (AttributeError, KeyError, TypeError) as exc:
+        raise ReportError("團隊候選收據不完整") from exc
+    return result
+
+
+def discussion_head(audit):
+    """Distinguish a never-created journal from a verified, empty journal."""
+    if audit is None:
+        return dict(seq=0, sha256=None)
+    _require(not audit.missing_refs and audit.head.seq == len(audit.records) == len(audit.sources)
+             and _hash(audit.head.sha256), "團隊討論紀錄不完整")
+    return dict(seq=audit.head.seq, sha256=audit.head.sha256)
+
+
+def team_summary(team, rounds, audit, *, self_tests=None):
+    """Use the approved team, ledger-derived rounds, and TeamDiscussion.audit().
+
+    Only project disputes and their outcomes. Do not copy ordinary chat, task
+    excerpts, or unrelated approval records into the sealed report.
+    """
+    head = discussion_head(audit)
+    issues = []
+    if audit is not None:
+        decisions = {row["parent"]: row for row in audit.decisions}
+        for row in audit.records:
+            if row["kind"] not in _ISSUES:
+                continue
+            decision = decisions.get(row["ref"])
+            issue = {key: row[key] for key in ("ref", "kind", "actor", "summary", "detail")}
+            issue["outcome"] = decision and {key: decision[key] for key in ("summary", "detail", "reason")}
+            issues.append(issue)
+    _fields(rounds, *_WORKERS)
+    tests = {} if self_tests is None else self_tests
+    _fields(tests, optional=("controller", *_WORKERS))
+    workers = {}
+    for spec in team["workers"]:
+        role = spec["participant"]
+        workers[role] = dict(write_scope=spec["write_scope"], self_tests=tests.get(role, []),
+                             adapter=spec["adapter"], rounds=[row | _metrics(row) for row in rounds[role]])
+    controller = dict(write_scope=team["controller"]["write_scope"], self_tests=tests.get("controller", []))
+    return dict(controller=controller, workers=workers, discussion=dict(head=head, issues=issues))
+
+
+def _team_participants(subject, summary):
+    _fields(subject, "task_id", "task_sha256", "source_head", "source_sha256", "base_manifest_sha256",
+            "controller_run_id", "controller_patch_sha256", "controller_changes", "workers",
+            "candidate_sha256", "candidate_manifest_sha256", "candidate_modes_sha256", "candidate_patch_sha256")
+    _hashes(subject)
+    _require(_identifier(subject["task_id"]) and _identifier(subject["controller_run_id"])
+             and type(subject["source_head"]) is str
+             and re.fullmatch("[0-9a-f]{40}(?:[0-9a-f]{24})?", subject["source_head"]),
+             "無效的團隊任務或共同基準")
+    _fields(subject["workers"], *_WORKERS)
+    _fields(summary, "controller", "workers", "discussion")
+    _fields(summary["workers"], *_WORKERS)
+    runs = {subject["controller_run_id"]}
+    assigned = set()
+    for role in ("controller", *_WORKERS):
+        if role == "controller":
+            part = summary[role]
+            _fields(part, "write_scope", "self_tests")
+            changes = subject["controller_changes"]
+        else:
+            part, selected = summary["workers"][role], subject["workers"][role]
+            _fields(part, "write_scope", "self_tests", "adapter", "rounds")
+            _fields(selected, "run_id", "round", "patch_sha256", "receipt_sha256", "changes")
+            _hashes(selected)
+            changes = selected["changes"]
+            rounds = part["rounds"]
+            _require(_text(part["adapter"]) and type(rounds) is list and 1 <= len(rounds) <= 3, "無效的輪次紀錄")
+            latest = None
+            for number, row in enumerate(rounds, start=1):
+                _fields(row, "run_id", "round", "changed", *_METRICS)
+                _require(_identifier(row["run_id"]) and row["run_id"] not in runs and type(row["changed"]) is bool
+                         and type(row["round"]) is int and row["round"] == number, "輪次不連續或 Run 重複")
+                _metrics(row)
+                runs.add(row["run_id"])
+                if row["changed"]:
+                    latest = row
+            _require(latest and type(selected["round"]) is int and latest["round"] == selected["round"]
+                     and latest["run_id"] == selected["run_id"], "團隊候選與最後改檔輪次不符")
+        scope = part["write_scope"]
+        _require(_strings(scope) and len(set(scope)) == len(scope) and not assigned.intersection(scope)
+                 and type(changes) is dict and changes and changes.keys() <= set(scope), "團隊變更與分工不符")
+        for change in changes.values():
+            _fields(change, "action", "before_sha256", "after_sha256", "before_mode", "after_mode")
+            _hashes(change)
+            _require(change["action"] == "modify"
+                     and all(change[k] in ("100644", "100755") for k in ("before_mode", "after_mode"))
+                     and (change["before_mode"] != change["after_mode"]
+                          or change["before_sha256"] != change["after_sha256"]), "團隊變更必須修改既有檔案")
+        assigned.update(scope)
+        _require(type(part["self_tests"]) is list, "無效的開發自測")
+        for test in part["self_tests"]:
+            _fields(test, "test_id", "status")
+            _require(_text(test["test_id"]) and test["status"] in tuple(_RESULTS), "無效的開發自測")
+
+
+def _discussion_blockers(discussion):
+    _fields(discussion, "head", "issues")
+    head, issues = discussion["head"], discussion["issues"]
+    _fields(head, "seq", "sha256")
+    _require(type(head["seq"]) is int and head["seq"] >= 0
+             and (_hash(head["sha256"]) or (head["seq"] == 0 and head["sha256"] is None))
+             and type(issues) is list and len(issues) <= head["seq"], "無效的討論位置")
+    blockers = []
+    for issue in issues:
+        _fields(issue, "ref", "kind", "actor", "summary", "detail", "outcome")
+        _require(_identifier(issue["ref"]) and issue["kind"] in tuple(_ISSUES)
+                 and issue["actor"] in ("controller", *_WORKERS), "無效的討論摘要")
+        decision = issue["outcome"]
+        if decision is None:
+            blockers.append(f"{_ISSUES[issue['kind']][0]} {issue['ref']} 尚未解決")
+        else:
+            _fields(decision, "summary", "detail", "reason")
+            reason = decision["reason"]
+            _require((type(reason) is str and reason.strip()) if issue["kind"] == "technical" else reason is None,
+                     "無效的討論裁決")
+        for row in (issue, decision):
+            if row is not None:
+                _require(type(row["summary"]) is str and row["summary"].strip()
+                         and (row["detail"] is None or type(row["detail"]) is str), "缺少討論內容")
+    return blockers
 
 
 def _strings(items):
@@ -263,30 +414,9 @@ def _usage(row):
             f"成本 {value('cost_usd', '美元')}")
 
 
-def _render(r, gate_issues):
-    s, summary, gate, evidence = r["subject"], r["summary"], r["gate"], r["acceptance"]
-    lines = [f"【共同任務交付報告】{s['task_id']}　{r['reported_at']}", summary["goal"]]
-    if r["blockers"]:
-        lines.append("目前不得採納並套用")
-        lines.extend("  • " + issue for issue in r["blockers"])
-    else:
-        lines.append("出報告時已通過檢核，等待使用者最終決定")
-    lines.extend(["", "【共同基準與整合結果】", "來源提交 " + s["source_head"],
-                  "基準清單 " + s["base_manifest_sha256"], "候選收據 " + s["candidate_sha256"],
-                  "整合修補檔 " + s["candidate_patch_sha256"]])
-    for role, label in (("controller", "主控"), ("worker", "Worker")):
-        part = summary[role]
-        lines.extend(["", f"【{label}】{s[role + '_run_id']}", "目標　" + part["goal"]])
-        lines.extend("  • " + change for change in part["changes"])
-        lines.append("修補檔 " + s[role + "_patch_sha256"])
-        tests = [t["test_id"] + " " + _RESULTS[t["status"]] for t in part["self_tests"]]
-        lines.extend(["開發自測（不列入驗收）　" + ("、".join(tests) or "無紀錄"), _usage(part)])
-        if part.get("duration_basis") == "launch_to_delivery":
-            lines.append("Worker 用時從啟動算到交付完成，包含等待收件與檢查的時間。")
-
-    if "integration" in summary:
-        lines.extend(["", "【本機整合】", _usage(summary["integration"])])
-    lines.extend(["", "【安全閘門】"])
+def _render_checks(r, gate_issues):
+    gate, evidence = r["gate"], r["acceptance"]
+    lines = ["", "【安全閘門】"]
     if gate is None:
         lines.append("未知")
     else:
@@ -318,6 +448,105 @@ def _render(r, gate_issues):
                 result = "宣稱通過，但結束碼不符"
             lines.append(f"  • {test['test_id']}　{result}（結束碼 {code}）")
         lines.append("驗收證據 SHA-256 " + r["acceptance_sha256"])
+    return lines
+
+
+def _render_team(r):
+    s, summary = r["subject"], r["summary"]
+    lines = [f"【團隊交付報告】{s['task_id']}　{r['reported_at']}"]
+    if r["blockers"]:
+        lines.append("目前不得採納並套用")
+        lines.extend("  • " + issue for issue in r["blockers"])
+    else:
+        lines.append("整合候選已通過獨立驗收，等待作者決定")
+    lines.extend(["", "【共同基準與整合結果】", "來源提交 " + s["source_head"],
+                  "基準清單 " + s["base_manifest_sha256"], "候選收據 " + s["candidate_sha256"],
+                  "整合修補檔 " + s["candidate_patch_sha256"]])
+    workers = summary["workers"]
+    for role in ("controller", *_WORKERS):
+        if role == "controller":
+            part, label, changes, patch = summary[role], "主控", s["controller_changes"], s["controller_patch_sha256"]
+        else:
+            part, selected = workers[role], s["workers"][role]
+            label, changes, patch = f"{role}（{part['adapter']}）", selected["changes"], selected["patch_sha256"]
+        tests = [t["test_id"] + " " + _RESULTS[t["status"]] for t in part["self_tests"]]
+        lines.extend(["", f"【{label}】", "負責檔案　" + "、".join(part["write_scope"])])
+        for path, diff in sorted(changes.items()):
+            edits = ["修改內容"] if diff["before_sha256"] != diff["after_sha256"] else []
+            if diff["before_mode"] != diff["after_mode"]:
+                edits.append(f"檔案模式 {diff['before_mode']} → {diff['after_mode']}")
+            lines.append(f"  • {path}　" + "、".join(edits))
+        lines.extend(["修補檔 " + patch,
+                      "開發自測（不列入驗收）　" + ("、".join(tests) or "無紀錄")])
+        for row in part.get("rounds", ()):
+            change = "有改檔" if row["changed"] else "未改檔（確認輪）"
+            lines.append(f"  第 {row['round']} 輪　{change}　{_usage(row)}")
+    lines.extend(["", "每輪用時從啟動算到該輪結束，包含等待收件與檢查的時間。"])
+    if len({w["adapter"] for w in workers.values()}) == 1:
+        lines.append("兩位 Worker 使用同一家服務，額度可能共用。")
+    lines.extend(["", "【討論摘要】"])
+    discussion = summary["discussion"]
+    if not discussion["issues"]:
+        lines.append("無" if discussion["head"]["seq"] == 0 else "本次討論沒有技術異議或需求歧義。")
+    for issue in discussion["issues"]:
+        kind, outcome = _ISSUES[issue["kind"]]
+        # Quote all participant prose, including line breaks, as data.
+        lines.append(f"  • {kind} {issue['ref']}（{issue['actor']}）　{issue['summary']!r}")
+        if issue["detail"]:
+            lines.append(f"    原文　{issue['detail']!r}")
+        decision = issue["outcome"]
+        if decision is None:
+            lines.append(f"    尚未解決，等待{outcome}")
+        else:
+            lines.append(f"    {outcome}　{decision['summary']!r}")
+            if decision["detail"]:
+                lines.append(f"    詳情　{decision['detail']!r}")
+            if decision["reason"]:
+                lines.append(f"    理由　{decision['reason']!r}")
+    head = discussion["head"]
+    if head["sha256"] is not None:
+        lines.append(f"討論位置　{head['seq']} 筆　{head['sha256']}")
+    lines.extend(_render_checks(r, []))
+    choices = "拒絕" if r["blockers"] else "採納並套用／拒絕"
+    lines.extend(["", "團隊卡、輪次授權與閘門覆寫都不能代替作者的決定。", "作者最終決定　" + choices])
+    return "\n".join(lines)
+
+
+def build_team_report(*, subject, summary, acceptance_plan, gate, acceptance, reported_at):
+    """Only unresolved discussions may block an otherwise verified team report."""
+    _team_participants(subject, summary)
+    _require(not _check_gate(gate, digest(subject)) and gate["override"] is None,
+             "團隊交付必須通過安全閘門，不能使用覆寫")
+    issues = _check_acceptance(acceptance, acceptance_plan, subject, gate, _time(reported_at))
+    _require(not issues, "、".join(issues))
+    blockers = _discussion_blockers(summary["discussion"])
+    return _pack(_TEAM, subject, summary, acceptance_plan, gate, acceptance, reported_at, blockers, [])
+
+
+def _render(r, gate_issues):
+    s, summary = r["subject"], r["summary"]
+    lines = [f"【共同任務交付報告】{s['task_id']}　{r['reported_at']}", summary["goal"]]
+    if r["blockers"]:
+        lines.append("目前不得採納並套用")
+        lines.extend("  • " + issue for issue in r["blockers"])
+    else:
+        lines.append("出報告時已通過檢核，等待使用者最終決定")
+    lines.extend(["", "【共同基準與整合結果】", "來源提交 " + s["source_head"],
+                  "基準清單 " + s["base_manifest_sha256"], "候選收據 " + s["candidate_sha256"],
+                  "整合修補檔 " + s["candidate_patch_sha256"]])
+    for role, label in (("controller", "主控"), ("worker", "Worker")):
+        part = summary[role]
+        lines.extend(["", f"【{label}】{s[role + '_run_id']}", "目標　" + part["goal"]])
+        lines.extend("  • " + change for change in part["changes"])
+        lines.append("修補檔 " + s[role + "_patch_sha256"])
+        tests = [t["test_id"] + " " + _RESULTS[t["status"]] for t in part["self_tests"]]
+        lines.extend(["開發自測（不列入驗收）　" + ("、".join(tests) or "無紀錄"), _usage(part)])
+        if part.get("duration_basis") == "launch_to_delivery":
+            lines.append("Worker 用時從啟動算到交付完成，包含等待收件與檢查的時間。")
+
+    if "integration" in summary:
+        lines.extend(["", "【本機整合】", _usage(summary["integration"])])
+    lines.extend(_render_checks(r, gate_issues))
     lines.extend(["", "【未解事項與統計】"])
     for key, label in (("risks", "未解風險"), ("objections", "異議"), ("unknowns", "未知項目")):
         items = summary[key]
@@ -340,12 +569,16 @@ def build_report(*, subject, summary, acceptance_plan, gate, acceptance, reporte
     summary = _summary(summary)
     gate_issues = _check_gate(gate, digest(subject))
     issues = gate_issues + _check_acceptance(acceptance, acceptance_plan, subject, gate, _time(reported_at))
-    receipt = dict(format="joint-report-v1", reported_at=reported_at, subject=subject,
+    return _pack("joint-report-v1", subject, summary, acceptance_plan, gate, acceptance, reported_at, issues, gate_issues)
+
+
+def _pack(kind, subject, summary, acceptance_plan, gate, acceptance, reported_at, issues, gate_issues):
+    receipt = dict(format=kind, reported_at=reported_at, subject=subject,
                    summary=summary, acceptance_plan=acceptance_plan, gate=gate, acceptance=acceptance,
                    subject_sha256=digest(subject), plan_sha256=digest(acceptance_plan),
                    gate_sha256=digest(gate) if gate else None,
                    acceptance_sha256=digest(acceptance) if acceptance else None, blockers=issues)
-    text = _render(receipt, gate_issues)
+    text = _render_team(receipt) if kind == _TEAM else _render(receipt, gate_issues)
     receipt["text_sha256"] = sha256(text.encode("utf-8")).hexdigest()
     return dict(text=text, receipt=json.loads(_canonical(receipt)), report_sha256=digest(receipt))
 
@@ -356,7 +589,8 @@ def verify_report(report):
     receipt = report["receipt"]
     keys = ("subject", "summary", "acceptance_plan", "gate", "acceptance", "reported_at")
     _require(type(receipt) is dict and receipt.keys() >= set(keys), "報告收據不完整")
-    expected = build_report(**{k: receipt[k] for k in keys})
+    build = build_team_report if receipt.get("format") == _TEAM else build_report
+    expected = build(**{k: receipt[k] for k in keys})
     _require(_canonical(report) == _canonical(expected), "交付報告、收據或雜湊不符")
     return expected["receipt"]
 
@@ -380,7 +614,9 @@ def validate_decision(report, decision, *, user_decision_sha256, current, prior_
     adoption, obtain subject_sha256, plan_sha256, gate_sha256 and
     acceptance_sha256 independently from the live verified inputs. Invalidate
     a pin (set it to None) if revalidation fails. Do not copy pins from report.
-    user_decision_sha256 must come from the trusted final-reply channel.
+    For team reports, include the current discussion_head and verify all pins
+    for either decision. user_decision_sha256 must come from the trusted
+    final-reply channel.
 
     prior_decisions is the caller's complete list of consumed reply documents.
     Atomically claim decision_ref and report_sha256 and check task state against
@@ -391,7 +627,14 @@ def validate_decision(report, decision, *, user_decision_sha256, current, prior_
     decided_at = _reply(decision)
     _require(digest(decision) == user_decision_sha256, "使用者決定雜湊不符")
     pins = ("subject_sha256", "plan_sha256", "gate_sha256", "acceptance_sha256")
-    _fields(current, "task_id", "report_sha256", *pins)
+    team = r["format"] == _TEAM
+    if team:
+        _fields(current, "task_id", "report_sha256", *pins, "discussion_head")
+        _require(decision["decision"] in ("accept_and_apply", "reject")
+                 and _canonical(current["discussion_head"]) == _canonical(r["summary"]["discussion"]["head"]),
+                 "討論已更新或決定無效，請重新查看團隊報告")
+    else:
+        _fields(current, "task_id", "report_sha256", *pins)
     _require(current["task_id"] == decision["task_id"] == r["subject"]["task_id"]
              and current["report_sha256"] == decision["report_sha256"] == report["report_sha256"]
              and decision["acceptance_sha256"] == r["acceptance_sha256"], "決定未綁定本次報告與驗收證據")
@@ -409,6 +652,7 @@ def validate_decision(report, decision, *, user_decision_sha256, current, prior_
     apply = decision["decision"] == "accept_and_apply"
     if apply:
         _require(not r["blockers"], "報告有未通過的檢核，不能採納")
+    if apply or team:
         _require(all(current[k] == r[k] for k in pins), "目前交付、計畫、閘門或驗收證據已變動")
         _require(when < _time(r["acceptance"]["expires_at"]), "獨立驗收已過期")
     return dict(decision=decision["decision"], decision_sha256=user_decision_sha256,

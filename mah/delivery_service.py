@@ -1,4 +1,4 @@
-"""Offline directory delivery orchestration. Files/Git/checkers run outside SQL locks."""
+"""Offline directory delivery orchestration. Checkers run outside SQL locks."""
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict
 import errno
@@ -14,7 +14,8 @@ from uuid import uuid4
 from . import delegate_workspace as dw, delivery_artifact as artifact
 from .atomic_io import atomic_write
 from .db import connect, transaction
-from .delivery_ledger import CORE, FIELDS, ID, DeliveryLedger, _events, _payload, _require, joint_expiry
+from .delivery_ledger import (CORE, FIELDS, ID, TEAM_ONLY, DeliveryLedger, _decision_grant, _events,
+                              _payload, _require, joint_expiry)
 from .delivery_protocol import runner, validator
 from .ledger import SHA256, LedgerError, event, path_identity, timestamp, valid_id
 from .process_identity import probe_process
@@ -575,6 +576,8 @@ class DeliveryService:
         return self.show(delivery_id)
 
     def verify(self, run_id, evidence_file=None, *, renew_joint=None, executed=None):
+        if executed is None:
+            self._guard_team_command(run_id)
         delivery_id = self._find(run_id)
         _require(delivery_id is not None, '沒有封存交付可驗收')
         _require(renew_joint is None or executed is not None, '共同開發重驗必須使用本輪執行結果，請執行 mah joint accept')
@@ -672,8 +675,13 @@ class DeliveryService:
         return self.result(run_id)
 
     def verified_tests(self, run_id, verified):
+        return self.read_verification(self.manager.root, run_id, verified)['evidence']['tests']
+
+    @staticmethod
+    def read_verification(runs_root, run_id, verified):
+        """Rehash the frozen receipt and its streams, including from a ledger transaction."""
         verification_hash = verified['verification_receipt_sha256']
-        folder = self.manager.root / run_id / 'verification' / verified['review_sha256']
+        folder = runs_root / run_id / 'verification' / verified['review_sha256']
         raw = dw._read(folder, 'verification.receipt.json', 32 * artifact.MIB, check_streams=True)
         _require(raw is not None and sha256(raw).hexdigest() == verification_hash, '驗收收據已損毀')
         try:
@@ -688,9 +696,16 @@ class DeliveryService:
                 _require(log is not None and sha256(log).hexdigest() == test[stream + '_sha256'], '封存測試 log 已損毀')
         tests = frozen['evidence']['tests']
         _require(digest(tests) == verified['tests_sha256'], '驗收測試雜湊不符')
-        return tests
+        return frozen
+
+    def _guard_team_command(self, run_id):
+        with closing(connect(self.manager.database)) as db:
+            _, joint = _decision_grant(db, run_id)
+            _require(not joint or joint.get('version') != 2, TEAM_ONLY)
 
     def decide(self, run_id, decision_file, *, accepted, joint_confirmation=None):
+        if joint_confirmation is None:
+            self._guard_team_command(run_id)
         delivery_id = self._find(run_id)
         data, operation, decision_hash = self._decision_document(run_id, delivery_id, decision_file, 'decision')
         _require((data['decision'] in {'accept', 'accept_and_apply'}) if accepted else data['decision'] == 'reject',

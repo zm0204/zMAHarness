@@ -85,11 +85,36 @@ def _timeline(card, grant, run_events, delivery_events):
 
 def _joint_baseline_unchanged(sealed, joint_task):
     snapshot = json.loads(dw._read(sealed.path, "snapshot.receipt.json", 32 * 1024 * 1024, check_streams=True))
+    return _baseline_unchanged(snapshot, joint_task)
+
+
+def _baseline_unchanged(snapshot, joint_task):
     repo = Path(snapshot["repo_path"])
-    paths = sorted(set(joint_task["controller"]["write_scope"]) | set(joint_task["worker"]["write_scope"])
-                   | set(joint_task.get("shared", ())))
+    if joint_task.get("version") == 2:
+        if dw._identity(dw._directory(repo)) != snapshot["repo_identity"]:
+            return False
+        # Every round (including an overlay) and the integration select the
+        # entire original team baseline. Only their read/write split differs.
+        paths = sorted(set(snapshot["read_scope"]) | set(snapshot["write_scope"]))
+    else:
+        paths = sorted(set(joint_task["controller"]["write_scope"]) | set(joint_task["worker"]["write_scope"])
+                       | set(joint_task.get("shared", ())))
     source, blobs, _ = dw._source(repo, paths, {}, dw.SnapshotLimits())
     return len(blobs) == len(paths) and dw._digest(source) == joint_task["baseline"]
+
+
+def _confirmation_source(directory, scope):
+    # No-edit rounds have no delivery archive. The round card pins their original snapshot.
+    try:
+        raw = dw._read(directory / "snapshot", "snapshot.receipt.json", 32 * 1024 * 1024, check_streams=True)
+        if raw is None or sha256(raw).hexdigest() != scope["snapshot"]["receipt_sha256"]:
+            return "unreadable"
+        snapshot = json.loads(raw)
+        if snapshot["run_id"] != directory.name:
+            return "unreadable"
+        return "unchanged" if _baseline_unchanged(snapshot, scope["joint_task"]) else "changed"
+    except (LedgerError, OSError, ValueError, KeyError, TypeError):
+        return "unreadable"
 
 
 def _delivery_integrity(sealed, *, joint_task=None):
@@ -183,6 +208,9 @@ def audit_run(database, run_id):
         }
         sealed = SealedDelivery(run_id, directory / "delivery" / run_id, delivery["receipt_sha256"])
         integrity["archive"], integrity["source"] = _delivery_integrity(sealed, joint_task=joint_task)
+    elif (joint_task and joint_task.get("version") == 2 and joint_task.get("kind") == "round"
+          and run["state"] == "FAILED" and run["state_reason"] == "no_change"):
+        integrity["source"] = _confirmation_source(directory, scope)
     elif run["template"] in READ_ONLY_TEMPLATES:
         integrity["result"] = _result_integrity(directory, run)
     return dict(run=run, card=dict(card) if card else None, grant=dict(grant) if grant else None, delivery=delivery,

@@ -30,7 +30,7 @@ from uuid import uuid4
 from . import delegate_workspace as dw, delivery_artifact as artifact
 from .atomic_io import atomic_write
 from .db import connect_read_only, transaction
-from .delivery_ledger import _latest_joint_report, _require
+from .delivery_ledger import _decision_grant, _latest_joint_report, _require
 from .delivery_service import digest
 from .ledger import RUN_ID, SHA256, LedgerError, event, path_identity, timestamp, valid_id
 
@@ -64,22 +64,46 @@ def verify_joint_apply_binding(binding, scope, snapshot, source, receipt, view, 
              'Joint task must gate, verify and accept the integrated candidate before apply')
     _require(valid_id(SHA256, report_sha256) and valid_id(SHA256, acceptance_sha256),
              'Joint task apply requires bound report and acceptance digests')
-    joint_writes = set(joint['controller']['write_scope']) | set(joint['worker']['write_scope'])
-    joint_shared = set(joint.get('shared', ()))
-    _require(set(snapshot['write_scope']) == joint_writes and set(snapshot['read_scope']) == joint_shared,
-             'Integrated joint scope must exactly match participant write scopes and shared files')
-    sealed_review = candidate_review.SealedCandidate(
-        joint['task_id'], joint['integrated_task_sha256'],
-        Path(joint['integrated_review_path']), joint['integrated_review_sha256'],
-    )
-    review = candidate_review.verify_candidate(sealed_review)
+    team = joint.get('version') == 2
+    if team:
+        from .team_delivery import verify_candidate
+
+        review = verify_candidate(joint)
+        writes = snapshot['write_scope']
+        _require(joint['kind'] == 'integration' and writes == scope['write_scope']
+                 and snapshot['read_scope'] == scope['read_scope'] == joint['shared']
+                 and all(action == 'modify' for action in writes.values())
+                 and review['candidate']['changes'].keys() <= writes.keys()
+                 and review['base_modes_sha256'] == receipt['base_modes_sha256']
+                 and review['controller_source_sha256'] == joint['baseline']
+                 == receipt['source_manifest_sha256'] == dw._digest(source),
+                 'Team candidate differs from the integrated source or modify-only scope')
+        _require(view['override_seq'] is None and verified['override_seq'] is None
+                 and check['result']['verdict'] == 'READY', 'Team writeback requires a passing gate')
+    else:
+        joint_writes = set(joint['controller']['write_scope']) | set(joint['worker']['write_scope'])
+        joint_shared = set(joint.get('shared', ()))
+        _require(set(snapshot['write_scope']) == joint_writes and set(snapshot['read_scope']) == joint_shared,
+                 'Integrated joint scope must exactly match participant write scopes and shared files')
+        sealed_review = candidate_review.SealedCandidate(
+            joint['task_id'], joint['integrated_task_sha256'],
+            Path(joint['integrated_review_path']), joint['integrated_review_sha256'],
+        )
+        review = candidate_review.verify_candidate(sealed_review)
     joint_dir = binding.control.parent / 'joint'
     _require(os.path.lexists(joint_dir), 'Missing joint delivery report')
     report_raw = dw._read(joint_dir, f'{report_sha256}.json', 32 * artifact.MIB, check_streams=True)
     _require(report_raw is not None, 'Missing or corrupt joint delivery report')
-    report_doc = artifact._json(report_raw)
+    report_doc = artifact._json(report_raw, canonical=team)
     try:
         verified_report = joint_report.verify_report(report_doc)
+        _require(verified_report['format'] == ('team-report-v1' if team else 'joint-report-v1'),
+                 'Report does not belong to this collaboration type')
+        if team:
+            expected = joint_report.team_subject_from_review(
+                review, candidate_sha256=joint['integrated_review_sha256'], source_sha256=joint['baseline'])
+            _require(verified_report['subject'] == expected and verified_report['gate']['override'] is None,
+                     'Team report differs from the sealed candidate or relies on a gate override')
     except joint_report.ReportError as exc:
         raise LedgerError(20, 'Invalid joint delivery report: ' + str(exc)) from exc
     subject = verified_report['subject']
@@ -149,7 +173,7 @@ def _authorized(service, run_id, approval):
                  'Joint task must gate, verify and accept the integrated candidate before apply')
         _require(expected_report is not None and expected_acceptance is not None,
                  'Joint task apply requires bound report and acceptance digests')
-        if 'joint_card_id' in joint:
+        if 'joint_card_id' in joint or joint.get('version') == 2:
             service.journal.require_joint_approval(run_id, payload)
             pending = status(service, run_id)
             _require(pending and pending['phase'] == 'preparing' and pending['started'] == 0
@@ -265,7 +289,7 @@ def _checked_status(service, run_id, recovery_sha256):
     return result
 
 
-def _record(service, result, phase, *, first_write_deadline=None, **fields):
+def _record(service, result, phase, *, first_write_deadline=None, team_source=None, **fields):
     result = result | dict(phase=phase) | fields
     run_id = result['run_id']
     with transaction(service.manager.database) as db:
@@ -293,7 +317,28 @@ def _record(service, result, phase, *, first_write_deadline=None, **fields):
             _require(pin and all(pin[key] == result['approval'][key] for key in
                                  ('report_sha256', 'acceptance_sha256', 'verification_receipt_sha256')),
                      'Joint report changed before first write')
+            _, joint = _decision_grant(db, run_id)
+            _require(joint and (joint.get('version') == 2) == (team_source is not None),
+                     'Writeback scope does not match the approved integration')
+            if team_source is not None:
+                from .team_delivery import require_team_write
+
+                # The decision, original approval and discussion must still agree
+                # when committing the first durable intent to touch the project.
+                folder, snapshot, source, scope = team_source
+                _require(_status(db, run_id) == dict(run_id=run_id, phase='preparing', started=0,
+                                                     delivery_seq=result['delivery_seq'], approval=result['approval']),
+                         'Team writeback preparation changed before first write')
+                decided_at = require_team_write(db, service, run_id, result['approval'])
+                plan = _backup(folder, result)
+                for number, item in enumerate(plan['files']):
+                    _require(item['before'] and item['after'] and scope['write_scope'].get(item['path']) == 'modify',
+                             'Team writeback may only modify existing approved files')
+                    _expect(folder, f'new-{number}', item['after'])
+                _source(_target(plan), snapshot, source, scope=scope)
         now = timestamp(service.ledger.clock())
+        if first_write_deadline and team_source is not None:
+            _require(now >= decided_at, '團隊寫回時間早於作者決定，請檢查本機時鐘')
         if first_write_deadline and now >= first_write_deadline:
             raise _JointExpired(result['delivery_seq'])
         event(db, run_id, now, run['state'], run['state'], {'safe_apply': result})
@@ -470,11 +515,16 @@ def _source(repo, snapshot, source, *, scope=None):
              'Selected source, common base, HEAD or index changed')
     if isinstance(scope, dict) and 'joint_task' in scope:
         joint = scope['joint_task']
-        paths = sorted(set(joint['controller']['write_scope']) | set(joint['worker']['write_scope'])
-                       | set(joint.get('shared', ())))
-        common, blobs, _ = dw._source(repo, paths, {}, dw.SnapshotLimits())
-        _require(len(blobs) == len(paths) and dw._digest(common) == joint['baseline'],
-                 'Joint common baseline changed')
+        if joint.get('version') == 2:
+            # Team integration snapshots already include all three participants and shared inputs.
+            _require(joint['kind'] == 'integration' and raw.keys() == actual['files'].keys()
+                     and dw._digest(actual) == joint['baseline'], 'Team common baseline changed')
+        else:
+            paths = sorted(set(joint['controller']['write_scope']) | set(joint['worker']['write_scope'])
+                           | set(joint.get('shared', ())))
+            common, blobs, _ = dw._source(repo, paths, {}, dw.SnapshotLimits())
+            _require(len(blobs) == len(paths) and dw._digest(common) == joint['baseline'],
+                     'Joint common baseline changed')
     return raw
 
 
@@ -767,11 +817,14 @@ def apply_accepted(service, run_id, *, approval, recovery_sha256=None):
             _backup(folder, result)
             # No changes to the target until every backup has been read back.
             _authorized(service, run_id, approval)
-            _source(_target(plan), snapshot, source, scope=scope)
+            team = scope.get('joint_task', {}).get('version') == 2
+            if not team:  # Team sources are rechecked in the first applying transaction.
+                _source(_target(plan), snapshot, source, scope=scope)
             for number in range(len(plan['files'])):
                 _guard(plan, source, number)
                 result = _record(service, result, 'applying', started=number + 1,
-                                 first_write_deadline=deadline if number == 0 else None)
+                                 first_write_deadline=deadline if number == 0 else None,
+                                 team_source=(folder, snapshot, source, scope) if team and number == 0 else None)
                 _install(folder, plan, number)
             _guard(plan, source, len(plan['files']))
             for number, item in enumerate(plan['files']):
