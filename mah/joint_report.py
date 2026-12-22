@@ -22,6 +22,8 @@ import json
 from math import isfinite
 import re
 
+from .delegate_card import LOCAL_ACCEPTANCE_NOTICE
+
 
 ACTIONS = {"accept_and_apply": "採納並套用", "request_changes": "要求修改", "reject": "拒絕"}
 _RESULTS = {"passed": "通過", "failed": "失敗", "skipped": "略過", "error": "錯誤",
@@ -35,6 +37,7 @@ _METRICS = ("duration_seconds", "total_tokens", "cost_usd")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 
 
+_LOCAL_ACCEPTANCE = "local_unisolated"
 _TEAM = "team-report-v1"
 _WORKERS = ("worker-1", "worker-2")
 _ISSUES = {"technical": ("技術異議", "主控裁決"), "ambiguity": ("需求歧義", "作者決定")}
@@ -463,7 +466,10 @@ def _render_checks(r, gate_issues):
             lines.append("使用者覆寫　無")
         lines.append("閘門最終結果　" + ("阻擋" if gate_issues else "通過"))
 
-    lines.extend(["", "【獨立驗收】", "計畫　" + ("、".join(sorted(r["acceptance_plan"])) or "無")])
+    lines.extend(["", "【獨立驗收】"])
+    if r.get("acceptance_execution") == _LOCAL_ACCEPTANCE and r["acceptance_plan"]:
+        lines.append(LOCAL_ACCEPTANCE_NOTICE)
+    lines.append("計畫　" + ("、".join(sorted(r["acceptance_plan"])) or "無"))
     if evidence is None:
         lines.append("無驗收證據")
     else:
@@ -602,14 +608,25 @@ def build_report(*, subject, summary, acceptance_plan, gate, acceptance, reporte
 
 
 def _pack(kind, subject, summary, acceptance_plan, gate, acceptance, reported_at, issues, gate_issues):
-    receipt = dict(format=kind, reported_at=reported_at, subject=subject,
+    receipt = dict(format=kind, reported_at=reported_at, subject=subject, acceptance_execution=_LOCAL_ACCEPTANCE,
                    summary=summary, acceptance_plan=acceptance_plan, gate=gate, acceptance=acceptance,
                    subject_sha256=digest(subject), plan_sha256=digest(acceptance_plan),
                    gate_sha256=digest(gate) if gate else None,
                    acceptance_sha256=digest(acceptance) if acceptance else None, blockers=issues)
-    text = _render_team(receipt) if kind == _TEAM else _render(receipt, gate_issues)
+    return _seal(receipt, gate_issues)
+
+
+def _seal(receipt, gate_issues):
+    text = _render_team(receipt) if receipt["format"] == _TEAM else _render(receipt, gate_issues)
     receipt["text_sha256"] = sha256(text.encode("utf-8")).hexdigest()
     return dict(text=text, receipt=json.loads(_canonical(receipt)), report_sha256=digest(receipt))
+
+
+def _legacy_report(rebuilt):
+    """Replay the pre-notice text and hashes only when checking a legacy receipt."""
+    receipt = rebuilt["receipt"].copy()
+    del receipt["acceptance_execution"]
+    return _seal(receipt, _check_gate(receipt["gate"], receipt["subject_sha256"]))
 
 
 def verify_report(report):
@@ -620,6 +637,8 @@ def verify_report(report):
     _require(type(receipt) is dict and receipt.keys() >= set(keys), "報告收據不完整")
     build = build_team_report if receipt.get("format") == _TEAM else build_report
     expected = build(**{k: receipt[k] for k in keys})
+    if "acceptance_execution" not in receipt:
+        expected = _legacy_report(expected)
     _require(_canonical(report) == _canonical(expected), "交付報告、收據或雜湊不符")
     return expected["receipt"]
 
