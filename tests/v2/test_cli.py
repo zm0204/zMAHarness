@@ -158,7 +158,7 @@ class CliTests(unittest.TestCase):
         grant = json.loads(self.check(0, *args, "--sha", digest).stdout)
         self.assertEqual((grant["approved_via"], grant["approval_evidence"], grant["status"],
                           grant["max_dispatches"], grant["used_dispatches"]),
-                         ("codex_prompt", "codex_desktop_decision", "ACTIVE", 1, 0))
+                         ("codex_prompt", "對話內核准", "ACTIVE", 1, 0))
         self.assertEqual(grant["dispatch_scope"]["card_sha256"], digest)
         self.assertEqual(grant["dispatch_scope"]["task_sha256"], scope["task_sha256"])
         self.check(10, *args, "--sha", digest)

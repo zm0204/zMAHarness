@@ -4,7 +4,9 @@ from contextlib import redirect_stdout
 from datetime import datetime
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
+import re
 import shlex
 import secrets
 import sqlite3
@@ -16,7 +18,7 @@ from .config import DEFAULTS, _local_path, adapter_enabled, load_config
 from .context_bundle import bundle_manifest, check_bundle, prepare_bundle, prepare_worktree
 from .delegate_card import delegate_card_text
 from .delegate_prepare import check_t5_cooldown, check_write_version, claude_write_adapter
-from .ledger import (BRAND_NAME, DELEGATE_TEMPLATE, DISPATCH_SCOPE_FIELDS, IDENTIFIER,
+from .ledger import (BRAND_NAME, DELEGATE_TEMPLATE, DESKTOP_APPROVAL_EVIDENCE, DISPATCH_SCOPE_FIELDS, IDENTIFIER,
                      READ_ONLY_TEMPLATES, RUN_ID, SHA256, SNAPSHOT_HEAD_FIELD, SUGGESTION_CARD_TITLE, TARGET_ID,
                      GrantLedger, LedgerError, TEMPLATE_TIMEOUTS, TEMPLATES, timestamp, utc_now, valid_id,
                      validate_trigger_evidence)
@@ -55,19 +57,22 @@ def _team_commands(groups):
     dispatch = action("dispatch", "派指定輪次，重跑時沿用原卡")
     dispatch.add_argument("--worker", required=True, choices=("worker-1", "worker-2"), help="本輪負責人")
     dispatch.add_argument("--round", type=int, required=True, help="這位 Worker 的輪次，從 1 開始")
-    dispatch.add_argument("--instructions", default="", help="本輪補充指示，重跑時須相同")
+    instructions = dispatch.add_mutually_exclusive_group()
+    instructions.add_argument("--instructions", default="", help="本輪補充指示，重跑時須相同")
+    instructions.add_argument("--instructions-file", type=Path, help="UTF-8 多行指示，重跑時須相同")
     dispatch.add_argument("--edits-file", type=Path, help="離線替身的修改 JSON，未改檔用 {}")
     dispatch.add_argument("--posts-file", type=Path, help="離線替身的 posts 欄位原文")
-    accept = action("accept-worker", "驗收這一輪的交付")
+    accept = action("accept-worker", "收件並核對範圍與封存，不執行測試")
     accept.add_argument("--run-id", required=True, help="dispatch 回傳的 Run 代號")
     accept.add_argument("--close-reason", help="已查看不合格留言，記錄結案理由，不代為發布")
     post = action("post", "發布主控訊息或技術裁決")
     post.add_argument("--request-id", required=True, help="同一發言重跑時沿用的識別碼")
     post.add_argument("--body-file", type=Path, required=True,
-                      help="一則 requirement、constraint、contract、message 或 ruling 的 JSON")
+                      help="必填 kind、summary。requirement、constraint 另填 detail、approval_ref，"
+                           "contract 另填 detail，message、ambiguity、ruling 另填 parent，ruling 再填 reason")
     decide = action("decide", "記錄作者對需求歧義的決定")
     decide.add_argument("--decision-ref", required=True, help="作者對這則歧義的決定代號")
-    decide.add_argument("--body-file", type=Path, required=True, help="一則 user_decision 的 JSON")
+    decide.add_argument("--body-file", type=Path, required=True, help="必填 kind=user_decision、summary、parent，approval_ref 可省略")
     integrate = action("integrate", "封存三方候選、預跑驗收計畫並離線整合")
     handoff = action("handoff", "將原團隊卡和進度交給下一位主控")
     handoff.add_argument("--to", required=True)
@@ -490,6 +495,8 @@ def grant_view(row):
         grant[key] = json.loads(grant[key])
     scope = grant.pop("dispatch_scope_json")
     grant["dispatch_scope"] = json.loads(scope) if scope is not None else None
+    if grant.get("approval_evidence") == DESKTOP_APPROVAL_EVIDENCE:
+        grant["approval_evidence"] = "對話內核准"
     return grant
 
 
@@ -712,7 +719,8 @@ def team_command(manager, config, args):
         if args.edits_file and not isinstance(edits, dict):
             raise LedgerError(2, "--edits-file 應為授權檔名到完整新文字的 JSON 物件，未改檔請用 {}")
         return service.dispatch(manager, **common, worker=args.worker, number=args.round,
-                                instructions=args.instructions, config=config,
+                                instructions=(args.instructions_file.read_bytes().decode("utf-8-sig")
+                                              if args.instructions_file else args.instructions), config=config,
                                 posts=args.posts_file.read_bytes() if args.posts_file else None,
                                 edits=edits)
     if args.action == "accept-worker":
@@ -741,6 +749,25 @@ def team_command(manager, config, args):
     raise LedgerError(2, "請選擇團隊指令")
 
 
+def _team_output(result, config_path):
+    """Format only command hints. Leave evidence and participant text untouched."""
+    if config_path is not None:
+        path = str(config_path)
+        quoted = "'" + path.replace("'", "''") + "'" if os.name == "nt" else shlex.quote(path)
+        prefix = f"python -B -m mah --config {quoted} "
+
+        def format_hints(row, keys):
+            for key in keys:
+                if isinstance(row.get(key), str):
+                    row[key] = re.sub(r"mah (?=(?:team|grant|audit|card) )", lambda _: prefix, row[key])
+
+        format_hints(result, ("next_step", "message", "show_card"))
+        format_hints(result.get("decision_steps", {}), ("apply", "reject"))
+        for worker in result.get("workers", {}).values():
+            format_hints(worker, ("message",))
+    output(result)
+
+
 def _team_error(args, exc, manager):
     from . import team_service
 
@@ -756,7 +783,7 @@ def _team_error(args, exc, manager):
             details.update(current)
             if args.action in ("apply", "integrate") and current.get("blockers"):
                 details["error"] += "。" + "、".join(current["blockers"])
-    output(details)
+    _team_output(details, args.config)
 
 
 def joint_command(manager, config, args):
@@ -827,7 +854,11 @@ def main(argv=None):
                 raise LedgerError(2, "無法辨識團隊指令的參數 " + " ".join(extra))
             root.error("unrecognized arguments: " + " ".join(extra))
     except LedgerError as exc:
-        output(dict(error=str(exc), next_step="請用 mah team --help 核對指令與必要參數"))
+        raw = list(sys.argv[1:] if argv is None else argv)
+        config_path = raw[1] if len(raw) > 1 and raw[0] == "--config" else None
+        if raw and raw[0].startswith("--config="):
+            config_path = raw[0].split("=", 1)[1]
+        _team_output(dict(error=str(exc), next_step="請用 mah team --help 核對指令與必要參數"), config_path)
         return exc.code
     try:
         if args.group == "import":
@@ -909,15 +940,19 @@ def main(argv=None):
             reader = read_only_manager(config)
             if reader is None:
                 raise LedgerError(2, f"找不到帳本，請先執行 mah {args.group} prepare")
-            command = team_command if args.group == "team" else joint_command
-            output(command(reader, config, args))
+            if args.group == "team":
+                _team_output(team_command(reader, config, args), args.config)
+            else:
+                output(joint_command(reader, config, args))
             return 0
         config.database.parent.mkdir(parents=True, exist_ok=True)
         ledger = GrantLedger(config.database, limits=config.ledger_limits)
         manager = RunManager(ledger, max_summary_chars=config.values["limits"]["max_result_summary_chars"])
         if args.group == "team":
             result = team_command(manager, config, args)
-            output(result)
+            if args.action == "integrate" and result.get("adapter") == "fake":
+                result["adapter"] = "mah 本機整合"
+            _team_output(result, args.config)
             return 30 if "error" in result else 0
         if args.group == "joint":
             output(joint_command(manager, config, args))

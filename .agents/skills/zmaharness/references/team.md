@@ -2,6 +2,8 @@
 
 只有作者明確要求時才開團隊。主控和兩位 Worker 各自修改不同的檔案，共用一張團隊卡，最後由作者對整份報告做一次決定。預設用離線替身 `fake`。只有一位 Worker 時請用 [共同開發](joint.md)。
 
+實測每派一輪連收件約多 1 分鐘、約 0.08 美元，兩位 Worker 目前輪流執行。主控幾分鐘內能做完的工作就不派。分工清楚、各自有足夠工作量且能獨立驗收時才值得派。
+
 以下是一個離線範例。從能執行 `python -B -m mah` 的目錄操作，把範例檔以 UTF-8 存在該目錄。`source` 是本機 Git 專案，已提交 `main.txt`、`one.txt`、`two.txt`，原文各為一行 `base`。每次新任務換一個 `--task-id`，同一任務沿用原代號，交接後換用新主控代號。尖括號要連同內容替換為實際輸出。執行程式或寫回時遵守沙盒檢查。
 
 ## 額度快用完時怎麼交接
@@ -58,17 +60,18 @@ python -B -m mah grant approve <card_id> --sha <card_sha256> --via codex_prompt
 
 ## 2. 主控發言、派工與收件
 
-主控用 `post` 發布作者已同意的需求摘錄。`approval_ref` 指向該次同意。每次發言用新 `--request-id`，同一則中斷重送要沿用原代號和內容。回傳的 `ref` 供後續留言引用，本例第一則為 `sample:1`。
+每則留言必填 `kind`、`summary`。以下列出其他必填欄位，後面的 JSON 可依序執行。
 
-`brief.json`
+| 種類 | 誰發 | 其他必填欄位 |
+| --- | --- | --- |
+| `requirement`、`constraint` | 主控轉述作者決定 | `detail`、`approval_ref` |
+| `contract` | 主控 | `detail` |
+| `message`、`ambiguity` | 主控或 Worker | `parent` |
+| `progress`、`technical`、`position` | Worker | `parent` |
+| `ruling` | 主控 | `parent`、`reason` |
+| `user_decision` | 作者回答後以 `decide` 記錄 | `parent`，指令另填 `--decision-ref` |
 
-```json
-{"kind":"requirement","summary":"索引列出兩筆名稱","detail":"每個名稱獨占一行。","approval_ref":"brief-1"}
-```
-
-```text
-python -B -m mah team post --task-id sample --controller-id lead --request-id brief --body-file brief.json
-```
+核准後首次發言或派工時，mah 先建立一則可引用的任務需求（本例 `sample:1`），全文留在任務裡。用 `status` 查實際的 `ref`。主控用 `post`，每則換新的 `--request-id`，重送沿用原代號和內容。`contract` 省略 `approval_ref` 會沿用任務核准，僅限原範圍的介面說明。新增需求、限制須先問作者，填該次決定代號，勿用卡號、授權代號或雜湊。主控和 Worker 均可提出 `ambiguity`。Worker 須在 `notes` 說明暫行做法。可繼續其他輪次，未決前不能整合。
 
 離線替身用 `--edits-file` 提供每個修改檔的**完整新文字**，未改檔填 `{}`。可用 `--posts-file` 附留言陣列，`parent` 引用該輪可見的 `ref`。真實 Worker 省略這兩個參數。討論內容只能作為參考，不能改變授權。
 
@@ -84,7 +87,8 @@ python -B -m mah team post --task-id sample --controller-id lead --request-id br
 [
   {"kind":"technical","parent":"sample:1","summary":"換行用 LF 或 CRLF？"},
   {"kind":"ambiguity","parent":"sample:1","summary":"索引依檔案順序或字母排序？"},
-  {"kind":"message","parent":"sample:1","to":"controller","summary":"草稿還要核對大小寫。"}
+  {"kind":"message","parent":"sample:1","summary":"草稿還要核對大小寫。"},
+  {"kind":"progress","parent":"sample:1","summary":"已完成草稿。"}
 ]
 ```
 
@@ -93,6 +97,8 @@ python -B -m mah team dispatch --task-id sample --controller-id lead --worker wo
 python -B -m mah team accept-worker --task-id sample --controller-id lead --run-id <run_id>
 python -B -m mah team status --task-id sample --controller-id lead
 ```
+
+每輪收件後，主控先開啟 `patch_path` 看差異、在隔離副本自己跑測試，再看 `worker_statement` 的風險與未解問題，決定是否需要下一輪。 `received: true` 只表示收件。增刪行數見 `changes`，未改檔時沒有差異檔或封存交付。用量、費用與越界次數缺資料時顯示「未知」。
 
 `dispatch` 會等到 Worker 結束，中間沒有輸出。可放到背景，主控同時在 `controller_workspace` 實作自己的部分，勿直接改原專案。每輪用當次回傳的 `run_id` 執行 `accept-worker`。查看 `worker_statement` 的摘要、風險、待確認事項與越界次數，這些是 Worker 自述。另查 `posts` 的處理結果和 `status` 的 `discussion`。
 
@@ -112,12 +118,12 @@ python -B -m mah team status --task-id sample --controller-id lead
 python -B -m mah team post --task-id sample --controller-id lead --request-id newline --body-file ruling.json
 ```
 
-遇到需求歧義，**一定要停下來問作者，主控不能代答**。本例假設作者已回答依檔案順序。`decide` 只記錄這次回答，`approval_ref` 與 `--decision-ref` 須一致。原卡或目前設定為 `manual_cli` 時，由作者在互動終端確認。
+遇到需求歧義，**一定要問作者，主控不能代答**。本例假設作者已回答依檔案順序。`decide` 只記錄這次回答，必填 `--decision-ref`，若另填 `approval_ref` 須一致。原卡或目前設定為 `manual_cli` 時，由作者在互動終端確認。
 
 `answer.json`
 
 ```json
-{"kind":"user_decision","parent":"sample:3","summary":"先列 one.txt，再列 two.txt。","approval_ref":"answer-1"}
+{"kind":"user_decision","parent":"sample:3","summary":"先列 one.txt，再列 two.txt。"}
 ```
 
 ```text
@@ -129,6 +135,50 @@ python -B -m mah team decide --task-id sample --controller-id lead --decision-re
 ```txt
 Zebra
 Apple
+```
+
+本例假設作者另行確認以下需求和限制。主控補充介面說明，並提出空行處理的問題。
+
+`brief.json`
+
+```json
+{"kind":"requirement","summary":"索引列出兩筆名稱","detail":"每個名稱獨占一行。","approval_ref":"brief-1"}
+```
+
+```text
+python -B -m mah team post --task-id sample --controller-id lead --request-id brief --body-file brief.json
+```
+
+`limit.json`
+
+```json
+{"kind":"constraint","summary":"保留大小寫","detail":"名稱不可轉換大小寫。","approval_ref":"case-1"}
+```
+
+`contract.json`
+
+```json
+{"kind":"contract","summary":"索引格式","detail":"以換行分隔名稱。"}
+```
+
+`question.json`
+
+```json
+{"kind":"ambiguity","parent":"sample:1","summary":"名稱之間可插入空行嗎？"}
+```
+
+```text
+python -B -m mah team post --task-id sample --controller-id lead --request-id limit --body-file limit.json
+python -B -m mah team post --task-id sample --controller-id lead --request-id format --body-file contract.json
+python -B -m mah team post --task-id sample --controller-id lead --request-id blanks --body-file question.json
+```
+
+Worker 用 `position` 對本輪可見的未決問題表態，意見不代替作者回答。每輪指示可用 `--instructions` 或 `--instructions-file`，兩者擇一，後者讀取 UTF-8 多行文字。重跑時內容須完全相同。
+
+`position.json`
+
+```json
+[{"kind":"position","parent":"sample:11","summary":"建議不加空行。"}]
 ```
 
 按 `workers` 中的 `can_dispatch` 和剩餘輪數安排開發。例中第一輪收件成功，第二輪修正大小寫，再派下游。上游更新後，`stale` 內的 Worker 必須基於最新成果再跑一輪並收件，必要時可用未改檔輪確認。
@@ -146,8 +196,20 @@ Apple
 ```
 
 ```text
-python -B -m mah team dispatch --task-id sample --controller-id lead --worker worker-1 --round 2 --instructions 核對大小寫 --edits-file one.json
+python -B -m mah team dispatch --task-id sample --controller-id lead --worker worker-1 --round 2 --instructions 核對大小寫 --edits-file one.json --posts-file position.json
 python -B -m mah team accept-worker --task-id sample --controller-id lead --run-id <run_id>
+```
+
+本例作者此時回答不加空行，記錄後派下游。
+
+`blanks.json`
+
+```json
+{"kind":"user_decision","parent":"sample:11","summary":"名稱之間不加空行。"}
+```
+
+```text
+python -B -m mah team decide --task-id sample --controller-id lead --decision-ref answer-2 --body-file blanks.json
 python -B -m mah team dispatch --task-id sample --controller-id lead --worker worker-2 --round 1 --edits-file two.json
 python -B -m mah team accept-worker --task-id sample --controller-id lead --run-id <run_id>
 python -B -m mah team status --task-id sample --controller-id lead

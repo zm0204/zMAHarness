@@ -284,7 +284,18 @@ def _status(manager, db, parent, controller_id, now):
     if discussion["open_disputes"]:
         state.setdefault("blockers", [m["ref"] for m in discussion["open_disputes"]])
     integrated = any(r["run_id"] == state["integration_run_id"] and r["gate"] for r in runs)
-    return _proposal(manager, parent, integrated=integrated) | state | dict(runs=runs, discussion=discussion)
+    return _approved_status(_proposal(manager, parent, integrated=integrated), state, runs, discussion)
+
+
+def _approved_status(proposal, state, runs, discussion):
+    proposal.pop("card_text")
+    proposal["show_card"] = "mah card show " + proposal["card_id"]
+    flagged = [run for run, posts in discussion["processed"].items() if posts.get("review_statement")]
+    if discussion["unprocessed"]:
+        proposal["review_reminder"] = "請先收件並查看 Worker 自述的風險和未解問題。"
+    if flagged:
+        proposal["review_reminder"] = "繼續前請先看 Worker 自述的風險或未解問題，核對收件結果。" + "、".join(flagged)
+    return proposal | state | dict(runs=runs, discussion=discussion)
 
 
 def _flags(task_id, controller_id, head):
@@ -555,7 +566,8 @@ def _round_card(manager, parent, spec, state, number, instructions):
             continue
         if child["run"] and not child["run"]["dispatch_consumed"]:
             continue
-        _require(joint["instructions"] == _round_instructions(instructions), "這一輪的指示已凍結，請使用原指示重跑")
+        _require(joint["instructions"] in (_round_instructions(instructions), _legacy_instructions(instructions)),
+                 "這一輪的指示已凍結，請使用原指示重跑")
         if child["run"] and child["run"]["state"] not in ("RESERVED", "PREPARED"):
             return child, None
         if state["reason"] == "insufficient_time":
@@ -571,6 +583,8 @@ def _round_card(manager, parent, spec, state, number, instructions):
                           "、".join([role, *spec["depends"]]) + " " + team_plan.REASONS[reason])
     _require(number == state["used"] + 1, f"請指定 {role} 第 {state['used'] + 1} 輪", 2)
     _require(not waiting, "先用 mah team accept-worker 處理留言 " + "、".join(waiting))
+    with transaction(ledger.database) as db:
+        _ensure_task_post(db, ledger, parent, parent["head"].controller_id if parent["head"] else parent["origin"])
     discussion = _round_discussion(ledger, parent, role, instructions)
     controller = _controller_snapshot(manager, parent["card"])
     writes = spec["write_scope"]
@@ -651,9 +665,16 @@ def _check_worker(manager, result, *, statement=False):
         return
     document, capture = _round_evidence(manager, result, sealed, receipt)
     notes = document["template_payload"].get("notes")
-    return no_change, dict(source="Worker 自述", summary=document["summary"], risks=[notes] if notes else [],
-                           open_questions=document["open_questions"],
-                           boundary_attempts=capture.get("boundary_attempts", 0))
+    usage = {key: capture[key] if capture.get(key) is not None else "未知"
+             for key in ("boundary_attempts", "total_tokens", "cost_usd")}
+    elapsed = joint_service._elapsed(result["launched_at"], result["finished_at"])
+    changes = [{k: change[k] for k in ("path", "added_lines", "deleted_lines")}
+               for change in receipt["changes"]] if sealed else []
+    details = dict(patch_path=str(sealed.path / "artifact.patch") if sealed else None, changes=changes,
+                   duration_seconds=elapsed if elapsed is not None else "未知", **usage)
+    return no_change, details, dict(source="Worker 自述", summary=document["summary"], risks=[notes] if notes else [],
+                                    open_questions=document["open_questions"],
+                                    boundary_attempts=usage["boundary_attempts"])
 
 
 def _round_evidence(manager, result, sealed, receipt):
@@ -688,15 +709,17 @@ def accept_worker(manager, task_id, controller_id, *, run_id, close_reason=None,
                       and c["card"]["delivery_scope"]["joint_task"]["kind"] == "round"), None)
         _require(child, "請從 mah team status 選擇本任務的 Worker Run")
         result = _collect(manager, run_id)
-        no_change, statement = _check_worker(manager, result, statement=True)
+        no_change, details, statement = _check_worker(manager, result, statement=True)
         if close_reason is not None:
             posts = _close_review(manager.ledger, parent, controller_id, run_id, close_reason)
         else:
             if not no_change and result["state"] != "SUCCEEDED":
                 joint_service._verify(manager, _root(manager, task_id), task_id, run_id,
                                       task_sha256=child["card"]["task_sha256"], plan=[])
-            posts = _process_posts(manager.ledger, parent, run_id, manager)
-        return dict(run_id=run_id, no_change=no_change, accepted=True, posts=posts,
+            posts = _process_posts(manager.ledger, parent, run_id, manager,
+                                   bool(statement["risks"] or statement["open_questions"]))
+        return dict(run_id=run_id, no_change=no_change, received=True, posts=posts, **details,
+                    notice="mah 只核對了檔案範圍和封存，沒有執行測試，請主控看差異並自己跑測試。",
                     worker_statement=statement) | progress(manager, task_id, controller_id)
 
 
@@ -871,14 +894,17 @@ def recover(manager, task_id, controller_id, *, lease=None):
 def _check_body(body, decision):
     _require(type(body) is dict, "--body-file 應為含 kind 和 summary 的 JSON 物件", 2)
     kind = body.get("kind")
-    allowed = ("user_decision",) if decision else ("requirement", "constraint", "contract", "message", "ruling")
-    _require(kind in allowed, "body.kind 應為 " + "、".join(allowed) + "，需求歧義請用 mah team decide")
+    allowed = ("user_decision",) if decision else ("requirement", "constraint", "contract", "message", "ambiguity", "ruling")
+    _require(kind in allowed, "body.kind 應為 " + "、".join(allowed) + "，作者回答需求歧義請用 mah team decide")
     fields = {"kind", "summary", "detail"} | shared_discussion._POST_FIELDS[kind]
     extra = body.keys() - fields
     _require(not extra, f"body 未知欄位 {sorted(extra)}，{kind} 可用欄位為 {sorted(fields)}", 2)
     required = {"summary"}
     if kind in shared_discussion._CONTEXT:
         required.update(("detail", "approval_ref"))
+        if kind != "contract":
+            _require(body.get("approval_ref") and body["approval_ref"] != team_discussion.TASK_APPROVAL,
+                     f"{kind} 須提供作者對這次新增要求的決定代號 body.approval_ref", 2)
         if "readers" in body:
             readers = body["readers"]
             _require(isinstance(readers, list) and readers and all(r in team_plan.WORKERS for r in readers)
@@ -970,6 +996,11 @@ def _board(ledger, parent, db=None):
 
 
 def _round_instructions(instructions):
+    return ("規格沒寫清楚、需要自行選擇做法時，請用 ambiguity 提出問題，在 notes 寫明目前先採用的做法。\n"
+            + _legacy_instructions(instructions))
+
+
+def _legacy_instructions(instructions):
     return (
         f"結果可省略 posts，也可附最多 {team_posts.MAX_POSTS} 則公開留言。每則都要有 kind、parent"
         "（本輪討論可見的 ref）、summary（至多 512 字），可附 detail（至多 2048 字）。"
@@ -1028,9 +1059,22 @@ def _discussion_time(ledger, board):
     return max(now, datetime.fromisoformat(board.records[-1].at)) if board.records else now
 
 
+def _ensure_task_post(db, ledger, parent, controller_id):
+    """Only seed an empty journal. Never renumber an existing discussion."""
+    _check_controller(db, parent["team"]["task_id"], controller_id, parent)
+    store, snapshot = _board(ledger, parent, db)
+    if not snapshot.head.seq:
+        epoch = parent["head"].handoff_epoch if parent["head"] else 0
+        store.post_controller(controller_id, epoch, [team_discussion.TASK_POST], expected=snapshot.head, db=db)
+        snapshot = store.load(db=db)
+    return store, snapshot
+
+
 def _publish(ledger, parent, controller_id, body, *, request_id, decision=False):
     task = parent["team"]["task_id"]
     actor = "user" if decision else "controller"
+    if isinstance(body, dict) and body.get("kind") == "contract" and "approval_ref" not in body:
+        body = body | dict(approval_ref=team_discussion.TASK_APPROVAL)
     _check_body(body, decision)
     if decision:
         if not request_id or request_id != body.get("approval_ref"):
@@ -1040,8 +1084,7 @@ def _publish(ledger, parent, controller_id, body, *, request_id, decision=False)
     key = (task, actor, request_id)
     request_sha = digest(dump(body))
     with transaction(ledger.database) as db:
-        _check_controller(db, task, controller_id, parent)
-        store, snapshot = _board(ledger, parent, db)
+        store, snapshot = _ensure_task_post(db, ledger, parent, controller_id)
         saved = db.execute("""SELECT request_sha256, ref FROM team_publications
                               WHERE task_id=? AND actor=? AND request_id=?""", key).fetchone()
         if saved:
@@ -1113,17 +1156,17 @@ def _discussion_status(ledger, parent, *, db=None):
                 open_disputes=[m for m in messages if m.get("status") in ("pending_user", "pending_controller")])
 
 
-def _process_posts(ledger, parent, run_id, manager):
+def _process_posts(ledger, parent, run_id, manager, review_statement):
     for attempt in range(2):
         try:
             with transaction(ledger.database) as db:
-                return _record_posts(db, ledger, parent, run_id, manager)
+                return _record_posts(db, ledger, parent, run_id, manager, review_statement)
         except team_discussion.StaleHead:
             if attempt:
                 raise
 
 
-def _record_posts(db, ledger, parent, run_id, manager):
+def _record_posts(db, ledger, parent, run_id, manager, review_statement):
     task = parent["team"]["task_id"]
     saved = _saved_posts(db, task, run_id)
     if saved is not None:
@@ -1152,6 +1195,8 @@ def _record_posts(db, ledger, parent, run_id, manager):
         refs = list(receipt.refs)
     result = dict(status=batch.status, refs=refs, issues=[asdict(n) for n in batch.issues],
                   late=[asdict(n) for n in batch.late])
+    if review_statement:
+        result["review_statement"] = True
     db.execute("INSERT INTO team_post_receipts(run_id,task_id,result_json,processed_at) VALUES (?,?,?,?)",
                (run_id, task, dump(result), timestamp(at)))
     return result

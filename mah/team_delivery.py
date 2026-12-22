@@ -341,6 +341,10 @@ def _rebuild(db, journal, state, document):
     self_tests = {role: part["self_tests"] for role, part in summary["workers"].items()}
     self_tests["controller"] = summary["controller"]["self_tests"]
     rebuilt = _build(db, journal, state, r["reported_at"], self_tests=self_tests)
+    if "requirements" not in summary["discussion"] and "requirements" in rebuilt["receipt"]["summary"]["discussion"]:
+        pin = _latest_joint_report(db, state.view["run_id"])
+        _require(pin and pin["report_sha256"] == document["report_sha256"], _LATEST, 10)
+        rebuilt = joint_report._legacy_team_report(rebuilt)
     if "acceptance_execution" not in r:
         rebuilt = joint_report._legacy_report(rebuilt)
     _require(dump(rebuilt) == dump(document), "討論、驗收或團隊交付已變更，請重新出報告")

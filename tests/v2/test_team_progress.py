@@ -2,6 +2,7 @@
 from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
+import re
 import shlex
 import sys
 import unittest
@@ -143,6 +144,26 @@ class TeamProgressTests(unittest.TestCase):
         self.assertEqual(self.source(), self.files)
         self.assertEqual(self.decisions(), ["accept_and_apply"])
 
+    def test_inline_team_guide_commands(self):
+        guide = Path(__file__).resolve().parents[2] / ".agents/skills/zmaharness/references/team.md"
+        lines = re.findall(r"`python -B -m mah ([^`]+)`", guide.read_text(encoding="utf-8"))
+        commands = {args[1]: args for args in map(shlex.split, lines)}
+        self.assertEqual(set(commands), {"status", "recover", "reject", "close"})
+        state = self.case.cli(*commands["status"])
+        self.assertEqual(state["stage"], "awaiting_decision")
+        with patch.object(safe_apply, "apply_accepted", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.decision()
+        self.assertEqual(self.case.cli(*commands["recover"])["stage"], "completed")
+        self.assertEqual(self.source(), self.files)
+        self.restore()
+        self.db.write_bytes(self.ready)
+        reject = [state["report_sha256"] if v == "<report_sha256>" else v for v in commands["reject"]]
+        self.assertEqual(self.case.cli(*reject)["stage"], "rejected")
+        self.unchanged()
+        self.db.write_bytes(self.rounds)
+        self.case.cli(*(state["grant_id"] if v == "<團隊授權>" else v for v in commands["close"]))
+        self.assertEqual(self.call("status")["stop_reason"], "closed")
+
     def test_interrupted_apply_reuses_decision_and_installs_each_file_once(self):
         with patch.object(safe_apply, "apply_accepted", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             self.decision()
@@ -234,7 +255,7 @@ class TeamProgressTests(unittest.TestCase):
         self.call("accept")
         report = self.call("report")
         response = self.decision(report=report, code=10)
-        for ref in ("sample:2", "sample:3"):
+        for ref in ("sample:3", "sample:4"):
             self.assertIn(ref, response["error"])
         self.assertEqual(self.decisions(), [])
         self.unchanged()
