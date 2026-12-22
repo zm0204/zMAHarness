@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from mah import collaboration, team_plan
+from mah import collaboration, joint_service, team_plan
 from mah.cli import main
 from mah.config import load_config
 from mah.ledger import GrantLedger
@@ -87,16 +87,31 @@ class TeamRoundTests(TeamCase):
     def test_prepare_retry_and_read_only_status(self):
         self.call("status", code=2)
         self.assertFalse(load_config(self.config).database.exists())
-        proposed = self.prepare()
+        with patch("mah.team_service._discussion_init", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.prepare()
+        with patch.object(team_plan, "propose_team", side_effect=AssertionError("duplicate proposal")):
+            proposed = self.prepare()
         self.assertEqual(proposed, self.prepare())
         self.assertIn("worker-2", proposed["card_text"])
         self.assertIn("smoke", proposed["card_text"])
         self.assertEqual(self.call("status")["card_status"], "PROPOSED")
+        self.call("decide", "--body-file", self.json_file({}), code=2)
         self.dispatch(1, "worker-1", {}, code=10)
         self.task.write_bytes(b"Different task")
         self.prepare(code=10)
         self.call("status", "--controller-id", "other", code=10)
         self.cli("joint", "integrate", "--task-id", "sample", code=10)
+
+    def test_expired_card_cannot_dispatch(self):
+        from datetime import UTC, datetime
+
+        self.start()
+        with patch("mah.cleanup.utc_now", return_value=datetime(2099, 1, 1, tzinfo=UTC)):
+            self.assertEqual(self.call("status")["stop_reason"], "expired")
+        with (patch("mah.cli.GrantLedger", return_value=self.ledger),
+              patch.object(self.ledger, "clock", return_value=datetime(2099, 1, 1, tzinfo=UTC))):
+            self.dispatch(1, "worker-1", {}, code=12)
+        self.assertEqual(self.call("status")["runs"], [])
 
     def test_refuse_joint_task(self):
         plan = [dict(test_id="smoke", argv=[sys.executable, "-I", "-B", "-c", "pass"])]
@@ -119,6 +134,8 @@ class TeamRoundTests(TeamCase):
         self.assertTrue(state["can_integrate"])
         self.assertEqual(state["confirmations"][0]["round"], 2)
         self.assertIn("輪數", self.dispatch(3, "worker-1", {}, code=10)["error"])
+        (self.controller / "main.txt").write_bytes(b"controller\n")
+        self.assertEqual(self.call("integrate")["gate"], "ready")
 
     def test_resume_issued_reserved_prepared_and_collected(self):
         self.start()
@@ -137,6 +154,15 @@ class TeamRoundTests(TeamCase):
         with patch.object(collaboration, "_run_offline_writer", side_effect=AssertionError("duplicate")):
             run = self.dispatch(*args)["run_id"]
             self.assertEqual(self.dispatch(*args)["run_id"], run)
+            verify = joint_service._verify
+
+            def after_verification(*args, **kwargs):
+                verify(*args, **kwargs)
+                raise KeyboardInterrupt
+
+            with patch.object(joint_service, "_verify", after_verification), self.assertRaises(KeyboardInterrupt):
+                self.call("accept-worker", "--run-id", run)
+            self.assertEqual(self.call("status")["discussion"]["unprocessed"], [run])
             for _ in range(2):
                 self.call("accept-worker", "--run-id", run)
         self.assertEqual(self.call("status")["workers"]["worker-1"]["used"], 1)
@@ -170,6 +196,7 @@ class TeamRoundTests(TeamCase):
         self.assertTrue(self.call("status")["discussion"]["open_disputes"])
         with patch("mah.cli._confirm_decision", return_value="interactive_terminal_confirmation") as confirm:
             self.call(*args)
+            self.call(*args)
         confirm.assert_called_once()
         self.assertFalse(self.call("status")["discussion"]["open_disputes"])
 
@@ -188,3 +215,19 @@ class TeamRoundTests(TeamCase):
             self.assertEqual(result["posts"]["status"], "needs_review")
             self.assertEqual(result["posts"]["issues"][0]["code"],
                              "invalid_posts" if role == "worker-1" else "duplicate_key")
+
+    def test_failed_round_never_publishes_or_retries(self):
+        self.start()
+        writer = collaboration._run_offline_writer
+
+        def fail(*args, **kwargs):
+            return writer(*args, **(kwargs | dict(scenario="failed")))
+
+        with patch.object(collaboration, "_run_offline_writer", fail):
+            self.dispatch(1, "worker-1", {}, posts=[{"kind": "message"}], code=30)
+        state = self.call("status")
+        self.assertEqual(state["stop_reason"], "failed")
+        self.call("accept-worker", "--run-id", state["runs"][0]["run_id"], code=10)
+        self.dispatch(1, "worker-2", {}, code=10)
+        self.assertEqual(state["discussion"]["processed"], {})
+        self.assertFalse(state["discussion"]["messages"])

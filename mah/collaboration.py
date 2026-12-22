@@ -1553,9 +1553,10 @@ def _run_contained_offline_process(manager, *, run_id, workspace, worker_input, 
 def _run_offline_writer(manager, *, run_id, workspace, task_sha256, timeout_seconds,
                         invocation_hash, edits, scenario, summary, posts_raw=None):
     """Run the deterministic offline writer once for an already claimed Run and publish its evidence."""
-    run = manager.ledger.get_run(run_id)
-    grant = manager.ledger.get_grant(run["grant_id"])
-    team_round = _team_kind(json.loads(grant["dispatch_scope_json"] or "{}")) == "round"
+    with closing(connect_read_only(manager.database)) as db:
+        grant = db.execute("""SELECT dispatch_scope_json FROM runs JOIN grants USING(grant_id)
+                              WHERE run_id=?""", (run_id,)).fetchone()
+        team_round = bool(grant and _team_kind(json.loads(grant[0] or "{}")) == "round")
     if posts_raw is not None and (not team_round or not isinstance(posts_raw, bytes)):
         raise LedgerError(2, "只有團隊輪次可附上離線留言")
     result_template = {

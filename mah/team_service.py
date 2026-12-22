@@ -8,13 +8,12 @@ observe or collect evidence but must never run the Worker a second time.
 from contextlib import closing
 from dataclasses import asdict
 from datetime import datetime
-from hashlib import sha256
 import json
 from pathlib import Path
 from uuid import uuid4
 
-from . import collaboration, delegate_workspace as dw, delivery_artifact, joint_service, team_plan
-from . import run_manager, shared_discussion, team_discussion, team_posts
+from . import candidate_review, collaboration, delegate_workspace as dw, delivery_artifact, delivery_ledger
+from . import joint_service, run_manager, shared_discussion, team_discussion, team_plan, team_posts, team_stage
 from .db import connect_read_only, transaction
 from .delegate_card import delegate_card_text
 from .delegate_prepare import check_t5_cooldown, check_write_version, claude_write_adapter
@@ -96,7 +95,10 @@ def _children(manager, parent):
                          and card["allowed_targets"] == [dict(adapter=run["adapter"], model=run["model_requested"],
                                                               effort_max=run["effort_requested"])],
                          "Run 與衍生卡不一致，請核對執行紀錄")
-            children.append(dict(card=card, card_sha256=scope["card_sha256"], grant_id=grant["grant_id"],
+            delivery_id = db.execute("SELECT delivery_id FROM deliveries WHERE run_id=?",
+                                     (run["run_id"],)).fetchone() if run else None
+            gate = delivery_ledger.project(delivery_ledger._events(db, delivery_id[0]))["gate"] if delivery_id else None
+            children.append(dict(card=card, gate=gate, card_sha256=scope["card_sha256"], grant_id=grant["grant_id"],
                                  grant_status=grant["status"], run=dict(run) if run else None))
     return children
 
@@ -151,8 +153,7 @@ def prepare(manager, repo, *, task_id, controller_id, task, controller_files, sh
     with _writer(manager, task_id):
         ledger = manager.ledger
         _validate_controller(task_id, controller_id)
-        _require(valid_id(IDENTIFIER, controller_id) and 1 <= ttl_minutes <= ledger.limits.ttl_minutes,
-                 "請核對主控代號與有效期間", 2)
+        _require(1 <= ttl_minutes <= ledger.limits.ttl_minutes, "請核對有效期間", 2)
         root = _root(manager, task_id)
         repo = dw._directory(repo)
         existing = _find(manager, task_id, controller_id)
@@ -215,7 +216,7 @@ def status(manager, task_id, controller_id):
         joint, run = scope["joint_task"], child["run"]
         runs.append(dict(kind=joint["kind"], participant=joint.get("participant"), round=joint.get("round"),
                          run_id=scope["snapshot"]["run_id"], card_id=child["card"]["card_id"],
-                         state=run["state"] if run else "unreserved", grant_status=child["grant_status"],
+                         state=run["state"] if run else "unreserved", grant_status=child["grant_status"], gate=child["gate"],
                          reason=run["state_reason"] if run else None))
     for spec in parent["team"]["workers"]:
         worker = state["workers"][spec["participant"]]
@@ -427,6 +428,17 @@ def _board_writer(manager, task_id):
     return _writer(manager, "posts-" + digest(task_id)[:48])
 
 
+def integrate(manager, task_id, controller_id):
+    with _writer(manager, task_id), _board_writer(manager, task_id):
+        parent = _parent(manager, task_id, controller_id)
+        state = _state(manager, parent)
+        discussion = _discussion_status(manager.ledger, parent)
+        _require(not discussion["unprocessed"], "尚有留言未處理，請先執行 mah team accept-worker")
+        _require(not discussion["needs_review"], "請檢查不合格留言並以 --close-reason 結案")
+        _require(not discussion["open_disputes"], "尚有技術異議或需求歧義，請由主控裁決或記錄作者決定")
+        return _integrate(manager, parent, state)
+
+
 def post(manager, task_id, controller_id, *, request_id, body, decision=False, manual=False, confirm=None):
     with _board_writer(manager, task_id):
         parent = _parent(manager, task_id, controller_id)
@@ -437,8 +449,13 @@ def post(manager, task_id, controller_id, *, request_id, body, decision=False, m
                      "請提供作者這次決定的識別碼", 2)
             body = body | dict(approval_ref=request_id)
             if manual or parent["approved_via"] == "manual_cli":
-                _require(confirm and confirm(task_id, parent["repo_root"], body) == "interactive_terminal_confirmation",
-                         "需要作者在終端機確認決定")
+                # Avoid a second confirmation if the first command committed before interruption.
+                with closing(connect_read_only(manager.database)) as db:
+                    existing = db.execute("""SELECT 1 FROM team_publications WHERE task_id=?
+                                             AND actor='user' AND request_id=?""", (task_id, request_id)).fetchone()
+                if not existing:
+                    _require(confirm and confirm(task_id, parent["repo_root"], body) == "interactive_terminal_confirmation",
+                             "需要作者在終端機確認決定")
         receipt = _publish(manager.ledger, parent, controller_id, body, request_id=request_id, decision=decision)
         return receipt | dict(next_step="mah team status")
 
@@ -491,7 +508,7 @@ def _board(ledger, parent, db=None):
                                            parent["sha"], clock=ledger.clock)
     snapshot = store.load(db=db)
     if snapshot is None:
-        raise LedgerError(10, "團隊討論紀錄遺失，請檢查帳本與原始卡片")
+        raise LedgerError(10, "找不到討論紀錄，若出卡中斷請以原參數重跑 mah team prepare，否則請檢查帳本")
     return store, snapshot
 
 
@@ -699,3 +716,164 @@ def _close_review(ledger, parent, controller_id, run_id, reason):
         db.execute("UPDATE team_post_receipts SET closed_reason=?, closed_at=? WHERE task_id=? AND run_id=?",
                    (reason, timestamp(ledger.clock()), task, run_id))
         return dict(saved, status="closed", reason=reason)
+
+
+def _seal_integration(manager, parent, status, controller, archive):
+    team = parent["team"]
+    proofs = []
+    for confirmation in status["confirmations"]:
+        _, scope, snapshot, _ = DeliveryService(manager).context(confirmation["run_id"])
+        joint = scope["joint_task"]
+        if (joint["joint_grant_id"] != parent["grant_id"] or joint["participant"] != confirmation["participant"]
+                or joint["round"] != confirmation["round"]
+                or snapshot.receipt_sha256 != confirmation["snapshot_receipt_sha256"]):
+            raise LedgerError(20, "未改檔輪次與帳本的確認紀錄不符，請核對該輪快照")
+        proofs.append(team_stage.WorkerConfirmation(joint["participant"], joint["round"], snapshot))
+    return team_stage.seal_team_candidate(
+        controller, _overlays(manager, status["integration_inputs"]), confirmations=proofs,
+        dependencies={w["participant"]: w["depends"] for w in team["workers"]},
+        task_id=team["task_id"], task_sha256=digest(team["task"]), archive_root=archive,
+    )
+
+
+def _check_integration(sealed, team, inputs, confirmations):
+    """Bind the detached three-way archive to the parent and its accepted Runs."""
+    review = team_stage.verify_team_candidate(sealed)
+    pins = [dict(participant=role, round=item["round"], run_id=item["run_id"],
+                 receipt_sha256=item["receipt_sha256"]) for role, item in review["workers"].items()]
+    if (review["task_id"] != team["task_id"] or review["task_sha256"] != digest(team["task"])
+            or review["controller_source_sha256"] != team["baseline"]
+            or review["controller_snapshot_sha256"] != team["controller"]["receipt_sha256"]
+            or review["dependencies"] != {w["participant"]: w["depends"] for w in team["workers"]}
+            or pins != inputs or review.get("confirmations", []) != confirmations):
+        raise LedgerError(20, "整合封存不符團隊卡或輪次收據，請檢查封存及授權")
+    return review
+
+
+def _controller_unchanged(controller, review):
+    # Live bytes are only a freshness check. Never copy them into the writer's edits.
+    receipt, _, _ = dw._load(controller)
+    manifest, modes = candidate_review._tree(controller.workspace, dw._limits(receipt["limits"]), receipt["modes"])
+    return (dw._digest(manifest) == review["controller"]["manifest_sha256"]
+            and modes == review["controller"]["modes"])
+
+
+def _preflight(sealed, review, plan, work):
+    logs = work / "logs"
+    logs.mkdir(parents=True)
+    manifest = candidate_review._document(sealed.path, "candidate.manifest.json")
+    if dw._digest(manifest) != review["candidate"]["manifest_sha256"]:
+        raise LedgerError(20, "候選清單已變動，請檢查封存")
+    limits = dw._limits(candidate_review._document(sealed.path, "controller.snapshot.json")["limits"])
+    delivery_artifact._copy(sealed.path / "candidate", work / "copy", manifest, review["candidate"]["modes"], limits)
+    tests = joint_service._run_tests(work / "copy", plan, logs)
+    failed = [t["test_id"] + " (" + t["status"] + ")" for t in tests if t["status"] != "passed"]
+    if failed:
+        raise LedgerError(30, f"候選預跑未通過 {'、'.join(failed)}，請依 {logs} 修正後重試整合")
+    team_stage.verify_team_candidate(sealed)
+
+
+def _integration_result(manager, run_id, review):
+    result = _collect(manager, run_id)
+    if result["gate"] != "ready" or not result["delivery"]:
+        raise LedgerError(30, f"整合 {run_id} 未通過閘門，請查閱該 Run 的檢查結果")
+    receipt = delivery_artifact.verify_delivery(DeliveryService(manager).journal._seal(result["delivery"]))
+    if (receipt["candidate_manifest_sha256"] != review["candidate"]["manifest_sha256"]
+            or receipt["candidate_modes"] != review["candidate"]["modes"]):
+        raise LedgerError(30, "整合交付與三方封存不符，請停止驗收並檢查證據")
+    return result | {"next_step": "整合已通過閘門，請交由主控驗收整合交付"}
+
+
+def _integration_child(manager, parent, reserved):
+    candidates = []
+    for item in _children(manager, parent):
+        if item["card"]["delivery_scope"]["joint_task"]["kind"] != "integration":
+            continue
+        if reserved:
+            if item["run"] and item["run"]["run_id"] == reserved:
+                candidates.append(item)
+        elif not item["run"] and item["grant_status"] == "ACTIVE":
+            candidates.append(item)
+    if len(candidates) > 1 or (reserved and not candidates):
+        raise LedgerError(20, "找不到唯一的整合授權，請核對團隊卡和 Run")
+    return candidates[0] if candidates else None
+
+
+def _integrate(manager, parent, status):
+    """Resume the same integration. Only a stale, unlaunched grant may be retired."""
+    if status["stopped"]:
+        raise LedgerError(10, team_plan.REASONS[status["stop_reason"]])
+    reserved = status["integration_run_id"]
+    if not reserved and not status["can_integrate"]:
+        raise LedgerError(10, team_plan.REASONS[status["integration_reason"]])
+    team = parent["team"]
+    inputs, confirmations = status["integration_inputs"], status["confirmations"]
+    child = _integration_child(manager, parent, reserved)
+    if child:
+        scope = child["card"]["delivery_scope"]
+        joint = scope["joint_task"]
+        sealed = team_stage.SealedTeamCandidate(Path(joint["integrated_review_path"]),
+                                                joint["integrated_review_sha256"])
+        review = _check_integration(sealed, team, joint["inputs"], joint["confirmations"])
+        if reserved:
+            state = child["run"]["state"]
+            if state in ("COLLECTING", "DELIVERED", "SUCCEEDED"):
+                return _integration_result(manager, reserved, review)
+            if state not in ("RESERVED", "PREPARED"):
+                raise LedgerError(10, f"整合 {reserved} 狀態為 {state}，請查看執行紀錄，不可重派")
+
+    root = _root(manager, team["task_id"])
+    controller = _controller_snapshot(manager, parent["card"])
+    if child and (joint["inputs"] != inputs or joint["confirmations"] != confirmations
+                  or not _controller_unchanged(controller, review)):
+        if reserved:
+            # cancel rechecks RESERVED/PREPARED and refunds atomically. A claim
+            # made in the meantime must stop us, never launch a second writer.
+            manager.cancel(reserved)
+            status = _state(manager, parent)
+            if not status["can_integrate"]:
+                raise LedgerError(10, team_plan.REASONS[status["integration_reason"]])
+            inputs, confirmations = status["integration_inputs"], status["confirmations"]
+        else:
+            manager.ledger.close(child["grant_id"])
+        child = None
+
+    if not child:
+        sealed = _seal_integration(manager, parent, status, controller, root / "reviews" / uuid4().hex)
+        review = _check_integration(sealed, team, inputs, confirmations)
+    writes = sorted(set(team_plan._all_paths(team)) - set(team["shared"]))
+    edits = joint_service._changed(sealed.path / "candidate", sealed.path / "base", writes)
+    changes = review["candidate"]["changes"]
+    if ({p: digest(text) for p, text in edits.items()} != {p: c["after_sha256"] for p, c in changes.items()}
+            or any(c["before_mode"] != c["after_mode"] for c in changes.values())):
+        raise LedgerError(20, "離線整合只能寫入已封存的文字差異，請檢查檔案內容與權限")
+    # Recheck even a recovered card before launch. A card pins the archive but
+    # cannot by itself attest to a successful run of the frozen plan.
+    _preflight(sealed, review, team["integration_acceptance_plan"], root / "preflight" / uuid4().hex)
+    if not child:
+        snapshot = dw.prepare_snapshot(
+            controller.repo, "integrated-" + uuid4().hex, team["shared"],
+            [{"path": p, "action": "modify"} for p in writes],
+            worktree_root=root / "integration", runs_root=manager.root,
+        )
+        if not _controller_unchanged(controller, review):
+            raise LedgerError(20, "預跑期間主控內容已變更，請重跑整合以重新封存及預跑")
+        grant = team_plan.derive_integration(
+            manager.ledger, parent["grant_id"], snapshot=snapshot,
+            integrated_review_sha256=sealed.receipt_sha256, integrated_review_path=sealed.path,
+            inputs=inputs, confirmations=confirmations,
+        )
+        child = _integration_child(manager, parent, None)
+        if not child or child["grant_id"] != grant["grant_id"]:
+            raise LedgerError(20, "整合授權已變動，請查看團隊狀態")
+    else:
+        snapshot = team_plan._binding(scope)
+    receipt = dw.check_snapshot(snapshot)
+    if (receipt["base_manifest_sha256"] != review["base_manifest_sha256"]
+            or dw._digest(receipt["modes"]) != review["base_modes_sha256"] or receipt.get("overlay_sources")):
+        raise LedgerError(20, "整合快照與封存基準不符，請核對快照收據")
+    if not _controller_unchanged(controller, review):
+        raise LedgerError(20, "主控內容已變更，請重跑整合以重新檢查封存")
+    task = joint_service._integration_task(team["task_id"], sealed.receipt_sha256)
+    _run_fake(manager, child, task, edits)
+    return _integration_result(manager, snapshot.run_id, review)

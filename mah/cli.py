@@ -1,5 +1,6 @@
 """zMAHarness command line."""
 import argparse
+from contextlib import redirect_stdout
 from datetime import datetime
 from hashlib import sha256
 import json
@@ -66,12 +67,20 @@ def _team_commands(groups):
     decide = action("decide", "記錄作者對需求歧義的決定")
     decide.add_argument("--decision-ref", required=True)
     decide.add_argument("--body-file", type=Path, required=True, help="一則 user_decision 的 JSON")
+    action("integrate", "封存三方候選、預跑驗收計畫並離線整合")
+
+
+class _CommandParser(argparse.ArgumentParser):
+    def error(self, message):
+        if self.prog == "mah team" or self.prog.startswith("mah team "):
+            raise LedgerError(2, message)
+        super().error(message)
 
 
 def parser():
     from .external_cli import add_import_parser
 
-    root = argparse.ArgumentParser(prog="mah", description=f"{BRAND_NAME} 派工與授權")
+    root = _CommandParser(prog="mah", description=f"{BRAND_NAME} 派工與授權")
     root.add_argument("--config", type=Path, help="本機 TOML 設定檔")
     groups = root.add_subparsers(dest="group", required=True)
     add_import_parser(groups)
@@ -629,9 +638,12 @@ def _team_json(path):
 
 def _confirm_decision(task_id, repo, body):
     _require_terminal()
-    print(f"【團隊任務】{task_id}\n【專案】{repo}")
-    output(body)
-    _confirm("確認作者對這則需求歧義的決定", "DECIDE", task_id)
+    if not sys.stderr.isatty():
+        raise LedgerError(10, "請在互動終端顯示作者決定與確認提示")
+    with redirect_stdout(sys.stderr):
+        print(f"【團隊任務】{task_id}\n【專案】{repo}")
+        output(body)
+        _confirm("確認作者對這則需求歧義的決定", "DECIDE", task_id)
     return "interactive_terminal_confirmation"
 
 
@@ -653,6 +665,8 @@ def team_command(manager, config, args):
                                 edits=_team_json(args.edits_file) if args.edits_file else None)
     if args.action == "accept-worker":
         return service.accept_worker(manager, **common, run_id=args.run_id, close_reason=args.close_reason)
+    if args.action == "integrate":
+        return service.integrate(manager, **common)
     if args.action in ("post", "decide"):
         decision = args.action == "decide"
         return service.post(manager, **common, request_id=args.decision_ref if decision else args.request_id,
@@ -719,7 +733,16 @@ def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
-    args = parser().parse_args(argv)
+    root = parser()
+    try:
+        args, extra = root.parse_known_args(argv)
+        if extra:
+            if args.group == "team":
+                raise LedgerError(2, "無法辨識團隊指令的參數 " + " ".join(extra))
+            root.error("unrecognized arguments: " + " ".join(extra))
+    except LedgerError as exc:
+        output(dict(error=str(exc), next_step="請用 mah team --help 核對指令與必要參數"))
+        return exc.code
     try:
         if args.group == "import":
             from .external_cli import import_command
@@ -766,7 +789,7 @@ def main(argv=None):
             elif any(target["adapter"] == "claude-print" for target in card_content["allowed_targets"]):
                 check_t5_cooldown(config, now=utc_now())
         if (args.group == "dispatch" or (args.group == "joint" and args.action in JOINT_RUN_ACTIONS)
-                or (args.group == "team" and args.action in ("dispatch", "integrate"))):
+                or (args.group == "team" and args.action in ("dispatch", "accept-worker", "integrate"))):
             # Before the ledger is opened, so no Run is created and no Grant is consumed.
             require_unsandboxed_dispatch(config.database.parent)
         if args.group == "cleanup":

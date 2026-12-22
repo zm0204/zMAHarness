@@ -2,6 +2,9 @@
 !/mah/team_service.py
 !/tests/v2/test_team_service.py
 !/tests/v2/test_team_capture.py
+!/tests/v2/test_team_messages.py
+!/tests/v2/test_team_integration.py
+!/tests/v2/test_team_claude.py
 !/.gitignore
 !/.gitattributes
 !/README.md
