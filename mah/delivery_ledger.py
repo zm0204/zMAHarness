@@ -5,7 +5,8 @@ selected source/HEAD/index observations, and all filesystem/Git work happen befo
 BEGIN IMMEDIATE; only SQL/CAS runs inside. C5 handles failed observations by
 appending invalidated (which atomically fails a DELIVERED Run).
 """
-from contextlib import closing
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 import base64
 import binascii
 from dataclasses import asdict, dataclass
@@ -32,6 +33,7 @@ DECISION_REPORT = {'report_sha256', 'acceptance_sha256'}
 JOINT_ONLY = '共同開發交付請改用 mah joint apply 或 mah joint reject'
 TERMINAL_EVIDENCE = 'interactive_terminal_confirmation'
 JOINT_ACCEPTANCE_MINUTES = 30
+_joint_execution = ContextVar('joint_execution', default=None)
 FIELDS = {
     'sealed': {'patch_sha256', 'source_manifest_sha256', 'base_manifest_sha256',
                'candidate_manifest_sha256', 'source_head', 'base_tree', 'candidate_tree',
@@ -91,16 +93,35 @@ class JointConfirmation:
     acceptance_sha256: str | None
 
 
+@contextmanager
+def bind_joint_verification(run_id, executed):
+    """Bind this joint acceptance to the evidence just executed, including on local renewal."""
+    token = _joint_execution.set((run_id, sha256(executed).hexdigest()))
+    try:
+        yield
+    finally:
+        _joint_execution.reset(token)
+
+
+def _require_joint_execution(run_id, evidence_sha256):
+    _require(_joint_execution.get() == (run_id, evidence_sha256),
+             '共同開發驗收須使用本輪執行結果，請先查 mah joint status')
+
+
+def _managed_joint(joint):
+    # The joint command freezes a plan on the Worker card and links the two
+    # grants on the integration card. Standalone collaboration lacks both.
+    managed = {'integration_acceptance_plan', 'joint_card_id', 'joint_card_sha256', 'joint_grant_id'}
+    return bool(managed.intersection(joint))
+
+
 def _decision_grant(db, run_id):
     grant = db.execute('SELECT g.card_id, g.approved_via, g.dispatch_scope_json FROM grants g '
                        'JOIN runs r USING(grant_id) WHERE r.run_id=?', (run_id,)).fetchone()
     _require(grant is not None, 'Missing delivery grant')
     scope = json.loads(grant['dispatch_scope_json'] or '{}').get('delivery_scope', {})
-    # The joint command freezes a plan on the Worker card and links the two
-    # grants on the integration card. Standalone collaboration lacks both.
     joint = scope.get('joint_task', {})
-    managed = {'integration_acceptance_plan', 'joint_card_id', 'joint_card_sha256', 'joint_grant_id'}
-    return grant, joint if managed.intersection(joint) else None
+    return grant, joint if _managed_joint(joint) else None
 
 
 def _manual_required(db, grant, joint):
@@ -588,6 +609,10 @@ class DeliveryLedger:
     @staticmethod
     def _validate(db, run, history, view, kind, p, *, now=None):
         sealed = history[0]['payload']
+        if kind in {'discarded', 'invalidated'} and p['reason'] == 'verification_failed':
+            _, joint = _decision_grant(db, run['run_id'])
+            if joint is not None:
+                _require_joint_execution(run['run_id'], p['observation_sha256'])
         if kind == 'invalidated':
             return  # never rewrite success/acceptance history, but block future access
         _require(view['validity'] == 'valid' or (kind == 'decision' and p['decision'] == 'reject'),
@@ -637,6 +662,8 @@ class DeliveryLedger:
                          and (not expired or (renewal and original['status'] == 'EXHAUSTED'
                                               and original['used_dispatches'] == original['max_dispatches'] == 1)),
                          'Joint approval expired or closed')
+            if _managed_joint(joint):
+                _require_joint_execution(run['run_id'], p['review_sha256'])
         if renewal:
             previous = history[-1]['payload']
             _require(joint.get('integrated') is True and 'joint_card_id' in joint and scope['acceptance_plan']

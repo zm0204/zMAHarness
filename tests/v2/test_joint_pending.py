@@ -6,7 +6,7 @@ from unittest.mock import patch
 import test_controller_handoff as contract
 import test_joint_claude
 import test_joint_handoff
-from mah import collaboration, delivery_artifact, delivery_service, joint_handoff as host
+from mah import collaboration, delivery_artifact, delivery_service, joint_handoff as host, joint_service
 from mah.controller_handoff import reconcile_takeover
 from mah.handoff_packet import HandoffError, build_handoff_packet
 from mah.ledger import LedgerError
@@ -171,3 +171,97 @@ class PendingWorkerTests(unittest.TestCase):
         self.assertEqual(plan().action, "verify")
         live["worker_check_id"] = "2" * 32
         self.assertEqual(plan().action, "reconcile")
+
+
+class ManagedCollectionTests(unittest.TestCase):
+    def setUp(self):
+        f = self.task = test_joint_claude.JointClaudeTests()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        prepared = f.prepare()
+        f.configure_worker(prepared)
+        self.grant = f.approve(prepared)
+        self.rid = f.fixture.run_id
+        self.service = delivery_service.DeliveryService(f.manager)
+
+    def transfer(self):
+        sent = host.transfer(*self.task.args, controller="alpha", to="bravo", operation_id="move")
+        self.current = dict(controller="bravo", lease=sent["lease"])
+
+    def read(self):
+        return host.takeover(*self.task.args, **self.current)
+
+    def accept(self):
+        f = self.task
+        request = Namespace(task_id=f.tid, action="accept-worker", **self.current)
+        return host.command(f.manager, f.storage, request, lambda: joint_service.accept_worker(*f.args))
+
+    def assert_accepted_once(self):
+        self.assertTrue(self.accept()["delivery"]["verified"])
+        self.assertEqual(self.task.ledger.get_grant(self.grant)["used_dispatches"], 1)
+        self.assertEqual(len(self.task.fixture.launches), 1)
+        self.assertEqual(sum(e["kind"] == "sealed" for e in self.service.history(self.rid)), 1)
+        self.task.assert_source()
+
+    def test_live_collector_finishes_after_transfer_before_owner_file(self):
+        record_exit = self.task.manager.record_write_exit
+
+        def record_then_transfer(*args):
+            record_exit(*args)
+            self.transfer()
+            result = self.read()
+            self.assertEqual(result["next"], "observe")
+            self.assertIn("collection_pending", result["reasons"])
+            with self.assertRaisesRegex(LedgerError, "收集進行中") as busy:
+                self.accept()
+            self.assertEqual(busy.exception.code, 30)
+            self.assertIsNone(self.service._find(self.rid))
+
+        with patch.object(self.task.manager, "record_write_exit", record_then_transfer):
+            self.task.dispatch()
+        self.assertEqual(self.read()["next"], "accept_worker")
+        self.assert_accepted_once()
+
+    def test_successor_collects_after_interrupted_owner_is_gone(self):
+        # Stop after the owner record is published but before staging any files.
+        with patch.object(delivery_artifact, "collect_candidate", side_effect=KeyboardInterrupt), \
+                patch.object(delivery_service, "probe_process", return_value=("alive", "old-identity")), \
+                self.assertRaises(KeyboardInterrupt):
+            self.task.dispatch()
+        owner = self.task.fixture.directory / ".collect.owner"
+        evidence = owner.read_bytes()
+        with patch.object(delivery_service, "probe_process", return_value=("unknown", None)):
+            self.transfer()
+            self.assertIn("collection_pending", self.read()["reasons"])
+        # The PID now has a different creation identity.
+        self.assertEqual(self.read()["next"], "accept_worker")
+        self.assertEqual(owner.read_bytes(), evidence)
+        self.assertIsNone(self.service._find(self.rid))
+        self.assert_accepted_once()
+
+    def test_successor_collects_unrecorded_exit_after_general_scan(self):
+        f = self.task
+        with patch.object(delivery_service.DeliveryService, "collect_lock", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            f.dispatch()
+        live, = f.manager.scan()
+        self.assertEqual((live["state"], live["completion_evidence"]), ("RUNNING", "verified"))
+        with patch.object(f.manager, "process_probe", return_value=("gone", None)):
+            ended, = f.manager.scan()
+        self.assertEqual((ended["state"], ended["exit_code"]), ("COLLECTING", 0))
+        self.transfer()
+        self.assertEqual(self.read()["next"], "accept_worker")
+        self.assertFalse((f.fixture.directory / ".collect.lock").exists())
+        self.assertIsNone(self.service._find(self.rid))
+        self.assert_accepted_once()
+
+    def test_unrelated_collection_error_is_not_busy(self):
+        with patch.object(delivery_service.DeliveryService, "collect", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.task.dispatch()
+        self.transfer()
+        error = LedgerError(30, "invalid collection evidence")
+        with patch.object(delivery_service.DeliveryService, "collect_lock", side_effect=error), \
+                self.assertRaisesRegex(LedgerError, "invalid collection evidence"):
+            self.accept()
+        self.assertIsNone(self.service._find(self.rid))

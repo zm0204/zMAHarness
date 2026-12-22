@@ -201,7 +201,8 @@ def _takeover(manager, storage, head, events, saved, controller, lease, intent=N
     return result | review
 
 
-def takeover(manager, storage, task_id, *, controller, lease=None, intent=None):
+def takeover(manager, storage, task_id, *, controller, lease=None, intent=None, display=False):
+    """Unleased planner probes retain reconciliation diagnostics. CLI readers see the final outcome."""
     with _writer(manager, task_id), transaction(manager.database) as db:
         head, events, saved = _journal(db, task_id)
         # Discovery by the named successor is read-only. Every write must
@@ -209,7 +210,39 @@ def takeover(manager, storage, task_id, *, controller, lease=None, intent=None):
         restore = lease is not None and intent is None
         if head and lease is None:
             lease = _lease(head)
+        if head and (display or restore):
+            _present(head, controller, lease)
+            closed = _closed(db, head, saved)
+            if closed:
+                return closed
         return _takeover(manager, storage, head, events, saved, controller, lease, intent, restore=restore)
+
+
+def _terminal(db, tid, saved):
+    """List and anonymous status read the ledger only, without scanning or repairing a workspace."""
+    from . import joint_service, safe_apply
+
+    if not saved:
+        return None
+    rows = db.execute("SELECT r.run_id, r.acceptance_status, c.content_json FROM cards c "
+                      "JOIN grants g USING(card_id) JOIN runs r USING(grant_id) "
+                      "WHERE c.task_key=? AND r.acceptance_status IN ('ACCEPTED','REJECTED')", (tid,))
+    for rid, accepted, raw in rows:
+        scope = json.loads(raw).get("delivery_scope") or {}
+        joint = scope.get("joint_task") or {}
+        if (joint.get("integrated") and joint.get("joint_card_sha256") == saved["card_sha256"]
+                and scope["snapshot"]["run_id"] == rid):
+            step = joint_service._writeback_step(accepted.lower(), safe_apply._status(db, rid))
+            if step != "recover_apply":
+                return step
+
+
+def _closed(db, head, saved):
+    # Even a missing Worker receipt or report cannot invalidate a completed rollback.
+    step = _terminal(db, head.task_id, saved)
+    if step in ("expired_unapplied", "writeback_stopped"):
+        return _result(head) | dict(next=step, action=None, reasons=[], requires_user_approval=False,
+                                    redispatch_requires_user_approval=True)
 
 
 def _tasks(manager):
@@ -222,14 +255,18 @@ def _tasks(manager):
             if not joint or joint.get("integrated") or not identifier(tid):
                 continue
             try:
-                head, _, _ = _journal(db, tid)
+                head, _, saved = _journal(db, tid)
             except HandoffError:
                 tasks.append(dict(task_id=tid, controller=None, epoch=None, worker_state=None,
                                   next="reconcile", reasons=["invalid_handoff_history"]))
                 continue
             run = db.execute("SELECT state FROM runs WHERE run_id=?", (joint["worker"]["run_id"],)).fetchone()
-            tasks.append(dict(task_id=tid, controller=head.controller_id if head else None,
-                              epoch=head.handoff_epoch if head else 0, worker_state=run["state"] if run else None))
+            task = dict(task_id=tid, controller=head.controller_id if head else None,
+                        epoch=head.handoff_epoch if head else 0, worker_state=run["state"] if run else None)
+            outcome = _terminal(db, tid, saved)
+            if outcome:
+                task["next"] = outcome
+            tasks.append(task)
         return {"tasks": tasks}
 
 
@@ -246,15 +283,42 @@ def _check_task(db, storage, tid):
                          (state.get("integration_card_id"),)).fetchone()
         require(row and row["task_key"] == tid, "Foreign integration card")
         scope = json.loads(row["content_json"])["delivery_scope"]
-        require(scope["joint_task"]["joint_card_id"] == state["card_id"]
+        require(scope.get("joint_task", {}).get("joint_card_id") == state["card_id"]
                 and scope["snapshot"]["run_id"] == state.get("integration_run_id"), "Foreign integration Run")
+    return state
+
+
+def recover(manager, storage, task_id, *, controller=None, lease=None, allow_terminal=False):
+    """Rebuild recovery authority on every call, including retries by local service callers."""
+    from . import joint_recovery, safe_apply
+    from .delivery_service import DeliveryService
+
+    try:
+        with _writer(manager, task_id):
+            with transaction(manager.database) as db:
+                head, _, saved = _journal(db, task_id)
+                if head:
+                    _present(head, controller, lease)
+                else:
+                    require(lease is None, "Unknown controller lease")
+                state = _check_task(db, storage, task_id)
+                checked = joint_recovery.pending(manager, storage, task_id, saved)
+                if not checked and allow_terminal:
+                    run_id = state.get("integration_run_id")
+                    require(run_id, "Nothing to recover")
+                    result = safe_apply.status(DeliveryService(manager), run_id)
+                    run = db.execute("SELECT acceptance_status FROM runs WHERE run_id=?", (run_id,)).fetchone()
+                    if not result and run and run["acceptance_status"] == "ACCEPTED":
+                        raise LedgerError(20, "舊決定缺少共同開發確認紀錄，請重新出卡")
+                    return result
+                require(checked, "No pending writeback")
+            return joint_recovery._recover(manager, checked)
+    except HandoffError as exc:
+        raise LedgerError(10, str(exc)) from exc
 
 
 def _command(manager, storage, args, invoke):
-    from . import joint_recovery
-
     action = args.action
-    recovery = None
     if action == "list":
         return _tasks(manager)
     tid = args.task_id
@@ -263,13 +327,18 @@ def _command(manager, storage, args, invoke):
         return transfer(manager, storage, tid, controller=args.controller, to=args.to,
                         operation_id=args.operation_id, lease=args.lease, confirmation=confirmation)
     if action == "takeover":
-        return takeover(manager, storage, tid, controller=args.controller, lease=args.lease, intent=args.intent)
+        return takeover(manager, storage, tid, controller=args.controller, lease=args.lease,
+                        intent=args.intent, display=True)
+    if action == "recover":
+        require(confirmation is None, "Unexpected controller confirmation")
+        return recover(manager, storage, tid, controller=args.controller, lease=args.lease)
     if action == "status" and not (args.controller or args.lease):
         with closing(connect_read_only(manager.database)) as db:
             db.execute("BEGIN")
-            head, _, _ = _journal(db, tid)
-        if head:
-            return dict(task_id=tid, controller=head.controller_id, epoch=head.handoff_epoch, next="takeover")
+            head, _, saved = _journal(db, tid)
+            if head:
+                return dict(task_id=tid, controller=head.controller_id, epoch=head.handoff_epoch,
+                            next=_terminal(db, tid, saved) or "takeover")
         return invoke()
     with _writer(manager, tid):
         with transaction(manager.database) as db:
@@ -278,6 +347,10 @@ def _command(manager, storage, args, invoke):
                 _present(head, args.controller, args.lease)
                 require(action not in ("prepare", "dispatch"),
                         "Redispatch requires separate user approval and a new card")
+                closed = _closed(db, head, saved)
+                if closed:
+                    require(action == "status", "Action blocked. Writeback has stopped")
+                    return closed
                 result = _takeover(manager, storage, head, events, saved, args.controller, args.lease,
                                    restore=action == "report")
                 if action == "status":
@@ -312,27 +385,22 @@ def _command(manager, storage, args, invoke):
                     if action == "apply":
                         require(getattr(args, "report_sha256", None) == pinned,
                                 "請用 --report-sha256 指定使用者看過的最新報告")
-                allowed = {"await_user_decision": {"apply", "reject"}, "recover_apply": {"recover"},
+                allowed = {"await_user_decision": {"apply", "reject"},
                            "accept_worker": {"accept-worker"}, "integrate": {"integrate"},
                            "review_controller_changes": {"integrate"},
                            "accept": {"accept"}, "report": {"report"}}
                 if action == "accept-worker" and result["next"] == "observe" and "collection_pending" in result["reasons"]:
-                    raise LedgerError(30, "Worker collection busy. Observe and check joint takeover later")
+                    from .delivery_service import CollectionInProgress
+
+                    raise CollectionInProgress("（mah joint takeover）")
                 require(action in allowed.get(result["next"], ()), "Action blocked. Check joint takeover")
                 if action == "integrate":
                     joint_checkpoint.confirm(result, confirmation)
-                if action == "recover":
-                    recovery = result
             else:
                 require(args.lease is None, "Unknown controller lease")
                 require(confirmation is None, "No controller transfer recorded")
                 if action != "prepare":
                     _check_task(db, storage, tid)
-                if action == "recover":
-                    recovery = joint_recovery.pending(manager, storage, tid, None)
-        if action == "recover":
-            require(recovery, "No pending writeback")
-            return joint_recovery.recover(manager, recovery)
         if action == "integrate" and head:
             with joint_checkpoint.bind(tid, result):
                 return invoke()
