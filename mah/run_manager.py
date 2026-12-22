@@ -32,6 +32,10 @@ COLLECTING_ABANDON_NOTICE = ("Run 已有 Worker 結果，處於 COLLECTING，--a
                              "請以 mah verify 驗收，或執行 mah resolve {run_id} --mark-failed --reason \"<原因>\"")
 
 
+class WriteReleaseDenied(LedgerError):
+    """A committed refusal, distinct from an ambiguous launcher error."""
+
+
 def _read(path):
     if path.is_symlink():
         raise OSError("Run artifacts must not be symbolic links")
@@ -378,8 +382,15 @@ class RunManager:
                     db.execute("UPDATE runs SET cli_version = COALESCE(cli_version, ?) WHERE run_id = ?",
                                (version, run_id))
             owner = self._process(getpid())
-            self._change(db, run, "LAUNCHING", evidence={"process": owner})
-            return scope
+            # Publication and process observation can cross the approval deadline.
+            at = timestamp(self.ledger.clock())
+            failure = self._write_failure(db, grant, at) if delegate else None
+            if not failure:
+                self._change(db, run, "LAUNCHING", evidence={"process": owner}, at=at)
+                return scope
+            self._change(db, run, "CANCELLED", reason="grant_inactive_before_launch",
+                         evidence={"refusal": str(failure)})
+        raise failure
 
     @staticmethod
     def _require_snapshot_head(run, scope, cwd):
@@ -454,6 +465,7 @@ class RunManager:
         from . import team_plan
 
         with self._launch_transaction(run_id) as (db, run, current, now):
+            self.ledger._cancel_inactive_teams(db, now)
             expected = dict(grant_id=grant["grant_id"], repo_root=grant["repo_root"], template="delegate-implement",
                             workspace_kind="disposable_worktree", workspace_path=path_identity(workspace),
                             task_sha256=sha256(task).hexdigest(), dispatch_consumed=1,
@@ -585,6 +597,46 @@ class RunManager:
                          evidence=evidence)
             return process
 
+    @staticmethod
+    def _write_failure(db, grant, now):
+        # A reservation already spent the debit. Do not demand a second one.
+        derived = (grant["approval_evidence"] or "").startswith("derived:")
+        if derived != bool(_team_kind(json.loads(grant["dispatch_scope_json"] or "{}"))):
+            raise LedgerError(20, "團隊授權來源與卡片不符，無法放行")
+        if derived:
+            from .team_plan import launch_failure
+            return launch_failure(db, grant, now)
+        if grant["status"] != "ACTIVE" or grant["superseded_by"] or grant["expires_at"] <= now:
+            return LedgerError(12, "寫入授權已關閉、被取代或到期，未放行 Worker")
+
+    def team_write_expiry(self, run_id):
+        with closing(connect(self.database)) as db:
+            row = db.execute("""SELECT expires_at FROM grants JOIN runs USING(grant_id)
+                                WHERE run_id=? AND approval_evidence GLOB 'derived:*'""", (run_id,)).fetchone()
+        return datetime.fromisoformat(row[0]) if row else None
+
+    def write_remaining(self, deadline, clock, expiry):
+        remaining = deadline - clock()
+        if expiry is not None:
+            remaining = min(remaining, (expiry - self.ledger.clock()).total_seconds())
+        return remaining
+
+    @contextmanager
+    def write_guard(self, run_id):
+        """Only a committed refusal propagated through successful process cleanup can refund."""
+        try:
+            yield
+        except WriteReleaseDenied:
+            with transaction(self.database) as db:
+                run = self._run(db, run_id)
+                detail = self._last_event_detail(db, run, "RUNNING")
+                if (run["state"] != "RUNNING" or detail.get("write_launch", {}).get("stage") != "denied"
+                        or self._last_process(db, run, "RUNNING")[0] != "gone"):
+                    raise LedgerError(21, "無法確認未放行的啟動器已結束，請保留 Run 檢查")
+                self._change(db, run, "CANCELLED", reason="write_release_denied",
+                             evidence=detail | {"tree_empty": True})
+            raise
+
     def mark_write_releasing(self, run_id, process):
         with transaction(self.database) as db:
             run = self._run(db, run_id)
@@ -593,8 +645,16 @@ class RunManager:
             if (run["state"] != "RUNNING" or launch.get("stage") != "waiting"
                     or detail.get("process") != process):
                 raise LedgerError(20, "Release requires the recorded waiting launcher")
-            event(db, run_id, timestamp(self.ledger.clock()), "RUNNING", "RUNNING",
-                  dict(process=process, write_launch=launch | {"stage": "release_pending"}), actor="adapter")
+            grant = db.execute("SELECT * FROM grants WHERE grant_id=?", (run["grant_id"],)).fetchone()
+            now = timestamp(self.ledger.clock())
+            failure = self._write_failure(db, grant, now)
+            stage = "denied" if failure else "release_pending"
+            record = dict(process=process, write_launch=launch | {"stage": stage})
+            if failure:
+                record["refusal"] = str(failure)
+            event(db, run_id, now, "RUNNING", "RUNNING", record, actor="adapter")
+        if failure:
+            raise WriteReleaseDenied(failure.code, str(failure))
 
     def _process(self, pid):
         if type(pid) is not int or not 0 < pid <= 0xFFFFFFFF:
@@ -763,7 +823,7 @@ class RunManager:
             raise LedgerError(20, "啟動程序仍存在或無法確認已結束，不能標記失敗")
         launch = self._write_launch_detail(db, run, process)
         stage, containment = launch.get("stage"), launch.get("containment")
-        if stage == "waiting" and containment in {"windows-job", "linux-subreaper"}:
+        if stage in {"waiting", "denied"} and containment in {"windows-job", "linux-subreaper"}:
             return {"process": process, "write_launch": launch}
         if stage == "release_pending":
             if containment == "windows-job":

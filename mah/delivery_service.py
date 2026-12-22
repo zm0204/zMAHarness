@@ -241,7 +241,7 @@ def _only_line_endings_differ(root, candidate, actual_files, sealed_files):
     return True
 
 
-def _verify_document(data):
+def _verify_document(data, *, executed=False):
     hashes = ('task_sha256', 'result_sha256', 'delivery_receipt_sha256', 'reviewed_patch_sha256',
               'apply_base_source_sha256', 'applied_manifest_sha256', 'applied_modes_sha256')
     _require(all(valid_id(ID, data.get(key)) for key in ('run_id', 'delivery_id', 'check_id'))
@@ -250,6 +250,7 @@ def _verify_document(data):
              and isinstance(data.get('acceptance_root'), str) and bool(data['acceptance_root'].strip())
              and isinstance(data.get('difference_reason', ''), str)
              and isinstance(data.get('tests'), list), '驗收證據缺少必要欄位或欄位格式錯誤')
+    stopped = False
     for test in data['tests']:
         _require(isinstance(test, dict)
                  and isinstance(test.get('test_id'), str) and bool(test['test_id'].strip())
@@ -261,8 +262,16 @@ def _verify_document(data):
                          for key in ('environment_policy_sha256', 'stdout_sha256', 'stderr_sha256'))
                  and ((type(test.get('exit_code')) is int and 'execution_error' not in test)
                       or ('exit_code' in test and test['exit_code'] is None
-                          and test.get('execution_error') in ('timed_out', 'error'))),
+                          and (test.get('execution_error') in ('timed_out', 'error')
+                               or (stopped and test.get('execution_error') == 'not_run')))),
                  '測試證據缺少必要欄位或欄位格式錯誤')
+        if stopped:
+            _require(test.get('execution_error') == 'not_run', '驗收副本變動後不得繼續測試')
+        if executed and test.get('changed_files'):
+            _require(not data['confirmed'] and isinstance(test['changed_files'], list)
+                     and all(isinstance(path, str) and path for path in test['changed_files']),
+                     '驗收副本變動紀錄不符')
+            stopped = True
 
 
 class DeliveryService:
@@ -593,7 +602,7 @@ class DeliveryService:
             data, evidence_hash = validator.decode_json(executed), sha256(executed).hexdigest()
             _require(isinstance(data, dict), '本輪驗收證據必須是 JSON 物件')
             evidence_file = self._external(run_id, evidence_file)
-        _verify_document(data)
+        _verify_document(data, executed=executed is not None)
         view, sealed, receipt = self._observe(delivery_id)
         expected = dict(run_id=run_id, delivery_id=delivery_id, task_sha256=receipt['task_sha256'],
             result_sha256=receipt['result_sha256'], delivery_receipt_sha256=sealed.receipt_sha256,
@@ -625,7 +634,7 @@ class DeliveryService:
                 log = self._external(run_id, test[stream + '_path'])
                 _require(sha256(validator.read_file(log, 8 * artifact.MIB, '測試 log')).hexdigest()
                          == test[stream + '_sha256'], '測試 log 雜湊不符')
-        if not data['confirmed'] or any(t['exit_code'] != 0 for t in tests):
+        if not data['confirmed'] or any(t['exit_code'] != 0 or t.get('changed_files') for t in tests):
             if executed is not None:
                 # Preserve the failed execution even if an older pass replaced its working file.
                 archive = self.manager.root / run_id / 'verification' / evidence_hash

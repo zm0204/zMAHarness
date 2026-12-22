@@ -198,7 +198,10 @@ class TeamDeliveryTests(unittest.TestCase):
         with patch.object(joint_service, "_run_tests", wraps=joint_service._run_tests) as execute:
             self.assertEqual(self.accept(), self.accept())
             execute.assert_called_once()
-            root, plan, _ = execute.call_args.args
+            root, plan, _, manifest, modes = execute.call_args.args
+            candidate = team_stage.verify_team_candidate(self.sealed)["candidate"]
+            self.assertEqual(dw._digest(manifest), candidate["manifest_sha256"])
+            self.assertEqual(modes, candidate["modes"])
             self.assertNotIn(root, (self.f.repo, self.sealed.path / "candidate"))
             card = json.loads(self.f.ledger.get_card(self.case.proposal["card_id"])["content_json"])
             self.assertEqual(plan, card["delivery_scope"]["joint_task"]["integration_acceptance_plan"])
@@ -409,11 +412,11 @@ class TeamDeliveryTests(unittest.TestCase):
         passed = json.loads(path.read_bytes())["evidence"]
         execute, verify = joint_service._run_tests, DeliveryService.verify
 
-        def corrupt_fresh_copy(root, plan, logs):
+        def corrupt_fresh_copy(root, plan, logs, *candidate):
             self.assertNotEqual(str(root), passed["acceptance_root"])
             self.assertEqual((root / "ui.py").read_bytes(), flow.CHANGES["ui.py"].encode())
             (root / "ui.py").write_bytes(b"unexpected data")
-            return execute(root, plan, logs)
+            return execute(root, plan, logs, *candidate)
 
         def substitute(service, run_id, evidence, **kwargs):
             evidence.write_bytes(dw.canonical(passed))

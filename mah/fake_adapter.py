@@ -106,20 +106,26 @@ class FakeAdapter:
             summary='合成編輯完成', blocked_reason=None, open_questions=[],
             template_payload=dict(changed_files=[], commands_run=[]))
         owner = {}
+        launcher = None
+
         def observe(process):
+            nonlocal launcher
             state, identity = probe_process(process.pid)
             if state != 'alive' or identity is None:
                 raise LedgerError(20, '無法辨識 fixture launcher')
             owner.update(pid=process.pid, creation_identity=identity)
-            manager.mark_running(run_id, pid=process.pid)
-        with TemporaryDirectory(prefix='delivery-worker-') as temporary:
+            containment = 'windows-job' if os.name == 'nt' else 'linux-subreaper'
+            launcher = manager.mark_running(run_id, pid=process.pid, write_containment=containment)
+
+        with manager.write_guard(run_id), TemporaryDirectory(prefix='delivery-worker-') as temporary:
             folder = Path(temporary).resolve()
             request, output = folder / 'request.json', folder / 'result.json'
             request.write_bytes(dw.canonical(dict(workspace=str(snapshot.workspace), result=result)))
             try:
                 runner._invoke([sys.executable, '-I', '-B', str(worker), edit_plan], request, output,
                                folder, monotonic() + scope['timeout_seconds'], observe_process=observe,
-                               working_directory=snapshot.workspace)
+                               working_directory=snapshot.workspace,
+                               before_release=lambda: manager.mark_write_releasing(run_id, launcher))
                 exit_code = 0
             except validator.ProtocolError as exc:
                 if 'exited nonzero' not in str(exc):

@@ -30,8 +30,8 @@ from ..executable_path import refuse_inside_roots
 from ..ledger import (AGY_OUTPUT_CONFLICT, READ_ONLY_TEMPLATES, TARGET_ID, TEMPLATE_TIMEOUTS, _team_kind,
                       EXECUTION_TERMINAL_STATES as TERMINAL_STATES,
                       LedgerError, event, path_identity, require_bound_workspace, timestamp, valid_id)
-from ..run_manager import (_bytes, _definite_spawn_error, _publish, _publish_round_posts, _read, _result_document,
-                           _write_tree_is_empty, record_observation)
+from ..run_manager import (WriteReleaseDenied, _bytes, _definite_spawn_error, _publish, _publish_round_posts,
+                           _read, _result_document, _write_tree_is_empty, record_observation)
 from ..verifier import Verifier, _template_valid, requirements_for
 from .cli_common import (CAPTURE_STATES, InvocationPlan, _bundle_workspace_snapshot, _count, _invocation_snapshot,
                          _json, _require_bundle_directory, _response_agrees, _response_schema)
@@ -456,7 +456,8 @@ class CliWorkerAdapter:
             termination = None
             try:
                 require_bound_workspace(cwd, launch_scope)
-                owner, exit_code, termination = self._run_write(plan, audit, Path(temporary))
+                with manager.write_guard(run_id):
+                    owner, exit_code, termination = self._run_write(plan, audit, Path(temporary))
                 if termination == "not_started":
                     return service.result(run_id) | audit.counts()
                 failure = audit.failure
@@ -484,6 +485,8 @@ class CliWorkerAdapter:
                                 failure = "delivery_collection_failed"
                 raw = dw.canonical(result) if result is not None and failure is None else None
                 self._seal_write(plan, owner, exit_code, termination, failure, raw, audit)
+            except WriteReleaseDenied:
+                raise
             except (OSError, ValueError, subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
                 if termination in {"interrupted", "timeout"}:
                     manager.record_write_exit(run_id, exit_code, termination, None)
@@ -543,6 +546,7 @@ class CliWorkerAdapter:
                     assigned = True
                 identity = self.manager.mark_running(plan.run_id, pid=process.pid,
                     write_containment="windows-job" if assigned else "linux-subreaper")
+                expiry = self.manager.team_write_expiry(plan.run_id)
                 if self._clock() < deadline:
                     self.manager.mark_write_releasing(plan.run_id, identity)
                     release_pending = True
@@ -552,11 +556,11 @@ class CliWorkerAdapter:
                     termination = "timeout"
                 while release_pending:
                     self._audit_write_output(audit, reader, err_path)
-                    if audit.failure or process.poll() is not None:
-                        break
-                    remaining = deadline - self._clock()
+                    remaining = self.manager.write_remaining(deadline, self._clock, expiry)
                     if remaining <= 0:
                         termination = "timeout"
+                        break
+                    if audit.failure or process.poll() is not None:
                         break
                     sleep(min(0.02, remaining))
             except KeyboardInterrupt:

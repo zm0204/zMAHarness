@@ -26,7 +26,7 @@ from . import candidate_review, collaboration, delegate_workspace as dw, joint_c
 from .atomic_io import atomic_write
 from .delegate_card import delegate_card_text
 from .delegate_prepare import check_t5_cooldown, check_write_version, claude_write_adapter
-from .delivery_artifact import DeliveryLimits, _authorization as artifact_authorization
+from .delivery_artifact import DeliveryLimits, _modes, _authorization as artifact_authorization
 from .delivery_ledger import bind_joint_verification, joint_expiry
 from .delivery_service import DeliveryService, digest as service_digest, snapshot_scope
 from .joint_integration_recovery import pending_proposal
@@ -274,18 +274,49 @@ def _clean_env():
     return {k: os.environ[k] for k in ("SystemRoot", "PATH") if k in os.environ}
 
 
-def _run_tests(root, plan, logs):
+def _candidate_changes(root, manifest, modes):
+    expected = manifest["files"]
+    try:
+        files = dw.inventory(root, allow_empty=True, check_streams=True)["files"]
+        actual = _modes(root, files, modes)
+    except (OSError, ValueError) as exc:
+        # Invalid paths, links and unreadable files must also stop the plan.
+        return [f"無法核對驗收副本 ({exc})"]
+    return sorted(p for p in expected.keys() | files.keys()
+                  if expected.get(p) != files.get(p) or modes.get(p) != actual.get(p))
+
+
+def _run_tests(root, plan, logs, manifest, modes, remaining=None):
     results = []
+    stopped = False
     for test in plan:
-        cwd = root if test["cwd_relative"] == "." else root / test["cwd_relative"]
-        try:
-            done = subprocess.run(test["argv"], cwd=cwd, env=_clean_env(), capture_output=True,
-                                  timeout=TEST_TIMEOUT_SECONDS, check=False)
-            code, out, err, status = done.returncode, done.stdout, done.stderr, None
-        except subprocess.TimeoutExpired as exc:
-            code, out, err, status = None, exc.stdout or b"", exc.stderr or b"", "timed_out"
-        except OSError as exc:
-            code, out, err, status = None, b"", str(exc).encode("utf-8"), "error"
+        changes = []
+        code, out, err, status = None, b"", b"", "not_run"
+        if not stopped:
+            changes = _candidate_changes(root, manifest, modes)
+            if changes:
+                status = "error"
+            else:
+                cwd = root if test["cwd_relative"] == "." else root / test["cwd_relative"]
+                try:
+                    timeout = TEST_TIMEOUT_SECONDS
+                    if remaining is not None:
+                        timeout = min(timeout, remaining())
+                        if timeout <= 0:
+                            raise LedgerError(12, "整合預跑剩餘時間不足（insufficient_time）")
+                    done = subprocess.run(test["argv"], cwd=cwd, env=_clean_env(), capture_output=True,
+                                          timeout=timeout, check=False)
+                    code, out, err = done.returncode, done.stdout, done.stderr
+                    status = "passed" if code == 0 else "failed"
+                except subprocess.TimeoutExpired as exc:
+                    out, err, status = exc.stdout or b"", exc.stderr or b"", "timed_out"
+                except OSError as exc:
+                    err, status = str(exc).encode("utf-8"), "error"
+                changes = _candidate_changes(root, manifest, modes)
+            if changes:
+                stopped = True
+                if status == "passed":
+                    status = "failed"
         out_log, err_log = logs / f"{test['test_id']}.stdout", logs / f"{test['test_id']}.stderr"
         out_log.write_bytes(out)
         err_log.write_bytes(err)
@@ -295,7 +326,8 @@ def _run_tests(root, plan, logs):
             "stderr_sha256": sha256(err).hexdigest(),
             "stdout_path": str(out_log),
             "stderr_path": str(err_log),
-            "status": status or ("passed" if code == 0 else "failed"),
+            "status": status,
+            **({"changed_files": changes} if changes else {}),
         })
     return results
 
@@ -321,7 +353,9 @@ def _verify(manager, storage, task_id, run_id, *, task_sha256, plan, renew_joint
     copy, logs = work / "copy", work / "logs"
     logs.mkdir(parents=True)
     shutil.copytree(sealed.path / "candidate", copy)
-    tests = _run_tests(copy, plan, logs)
+    manifest = candidate_review._document(sealed.path, "candidate.manifest.json")
+    _require(dw._digest(manifest) == receipt["candidate_manifest_sha256"], "候選清單已變動", 20)
+    tests = _run_tests(copy, plan, logs, manifest, receipt["candidate_modes"])
     evidence = work / "evidence.json"
     executed = dw.canonical({
         "run_id": run_id,
@@ -334,17 +368,23 @@ def _verify(manager, storage, task_id, run_id, *, task_sha256, plan, renew_joint
         "apply_base_source_sha256": receipt["source_manifest_sha256"],
         "applied_manifest_sha256": receipt["candidate_manifest_sha256"],
         "applied_modes_sha256": receipt["candidate_modes_sha256"],
-        "confirmed": True,
+        "confirmed": not any(t.get("changed_files") for t in tests),
         "acceptance_root": str(copy),
         "tests": [{k: v for k, v in t.items() if k != "status"}
-                  | ({"execution_error": t["status"]} if t["exit_code"] is None else {}) for t in tests],
+                  | ({"execution_error": t["status"]} if t["exit_code"] is None else {})
+                  | ({"status": "failed"} if t.get("changed_files") else {}) for t in tests],
     })
     evidence.write_bytes(executed)
     with bind_joint_verification(run_id, executed):
         service.verify(run_id, evidence, renew_joint=renew_joint, executed=executed)
     # Project exactly the submitted records, including timeouts and launch errors.
-    return [dict(t, status=t.get("execution_error", "passed" if t["exit_code"] == 0 else "failed"))
-            for t in json.loads(executed)["tests"]]
+    return [dict(t, status=_test_status(t)) for t in json.loads(executed)["tests"]]
+
+
+def _test_status(test):
+    if test.get("changed_files"):
+        return "failed"
+    return test.get("execution_error", "passed" if test["exit_code"] == 0 else "failed")
 
 
 def accept_worker(manager, storage, task_id):
@@ -571,7 +611,9 @@ def _review(joint):
 
 
 def _test_results(tests):
-    return [{k: t[k] for k in ("test_id", "status", "exit_code", "stdout_sha256", "stderr_sha256")} for t in tests]
+    keys = ("test_id", "status", "exit_code", "stdout_sha256", "stderr_sha256")
+    return [{k: t[k] for k in keys} | ({"changed_files": t["changed_files"]} if t.get("changed_files") else {})
+            for t in tests]
 
 
 def _verified_results(service, run_id, view):
