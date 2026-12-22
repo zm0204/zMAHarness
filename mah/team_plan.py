@@ -254,13 +254,13 @@ def _origin_fields(parent):
                 joint_grant_id=parent["grant_id"])
 
 
-def require_origin(db, grant):
+def require_origin(db, grant, *, completed_integration=False):
     """An inherited approval is valid only for this exact, single-use child."""
     scope, card = _approved_scope(db, grant)
     joint = scope.get("delivery_scope", {}).get("joint_task") or {}
     parent = _parent(db, joint.get("joint_grant_id"))
     inactive = _inactive(parent)
-    if inactive:
+    if inactive and not (completed_integration and inactive == "expired" and joint.get("kind") == "integration"):
         raise LedgerError(12, REASONS[inactive])
     _require(joint.get("kind") in ("round", "integration")
              and all(joint.get(k) == v for k, v in _origin_fields(parent).items())
@@ -302,7 +302,7 @@ def _failed(db, run):
             or (run["state"] == "SUCCEEDED" and not verified))
 
 
-def _project(db, parent, now, *, verifying=None):
+def _project(db, parent, now, *, verifying=None, completed_integration=False):
     """Read all charged Runs, omitting only the Run currently being verified."""
     team = parent["team"]
     workers = {w["participant"]: dict(used=0, latest=None, pending=False, confirmation=None)
@@ -353,7 +353,10 @@ def _project(db, parent, now, *, verifying=None):
         elif row["state"] != "FAILED" and not failure:
             state["pending"] = True
 
-    stop = _inactive(parent, now) or ("failed" if failed else None)
+    inactive = _inactive(parent, now)
+    if completed_integration and inactive == "expired" and parent["status"] in ("ACTIVE", "EXPIRED"):
+        inactive = None
+    stop = inactive or ("failed" if failed else None)
     block = stop or ("integration_reserved" if integration else None)
     if not block and not verifying and db.execute(BUSY_QUERY + " LIMIT 1", EXECUTION_TERMINAL_STATES).fetchone():
         block = "busy"
@@ -527,10 +530,11 @@ def _different_field(actual, expected):
     return "額外欄位"
 
 
-def _check_card(db, parent, card, now, *, verifying=None, receipt=None, discussion_data=None):
+def _check_card(db, parent, card, now, *, verifying=None, receipt=None, discussion_data=None,
+                completed_integration=False):
     scope = card["delivery_scope"]
     snapshot = _binding(scope)
-    status = _project(db, parent, now, verifying=verifying)
+    status = _project(db, parent, now, verifying=verifying, completed_integration=completed_integration)
     workspace = {k: card[k] for k in ("workspace_path", "workspace_identity")}
     expected, task = _expected(parent, status, card["card_id"], snapshot, workspace, scope["joint_task"],
                                discussion_data=discussion_data, issued_sha=card["task_sha256"] if receipt is None else None)
@@ -619,17 +623,26 @@ def check_reservation(db, grant, now, run_id, workspace_kind, adapter, model, ef
     _check_card(db, parent, card, now)
 
 
-def verify_run(db, run, sealed, now):
+def verify_run(db, run, sealed, now, *, completed_integration=False):
     grant = db.execute("SELECT * FROM grants WHERE grant_id=?", (run["grant_id"],)).fetchone()
-    parent, card = require_origin(db, grant)
+    parent, card = require_origin(db, grant, completed_integration=completed_integration)
     scope = card["delivery_scope"]
+    if completed_integration:
+        # Expiration can only be ignored for the same already verified integration.
+        first = db.execute("""SELECT e.ts FROM deliveries d JOIN delivery_events e USING(delivery_id)
+                              WHERE d.run_id=? AND d.receipt_sha256=? AND e.kind='verified'
+                              ORDER BY e.seq LIMIT 1""", (run["run_id"], sealed["receipt_sha256"])).fetchone()
+        _require(scope["joint_task"]["kind"] == "integration" and first and first[0] < parent["expires_at"]
+                 and parent["status"] in ("ACTIVE", "EXPIRED") and not parent["superseded_by"],
+                 "只有原團隊授權期限內已通過驗收的整合交付可繼續", 12)
     _require(sealed["source_manifest_sha256"] == parent["team"]["baseline"]
              and sealed["policy_sha256"] == dw._digest(scope["policy"])
              and sealed["modules"] == scope["policy"]["modules"]
              and sealed["permission_profile_sha256"] == dw._digest(scope["profile"]),
              "交付基準、檢查政策或權限設定與團隊卡不符，請檢查封存收據")
     _require(grant["status"] == "EXHAUSTED" and grant["used_dispatches"] == 1 and not grant["superseded_by"]
-             and run["dispatch_consumed"] and run["state"] == "DELIVERED" and run["template"] == DELEGATE_TEMPLATE
+             and run["dispatch_consumed"] and run["state"] == ("SUCCEEDED" if completed_integration else "DELIVERED")
+             and run["template"] == DELEGATE_TEMPLATE
              and run["workspace_kind"] == "disposable_worktree" and run["repo_root"] == parent["repo_root"]
              and run["workspace_path"] == card["workspace_path"] and run["task_sha256"] == card["task_sha256"]
              and run["cli_version"] == card["delivery_scope"].get("cli_version")
@@ -637,4 +650,5 @@ def verify_run(db, run, sealed, now):
              and card["allowed_targets"] == [dict(adapter=run["adapter"], model=run["model_requested"],
                                                   effort_max=run["effort_requested"])],
              "Run 與團隊衍生授權不符，請檢查該次派工與交付紀錄")
-    _check_card(db, parent, card, now, verifying=run["run_id"])
+    _check_card(db, parent, card, now, verifying=run["run_id"], completed_integration=completed_integration)
+    return parent, card

@@ -1,8 +1,9 @@
 """C4 append-only delivery Ledger. No CLI, Adapter, scanner or process launcher.
 
 The controller supplies archived C3 receipts, not Worker JSON. C2 seal rehashes,
-selected source/HEAD/index observations, and all filesystem/Git work happen before
-BEGIN IMMEDIATE; only SQL/CAS runs inside. C5 handles failed observations by
+selected source/HEAD/index observations, and filesystem/Git work normally happen before
+BEGIN IMMEDIATE. Team consent also rechecks the pinned archives and source under the
+writer lock. C5 handles failed observations by
 appending invalidated (which atomically fails a DELIVERED Run).
 """
 from contextlib import closing, contextmanager
@@ -31,7 +32,7 @@ RESTART = {'previous_check_id', 'interrupted_launch_sha256'}
 DECISION_APPLY = {'expires_at'}
 DECISION_REPORT = {'report_sha256', 'acceptance_sha256'}
 JOINT_ONLY = '共同開發交付請改用 mah joint apply 或 mah joint reject'
-TEAM_ONLY = '團隊輪次與整合尚未開放作者決定，請保留交付，等待團隊採納流程'
+TEAM_ONLY = '團隊 Run 只能透過團隊授權驗收及決定整合交付'
 TERMINAL_EVIDENCE = 'interactive_terminal_confirmation'
 JOINT_ACCEPTANCE_MINUTES = 30
 _joint_execution = ContextVar('joint_execution', default=None)
@@ -130,7 +131,8 @@ def _decision_grant(db, run_id):
 
 
 def _manual_required(db, grant, joint):
-    _require(not joint or joint.get('version') != 2, TEAM_ONLY)
+    if joint and joint.get('version') == 2:
+        _require(joint.get('kind') == 'integration' and joint.get('integrated') is True, TEAM_ONLY)
     _require(joint and joint.get('integrated') is True, JOINT_ONLY)
     original = _original_joint_grant(db, joint)
     return any(g['approved_via'] != 'codex_prompt' for g in (original, grant))
@@ -459,9 +461,16 @@ class DeliveryLedger:
         with transaction(self.database) as db:
             history = _events(db, view['delivery_id'])
             latest = history[-1]
-            now = timestamp(self.ledger.clock())
             receipt = report['receipt']
             acceptance = receipt['acceptance']
+            _, joint = _decision_grant(db, view['run_id'])
+            team = joint and joint.get('version') == 2
+            if team:
+                from .team_delivery import require_team_report
+                require_team_report(db, self, view, report)
+            else:
+                _require(receipt.get('format') != 'team-report-v1', TEAM_ONLY)
+            now = timestamp(self.ledger.clock())
             _require(latest['seq'] == view['seq'] and latest['kind'] == 'verified'
                      and latest['payload']['verification_receipt_sha256'] == acceptance['verification_receipt_sha256']
                      and latest['payload']['verified_at'] == acceptance['verified_at']
@@ -471,6 +480,8 @@ class DeliveryLedger:
             pin = {key: receipt[key] for key in ('acceptance_sha256', 'subject_sha256', 'plan_sha256', 'gate_sha256')}
             pin.update(report_sha256=report['report_sha256'],
                        verification_receipt_sha256=latest['payload']['verification_receipt_sha256'])
+            if team:
+                pin['discussion_head'] = receipt['summary']['discussion']['head']
             if previous and previous['report_sha256'] == report['report_sha256']:
                 return
             event(db, view['run_id'], now, 'SUCCEEDED', 'JOINT_REPORTED', pin)
@@ -541,7 +552,7 @@ class DeliveryLedger:
             _require(row is not None, 'Delivery does not exist')
             sealed = self._seal(row)
         if kind not in {'invalidated', 'discarded'} and not (kind == 'decision' and payload['decision'] == 'reject'):
-            verify_delivery(sealed)  # no filesystem/Git/scanner work under the writer lock
+            verify_delivery(sealed)  # Team decisions additionally recheck the seal under the writer lock.
             if not (kind == 'decision' and payload['decision'] in {'accept', 'accept_and_apply'}):
                 self._source_binding(sealed)
         if kind == 'check_finished':
@@ -573,7 +584,13 @@ class DeliveryLedger:
                 _require(joint_confirmation.run_id == run['run_id'], '共同開發確認屬於另一項交付')
             now, seq = timestamp(self.ledger.clock()), expected_seq + 1
             try:
-                self._validate(db, run, history, view, kind, payload, now=now)
+                self._validate(db, run, history, view, kind, payload, now=now, consent=joint_confirmation)
+                if kind == 'decision' and joint_confirmation is not None:
+                    _, joint = _decision_grant(db, run['run_id'])
+                    if joint and joint.get('version') == 2:
+                        now = timestamp(self.ledger.clock())
+                        _require(view['verified_at'] <= now < joint_expiry(view['verified_at']),
+                                 '團隊驗收已過期，請重新驗收')
             except (TypeError, KeyError, AttributeError) as exc:
                 raise LedgerError(20, 'Malformed delivery evidence') from exc
             saved = self._insert(db, delivery_id, seq, operation_id, kind, actor, now, payload)
@@ -613,8 +630,7 @@ class DeliveryLedger:
                 event(db, run['run_id'], now, run['state'], 'ACCEPTED' if accepted else 'REJECTED', evidence, actor='user')
             return saved
 
-    @staticmethod
-    def _validate(db, run, history, view, kind, p, *, now=None):
+    def _validate(self, db, run, history, view, kind, p, *, now=None, consent=None):
         sealed = history[0]['payload']
         if kind in {'discarded', 'invalidated'} and p['reason'] == 'verification_failed':
             _, joint = _decision_grant(db, run['run_id'])
@@ -627,7 +643,9 @@ class DeliveryLedger:
         if kind == 'decision':
             _require(run['acceptance_status'] == 'PENDING', 'A decision is already final')
             grant, joint = _decision_grant(db, run['run_id'])
-            _require(not joint or joint.get('version') != 2, TEAM_ONLY)
+            if joint and joint.get('version') == 2:
+                from .team_delivery import require_team_decision
+                require_team_decision(db, self, run, p, consent)
             _require(p['decision_ref'] not in {run['grant_id'], grant['card_id'], sealed['card_sha256']},
                      'Card approval cannot be reused as a final decision')
             if p['decision'] in {'accept', 'accept_and_apply'}:
@@ -663,8 +681,11 @@ class DeliveryLedger:
             scope = json.loads(grant[0] or '{}').get('delivery_scope', {})
             joint = scope.get('joint_task', {})
             if joint.get('version') == 2:
-                # The first verification checks the complete team binding in _transition.
-                _require(not renewal, '團隊交付不支援單人重驗，請保留原驗收紀錄')
+                # First verification also checks the complete team binding in _transition.
+                _require(not renewal or joint.get('kind') == 'integration', TEAM_ONLY)
+                if joint.get('kind') == 'integration':
+                    from .team_delivery import require_team_verification
+                    require_team_verification(db, self, run, renewal)
             elif 'joint_card_id' in joint or 'joint_grant_id' in joint:
                 original = _original_joint_grant(db, joint)
                 # Check the original approval under the same writer lock as the new event.
