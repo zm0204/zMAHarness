@@ -7,7 +7,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import test_joint_service
-from mah import collaboration, delegate_workspace as dw, delivery_artifact, joint_service, team_plan
+from mah import collaboration, delegate_workspace as dw, delivery_artifact, joint_service, team_plan, team_service
 from mah.delivery_ledger import bind_joint_verification, joint_expiry
 from mah.delivery_service import DeliveryService
 from mah.ledger import DELEGATE_TEMPLATE, LedgerError, bound_scope, digest, dump
@@ -38,12 +38,15 @@ class TeamDeliveryTests(unittest.TestCase):
         )
         self.grant = self.ledger.approve(self.proposal["card_id"], self.proposal["card_sha256"], via="codex_prompt")
 
-    def snapshot(self, role):
+    def snapshot(self, role, *, inputs=None):
         writes = list(FILES.values()) if role == "integration" else [FILES[role]]
+        if inputs is None:
+            inputs = self.status()["workers"][role]["inputs"] if role in team_plan.WORKERS else []
         return dw.prepare_snapshot(
             self.f.repo, role + "-" + uuid4().hex, sorted(self.f.original.keys() - set(writes)),
             [{"path": path, "action": "modify"} for path in writes],
             worktree_root=self.f.root / "snapshots", runs_root=self.f.manager.root,
+            overlays=team_service._overlays(self.f.manager, inputs),
         )
 
     def status(self):

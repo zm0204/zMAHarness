@@ -44,6 +44,8 @@ class TeamPlanTests(unittest.TestCase):
         self.now = NOW
         self.ledger = GrantLedger(self.root / "ledger.db", clock=lambda: self.now)
         self.receipts = {}
+        self.accepted = {}
+        self.sources = {}
         self.controller = self.snapshot("controller")
         self.enterContext(patch.object(dw, "_load", side_effect=lambda s: (self.receipts[s.run_id], None, None)))
         self.enterContext(patch.object(dw, "check_snapshot", side_effect=lambda s: self.receipts[s.run_id]))
@@ -56,6 +58,10 @@ class TeamPlanTests(unittest.TestCase):
         writes = list(FILES.values()) if role == "integration" else [FILES[role]]
         self.receipts[run_id] = dict(read_scope=sorted((set(FILES.values()) | {"shared.txt"}) - set(writes)),
                                      write_scope=dict.fromkeys(writes, "modify"), source_manifest_sha256=BASELINE)
+        # Model the snapshot independently of the card and its projected inputs.
+        overlays = [self.accepted[p] for p in self.sources.get(role, ()) if p in self.accepted]
+        if overlays:
+            self.receipts[run_id]["overlay_sources"] = deepcopy(overlays)
         return binding
 
     def propose(self, **overrides):
@@ -70,6 +76,9 @@ class TeamPlanTests(unittest.TestCase):
         evidence = "interactive_terminal_confirmation" if via == "manual_cli" else None
         self.grant = self.ledger.approve(self.proposal["card_id"], self.proposal["card_sha256"],
                                          via=via, evidence=evidence)
+        self.accepted.clear()
+        self.sources = {w["participant"]: sorted([w["participant"], *w.get("depends", [])])
+                        for w in options.get("workers", WORKERS)}
 
     def status(self):
         return team.team_status(self.ledger, self.grant)
@@ -111,6 +120,9 @@ class TeamPlanTests(unittest.TestCase):
                 if state == "SUCCEEDED":
                     db.execute("INSERT INTO delivery_events VALUES (?,2,?,'verified','controller',?,'{}')",
                                (run_id, uuid4().hex, timestamp(self.now)))
+        if role in self.sources and state == "SUCCEEDED" and not blocked:
+            self.accepted[role] = dict(participant=role, round=self.status()["workers"][role]["used"],
+                                       run_id=run_id, receipt_sha256=digest(run_id))
         return run_id
 
     def test_invalid_roster_scopes_dependencies_rounds_and_limits_create_nothing(self):

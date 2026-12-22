@@ -21,6 +21,9 @@ def _candidate(db, state, task_id):
                           OR instr(content_json,?)>0)""",
                       (state["card_id"], task_id, state["card_id"],
                        '"joint_card_id":' + dump(state["card_id"]))).fetchall()
+    from .team_plan import unrelated_team_card
+
+    rows = [row for row in rows if not unrelated_team_card(row, state["card_id"])]
     if not rows:
         return None
     _require(len(rows) == 1)

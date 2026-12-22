@@ -654,6 +654,7 @@ def validate_decision(report, decision, *, user_decision_sha256, current, prior_
         _require(not r["blockers"], "報告有未通過的檢核，不能採納")
     if apply or team:
         _require(all(current[k] == r[k] for k in pins), "目前交付、計畫、閘門或驗收證據已變動")
+    if apply:
         _require(when < _time(r["acceptance"]["expires_at"]), "獨立驗收已過期")
     return dict(decision=decision["decision"], decision_sha256=user_decision_sha256,
                 task_id=decision["task_id"], report_sha256=decision["report_sha256"],

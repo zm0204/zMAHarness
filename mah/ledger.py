@@ -436,12 +436,31 @@ class GrantLedger:
         card_id, repo, task_key = data["card_id"], data["repo_root"], data["task_key"]
         if db.execute("SELECT 1 FROM cards WHERE card_id = ?", (card_id,)).fetchone():
             raise LedgerError(2, "Card ID already exists")
-        if not derived and not override and db.execute(
-            """SELECT count(*) FROM cards c WHERE repo_root = ? AND task_key = ?
-               AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.card_id=c.card_id
-                               AND g.approval_evidence GLOB 'derived:*')""", (repo, task_key),
-        ).fetchone()[0] >= 2:
-            raise LedgerError(2, "Task already has two proposals; --override-suggestion-limit is required")
+        # Task storage is shared across repositories. Only a new root claims a name.
+        joint = data.get("delivery_scope", {}).get("joint_task")
+        if isinstance(joint, dict) and joint.get("task_id") and (
+                _team_kind(data) == "team" or (joint.get("version") == 1 and not joint.get("integrated"))):
+            if joint["task_id"] != task_key:
+                raise LedgerError(2, "任務代號與卡片不符")
+            for row in db.execute("SELECT content_json FROM cards WHERE task_key=? COLLATE NOCASE", (task_key,)):
+                other = (json.loads(row[0]).get("delivery_scope") or {}).get("joint_task")
+                if (isinstance(other, dict) and other.get("task_id")
+                        and other.get("version") in (1, 2) and other["version"] != joint["version"]):
+                    raise LedgerError(10, "任務代號已由另一種共同開發任務使用，請改用新代號")
+        if not derived and not override:
+            proposals = db.execute(
+                """SELECT * FROM cards c WHERE repo_root = ? AND task_key = ?
+                   AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.card_id=c.card_id
+                                   AND g.approval_evidence GLOB 'derived:*')""", (repo, task_key),
+            )
+            if (isinstance(joint, dict) and joint.get("version") == 1 and joint.get("integrated") is True
+                    and joint.get("joint_card_id")):
+                from .team_plan import unrelated_team_card
+
+                # Legacy collisions must not consume the original task's second proposal.
+                proposals = (row for row in proposals if not unrelated_team_card(row, joint["joint_card_id"]))
+            if next(proposals, None) is not None and next(proposals, None) is not None:
+                raise LedgerError(2, "Task already has two proposals; --override-suggestion-limit is required")
         content = dump(data)
         content_hash = digest(content)
         db.execute(

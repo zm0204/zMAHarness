@@ -79,7 +79,8 @@ def _read_journal(db, task_id):
     if os.name == "nt":
         for row in db.execute("SELECT task_key, content_json FROM cards WHERE task_key=? COLLATE NOCASE "
                               "AND task_key<>?", (task_id, task_id)):
-            if (json.loads(row["content_json"]).get("delivery_scope") or {}).get("joint_task"):
+            joint = (json.loads(row["content_json"]).get("delivery_scope") or {}).get("joint_task")
+            if joint and joint.get("version") != 2:
                 if identifier(row["task_key"]):
                     raise HandoffError(f"Use the recorded task spelling: {row['task_key']}")
                 raise HandoffError("Check the original task spelling")
@@ -332,14 +333,21 @@ def _command(manager, storage, args, invoke):
     if action == "list":
         return _tasks(manager)
     tid = args.task_id
-    # Team cards have no single-worker service file or controller lease.
+    # Old ledgers may contain both kinds. Preserve the single Worker's original
+    # spelling, service binding and lease even when a team used the same name.
     with closing(connect_read_only(manager.database)) as db:
+        team_only = False
         for row in db.execute("SELECT content_json FROM cards WHERE task_key=?", (tid,)):
             joint = (json.loads(row["content_json"]).get("delivery_scope") or {}).get("joint_task")
+            if joint and joint.get("version") == 1 and not joint.get("integrated"):
+                team_only = False
+                break
             if joint and joint.get("version") == 2:
-                if action in ("status", "takeover"):
-                    return _team_marker(tid)
-                raise LedgerError(10, "團隊任務不能用單一 Worker 指令操作，請依團隊卡確認下一步")
+                team_only = True
+        if team_only:
+            if action in ("status", "takeover"):
+                return _team_marker(tid)
+            raise LedgerError(10, "團隊任務不能用單一 Worker 指令操作，請依團隊卡確認下一步")
     confirmation = getattr(args, "confirm_controller_sha256", None)
     if action == "handoff":
         return transfer(manager, storage, tid, controller=args.controller, to=args.to,

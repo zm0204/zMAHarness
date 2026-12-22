@@ -197,6 +197,23 @@ def validate_team(content, limits):
         raise LedgerError(10, "團隊卡格式不完整，請重新出卡") from exc
 
 
+def unrelated_team_card(row, original_id):
+    """Only a recognizable team card can be ignored during single-Worker recovery."""
+    if digest(row["content_json"]) != row["content_sha256"]:
+        return False
+    card = json.loads(row["content_json"])
+    joint = (card.get("delivery_scope") or {}).get("joint_task")
+    if not (isinstance(joint, dict) and joint.get("version") == 2 and dump(card) == row["content_json"]
+            and joint.get("task_id") == card.get("task_key") == row["task_key"]
+            and card.get("card_id") == row["card_id"] and card.get("repo_root") == row["repo_root"]
+            and joint.get("joint_card_id") != original_id):
+        return False
+    if joint.get("kind") == "team":
+        return "joint_card_id" not in joint and isinstance(joint.get("workers"), list)
+    return (joint.get("kind") in ("round", "integration") and valid_id(IDENTIFIER, joint.get("joint_card_id"))
+            and valid_id(SHA256, joint.get("joint_card_sha256")))
+
+
 def propose_team(ledger, *, controller, task_id, task, workers, integration_acceptance_plan,
                  shared=(), ttl_minutes=120, card_id=None, override_suggestion_limit=False,
                  max_task_bytes=collaboration._MAX_TASK_BYTES):
@@ -546,6 +563,10 @@ def _check_card(db, parent, card, now, *, verifying=None, receipt=None, discussi
                  and scope["read_scope"] == receipt["read_scope"] and scope["write_scope"] == receipt["write_scope"]
                  and workspace == workspace_binding(snapshot.workspace),
                  "快照的基準或讀寫範圍不符，請依團隊卡重新準備快照")
+        joint = scope["joint_task"]
+        sources = joint["inputs"] if joint["kind"] == "round" else []
+        _require(dump(receipt.get("overlay_sources", [])) == dump(sources),
+                 "輪次快照的疊加來源必須與 inputs 一致，整合快照不得疊加成果")
     if verifying is None:
         _require(not db.execute("SELECT 1 FROM runs WHERE run_id=?", (snapshot.run_id,)).fetchone(),
                  "快照 Run 已用過，請準備新的快照")
@@ -623,12 +644,23 @@ def check_reservation(db, grant, now, run_id, workspace_kind, adapter, model, ef
     _check_card(db, parent, card, now)
 
 
-def verify_run(db, run, sealed, now, *, completed_integration=False):
+def launch_failure(db, grant, now):
+    """Check a reserved child under the launch lock. Its own debit is already counted."""
+    parent = _parent(db, grant["approval_evidence"].removeprefix("derived:"))
+    reason = _project(db, parent, now)["stop_reason"] or _inactive(grant, now)
+    if reason:
+        return LedgerError(10 if reason == "failed" else 12, REASONS[reason])
+
+
+def verify_run(db, run, sealed, now, *, completed_integration=False, rejecting=False):
     grant = db.execute("SELECT * FROM grants WHERE grant_id=?", (run["grant_id"],)).fetchone()
-    parent, card = require_origin(db, grant, completed_integration=completed_integration)
+    allow_expired = completed_integration or rejecting
+    parent, card = require_origin(db, grant, completed_integration=allow_expired)
     scope = card["delivery_scope"]
+    if rejecting:
+        _require(scope["joint_task"]["kind"] == "integration", "只有團隊整合交付可由作者拒絕")
     if completed_integration:
-        # Expiration can only be ignored for the same already verified integration.
+        # A prior pass must still have occurred under the original approval.
         first = db.execute("""SELECT e.ts FROM deliveries d JOIN delivery_events e USING(delivery_id)
                               WHERE d.run_id=? AND d.receipt_sha256=? AND e.kind='verified'
                               ORDER BY e.seq LIMIT 1""", (run["run_id"], sealed["receipt_sha256"])).fetchone()
@@ -650,5 +682,5 @@ def verify_run(db, run, sealed, now, *, completed_integration=False):
              and card["allowed_targets"] == [dict(adapter=run["adapter"], model=run["model_requested"],
                                                   effort_max=run["effort_requested"])],
              "Run 與團隊衍生授權不符，請檢查該次派工與交付紀錄")
-    _check_card(db, parent, card, now, verifying=run["run_id"], completed_integration=completed_integration)
+    _check_card(db, parent, card, now, verifying=run["run_id"], completed_integration=allow_expired)
     return parent, card

@@ -348,3 +348,6 @@
 !/tests/v2/test_team_plan_tasks.py
 !/mah/team_delivery.py
 !/tests/v2/test_team_delivery.py
+!/tests/v2/test_team_round_guards.py
+!/tests/v2/test_team_decision_guards.py
+!/tests/v2/test_joint_task_ids.py
