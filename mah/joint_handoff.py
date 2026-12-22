@@ -9,6 +9,7 @@ from hashlib import sha256
 import json
 import os
 import sqlite3
+from time import monotonic, sleep
 
 from . import joint_checkpoint
 from .controller_handoff import ControllerLease, project_handoffs, validate_controller_lease
@@ -36,7 +37,7 @@ def add_commands(joint):
 
 
 @contextmanager
-def _writer(manager, task_id):
+def _writer(manager, task_id, *, wait=0):
     """Hold across validation AND service writes (which use their own SQLite connections)."""
     from . import delegate_workspace as dw
 
@@ -48,15 +49,23 @@ def _writer(manager, task_id):
     if os.path.lexists(path):
         dw._info(path)
     with path.open("a+b") as handle:
-        try:
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            raise LedgerError(30, "Joint task is busy. Inspect status before continuing") from exc
+        deadline = monotonic() + wait
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if not wait:
+                    raise LedgerError(30, "Joint task is busy. Inspect status before continuing") from exc
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise LedgerError(30, f"等候團隊任務鎖已達 {wait} 秒，其他操作尚未結束，請查詢狀態後接續") from exc
+                sleep(min(0.05, remaining))
         yield
 
 

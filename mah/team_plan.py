@@ -16,10 +16,10 @@ from .adapters.claude_print import CLAUDE_EFFORTS
 from .adapters.registry import refused_model_reason
 from .db import connect_read_only, transaction
 from .delivery_artifact import DeliveryLimits
-from .ledger import (BUSY_QUERY, DELEGATE_TEMPLATE, DESKTOP_APPROVAL_EVIDENCE, EFFORT_LEVELS,
-                     EXECUTION_TERMINAL_STATES, IDENTIFIER, RUN_ID, SHA256, TARGET_ID, TEMPLATE_TIMEOUTS,
+from .ledger import (DELEGATE_TEMPLATE, DESKTOP_APPROVAL_EVIDENCE, EFFORT_LEVELS,
+                     IDENTIFIER, RUN_ID, SHA256, TARGET_ID, TEMPLATE_TIMEOUTS,
                      LedgerError, _approved_scope, bound_scope, digest, dump, path_identity, timestamp,
-                     inactive_team_reservations, valid_id, workspace_binding)
+                     execution_busy, inactive_team_reservations, valid_id, workspace_binding)
 from .run_manager import check_write_task
 
 WORKERS = ("worker-1", "worker-2")
@@ -158,7 +158,14 @@ def _check_headroom(team):
                  "任務原文太長，扣除固定段落後須保留 8,192 位元組給指示和討論，請縮短原文", 16)
 
 
-def _team_card(card_id, repo, task_id, ttl, task, controller, shared, workers, baseline, plan, limits, max_task_bytes):
+def parallel_rounds(team):
+    return (team.get("parallel_rounds") is True
+            and tuple(w["participant"] for w in team["workers"]) == WORKERS
+            and all(w["depends"] == [] for w in team["workers"]))
+
+
+def _team_card(card_id, repo, task_id, ttl, task, controller, shared, workers, baseline, plan, limits,
+               max_task_bytes, *, legacy=False):
     _require(valid_id(IDENTIFIER, card_id) and valid_id(IDENTIFIER, task_id), "請使用有效的卡片與任務代號", 2)
     _require(type(ttl) is int and 1 <= ttl <= limits.ttl_minutes, "請依本機設定調整團隊卡有效分鐘數", 16)
     _require(type(max_task_bytes) is int and 0 < max_task_bytes <= collaboration._MAX_TASK_BYTES,
@@ -179,6 +186,8 @@ def _team_card(card_id, repo, task_id, ttl, task, controller, shared, workers, b
                                 write_scope=_paths(controller["write_scope"])),
                 workers=workers, integration_acceptance_plan=joint_service.normalize_plan(plan),
                 integration_timeout_seconds=joint_service.INTEGRATION_TIMEOUT_SECONDS)
+    if not legacy and not any(w["depends"] for w in workers):
+        team["parallel_rounds"] = True
     paths = _all_paths(team)
     _require(len(dw._paths(paths)) == len(paths), "寫入或共用範圍重疊，請將每個檔案只指派一次", 2)
     for worker in workers:
@@ -208,7 +217,8 @@ def validate_team(content, limits):
                 for test in team["integration_acceptance_plan"]]
         expected = _team_card(content["card_id"], content["repo_root"], content["task_key"], content["ttl_minutes"],
                               team["task"].encode(), team["controller"], team["shared"], team["workers"],
-                              team["baseline"], plan, limits, team["max_task_bytes"])
+                              team["baseline"], plan, limits, team["max_task_bytes"],
+                              legacy="parallel_rounds" not in team)
         _require(dump(expected) == dump(content), "團隊卡與核准範圍不符，請重新出卡")
     except LedgerError:
         raise
@@ -412,10 +422,6 @@ def _project(db, parent, now, *, verifying=None, completed_integration=False):
         inactive = None
     stop = inactive or ("failed" if failed else None)
     block = stop or ("integration_reserved" if integration else None)
-    if not block and not verifying:
-        busy = db.execute(BUSY_QUERY.replace("SELECT 1", "SELECT run_id"), EXECUTION_TERMINAL_STATES)
-        if any(row[0] not in inactive_runs for row in busy):
-            block = "busy"
     # With two Workers and no controller edges, every ancestor is a direct dependency.
     for spec in team["workers"]:
         role, deps = spec["participant"], spec["depends"]
@@ -430,6 +436,8 @@ def _project(db, parent, now, *, verifying=None, completed_integration=False):
             if dump(inputs) == dump(state["inputs"]):
                 state.update(stale=False, confirmation=confirmation)
         reason = block
+        if not reason and not verifying and execution_busy(db, parent=parent, role=role, ignore=inactive_runs):
+            reason = "busy"
         if not reason:
             if state["pending"]:
                 reason = "pending"
@@ -448,6 +456,8 @@ def _project(db, parent, now, *, verifying=None, completed_integration=False):
         state.update(can_dispatch=reason is None, reason=reason)
     stale = [p for p in WORKERS if workers[p]["stale"]]
     reason = block
+    if not reason and not verifying and execution_busy(db, ignore=inactive_runs):
+        reason = "busy"
     if not reason:
         if any(s["pending"] for s in workers.values()):
             reason = "pending"

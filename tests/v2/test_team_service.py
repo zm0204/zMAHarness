@@ -230,7 +230,8 @@ class TeamRoundTests(TeamCase):
             launched = self.call("dispatch", "--worker", role, "--round", 1, "--posts-file", fixture,
                                  "--edits-file", self.json_file({file: "ok"}))
             if role == "worker-1":
-                self.dispatch(1, "worker-2", {}, code=10)
+                self.dispatch(2, role, {}, code=10)
+                self.assertTrue(self.call("status")["workers"]["worker-2"]["can_dispatch"])
             result = self.call("accept-worker", "--run-id", launched["run_id"])
             self.assertTrue(result["received"])
             self.assertEqual(result["posts"]["status"], "needs_review")
