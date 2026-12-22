@@ -19,7 +19,7 @@ from .delivery_artifact import DeliveryLimits
 from .ledger import (BUSY_QUERY, DELEGATE_TEMPLATE, DESKTOP_APPROVAL_EVIDENCE, EFFORT_LEVELS,
                      EXECUTION_TERMINAL_STATES, IDENTIFIER, RUN_ID, SHA256, TARGET_ID, TEMPLATE_TIMEOUTS,
                      LedgerError, _approved_scope, bound_scope, digest, dump, path_identity, timestamp,
-                     valid_id, workspace_binding)
+                     inactive_team_reservations, valid_id, workspace_binding)
 from .run_manager import check_write_task
 
 WORKERS = ("worker-1", "worker-2")
@@ -38,7 +38,7 @@ REASONS = {
     "dependency_pending": "上游有未驗收的交付，請先完成上游驗收",
     "dependent_pending": "下游有未驗收的交付，請先驗收再更新其上游成果",
     "dependency_missing": "上游尚無已驗收成果，請先完成上游輪次",
-    "insufficient_time": "剩餘授權時間不足一輪，請重新提案並核准",
+    "insufficient_time": "剩餘授權時間不足以完成此步驟（insufficient_time），請重新提案並核准",
     "missing": "尚缺已驗收的成果，請先完成該位 Worker 的輪次與驗收",
     "stale": "下游成果已過時，請用最新上游成果再跑一輪或重新提案",
 }
@@ -319,6 +319,10 @@ def _failed(db, run):
             or (run["state"] == "SUCCEEDED" and not verified))
 
 
+def enough_time(expires_at, now, timeout):
+    return datetime.fromisoformat(expires_at) - datetime.fromisoformat(now) >= timedelta(seconds=timeout)
+
+
 def _project(db, parent, now, *, verifying=None, completed_integration=False):
     """Read all charged Runs, omitting only the Run currently being verified."""
     team = parent["team"]
@@ -326,6 +330,8 @@ def _project(db, parent, now, *, verifying=None, completed_integration=False):
                for w in team["workers"]}
     accepted_inputs, reviewed = {}, {}
     failed, integration = [], None
+    inactive_runs = inactive_team_reservations(db, now)
+    reserved = set()
     rows = db.execute("""
         SELECT r.*, d.delivery_id, d.receipt_sha256, c.content_json, c.content_sha256, g.approval_evidence
         FROM grants g JOIN cards c USING(card_id) JOIN runs r USING(grant_id)
@@ -341,6 +347,10 @@ def _project(db, parent, now, *, verifying=None, completed_integration=False):
             continue
         _require(linked and derived and digest(row["content_json"]) == row["content_sha256"],
                  "團隊紀錄不一致，請檢查原卡與 Run")
+        if row["run_id"] in inactive_runs:
+            continue
+        if row["state"] in ("RESERVED", "PREPARED"):
+            reserved.add(joint.get("participant", "integration"))
         failure = _failed(db, row)
         if failure:
             failed.append(row["run_id"])
@@ -375,9 +385,10 @@ def _project(db, parent, now, *, verifying=None, completed_integration=False):
         inactive = None
     stop = inactive or ("failed" if failed else None)
     block = stop or ("integration_reserved" if integration else None)
-    if not block and not verifying and db.execute(BUSY_QUERY + " LIMIT 1", EXECUTION_TERMINAL_STATES).fetchone():
-        block = "busy"
-    remaining = datetime.fromisoformat(parent["expires_at"]) - datetime.fromisoformat(now)
+    if not block and not verifying:
+        busy = db.execute(BUSY_QUERY.replace("SELECT 1", "SELECT run_id"), EXECUTION_TERMINAL_STATES)
+        if any(row[0] not in inactive_runs for row in busy):
+            block = "busy"
     # With two Workers and no controller edges, every ancestor is a direct dependency.
     for spec in team["workers"]:
         role, deps = spec["participant"], spec["depends"]
@@ -404,8 +415,9 @@ def _project(db, parent, now, *, verifying=None, completed_integration=False):
                 reason = "dependent_pending"
             elif any(not workers[p]["latest"] for p in deps):
                 reason = "dependency_missing"
-            elif not verifying and remaining < timedelta(seconds=spec["timeout_seconds"]):
-                reason = "insufficient_time"
+        if (not verifying and (not reason or (role in reserved and not stop))
+                and not enough_time(parent["expires_at"], now, spec["timeout_seconds"])):
+            reason = "insufficient_time"
         state.update(can_dispatch=reason is None, reason=reason)
     stale = [p for p in WORKERS if workers[p]["stale"]]
     reason = block
@@ -416,6 +428,9 @@ def _project(db, parent, now, *, verifying=None, completed_integration=False):
             reason = "stale"
         elif not all(s["latest"] for s in workers.values()):
             reason = "missing"
+    if (not verifying and (not reason or ("integration" in reserved and not stop))
+            and not enough_time(parent["expires_at"], now, team["integration_timeout_seconds"])):
+        reason = "insufficient_time"
     return dict(task_id=team["task_id"], expires_at=parent["expires_at"], workers=workers,
                 stopped=stop is not None, stop_reason=stop, failed_runs=failed, stale=stale,
                 integration_run_id=integration, can_integrate=reason is None, integration_reason=reason,
@@ -508,7 +523,7 @@ def _expected(parent, status, card_id, snapshot, workspace, request, *, discussi
         _require(discussion_data is None, "整合卡不能附加討論，請改由輪次卡提供", 2)
         reason = status["integration_reason"]
         if reason:
-            raise LedgerError(12 if reason in ("expired", "closed") else 10,
+            raise LedgerError(12 if reason in ("expired", "closed", "insufficient_time") else 10,
                               ("、".join(status["stale"]) + " " if reason == "stale" else "") + REASONS[reason])
         review, path = request.get("integrated_review_sha256"), request.get("integrated_review_path")
         _require(valid_id(SHA256, review) and isinstance(path, str) and Path(path).is_absolute(),
@@ -648,6 +663,10 @@ def launch_failure(db, grant, now):
     """Check a reserved child under the launch lock. Its own debit is already counted."""
     parent = _parent(db, grant["approval_evidence"].removeprefix("derived:"))
     reason = _project(db, parent, now)["stop_reason"] or _inactive(grant, now)
+    if not reason:
+        _, card = require_origin(db, grant)
+        if not enough_time(parent["expires_at"], now, card["timeout_seconds"]):
+            reason = "insufficient_time"
     if reason:
         return LedgerError(10 if reason == "failed" else 12, REASONS[reason])
 

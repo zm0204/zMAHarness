@@ -221,7 +221,7 @@ def _observed_job(scope, closed):
 
 
 def _invoke(argv, staged_request, output, folder, deadline, *, observe_process=None, working_directory=None,
-            observe_launcher=None):
+            observe_launcher=None, before_release=None):
     if sys.platform not in ("linux", "win32"):
         raise ProtocolError("checker runner requires Windows or Linux")
     windows = os.name == "nt"
@@ -269,6 +269,8 @@ def _invoke(argv, staged_request, output, folder, deadline, *, observe_process=N
                 raise ProtocolError("checker timed out")
             if observe_launcher is not None:
                 observe_launcher("releasing", process)
+            if before_release is not None:
+                before_release()
             process.stdin.write(b"1")
             if observe_launcher is not None:
                 observe_launcher("released", process)

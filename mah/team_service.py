@@ -10,6 +10,7 @@ from dataclasses import asdict
 from datetime import datetime
 import json
 from pathlib import Path
+from time import monotonic
 from uuid import uuid4
 
 from . import candidate_review, collaboration, delegate_workspace as dw, delivery_artifact, delivery_ledger
@@ -323,6 +324,10 @@ def _next(state, runs, discussion, team, flags, *, leased):
                 return step("mah team status" + flags, next="observe", message="等待原 Run，勿重派")
             return step("等待原 Run，勿重派。用 mah team status" + flags + " 查詢")
         if run["state"] in ("RESERVED", "PREPARED", "COLLECTING", "unreserved") and run["grant_status"] != "CLOSED":
+            reason = (state["integration_reason"] if run["kind"] == "integration"
+                      else state["workers"][run["participant"]]["reason"])
+            if run["state"] != "COLLECTING" and reason == "insufficient_time":
+                return step(team_plan.REASONS[reason])
             if run["kind"] == "integration":
                 return step("mah team integrate" + flags)
             if leased:
@@ -510,6 +515,8 @@ def _round_card(manager, parent, spec, state, number, instructions):
         _require(joint["instructions"] == _round_instructions(instructions), "這一輪的指示已凍結，請使用原指示重跑")
         if child["run"] and child["run"]["state"] not in ("RESERVED", "PREPARED"):
             return child, None
+        if state["reason"] == "insufficient_time":
+            raise LedgerError(12, team_plan.REASONS[state["reason"]])
         _require(child["grant_status"] == "ACTIVE", "這張輪次卡已失效，請核對團隊授權")
         _require(not waiting, "先用 mah team accept-worker 處理留言 " + "、".join(waiting))
         data = _restore_discussion(ledger, parent, joint)
@@ -539,6 +546,7 @@ def _round_card(manager, parent, spec, state, number, instructions):
 def dispatch(manager, task_id, controller_id, *, worker, number, instructions, edits, config, posts=None, lease=None):
     with team_handoff.DispatchLock(manager, task_id, controller_id, lease) as lock:
         parent = _parent(manager, task_id, controller_id, lease=lease, action="dispatch")
+        manager.ledger.clear_inactive_teams()
         state = _state(manager, parent)["workers"][worker]
         spec = next(w for w in parent["team"]["workers"] if w["participant"] == worker)
         if spec["adapter"] == "fake":
@@ -656,7 +664,10 @@ def _board_writer(manager, task_id):
 def integrate(manager, task_id, controller_id, *, lease=None, confirmation=None):
     with _writer(manager, task_id), _board_writer(manager, task_id):
         parent = _parent(manager, task_id, controller_id, lease=lease, action="integrate")
+        manager.ledger.clear_inactive_teams()
         state = _state(manager, parent)
+        if state["integration_reason"] == "insufficient_time":
+            raise LedgerError(12, team_plan.REASONS["insufficient_time"])
         discussion = _discussion_status(manager.ledger, parent)
         _require(not discussion["unprocessed"], "尚有留言未處理，請先執行 mah team accept-worker")
         _require(not discussion["needs_review"], "請檢查不合格留言並以 --close-reason 結案")
@@ -683,7 +694,9 @@ def _test_logs(manager, task_id, run_id, tests):
         if tests is None:
             tests = joint_service._test_results(joint_report.project_tests(evidence["tests"]))
             for item, recorded in zip(tests, evidence["tests"]):
-                item["status"] = recorded.get("execution_error", item["status"])
+                item["status"] = joint_service._test_status(recorded)
+                if recorded.get("changed_files"):
+                    item["changed_files"] = recorded["changed_files"]
         root = joint_service._root(_root(manager, task_id), task_id) / "acceptance"
         folder = Path(evidence["acceptance_root"]).parent / "logs"
         _require(folder.parent.parent == root, "失敗測試的紀錄位置不符", 20)
@@ -712,7 +725,7 @@ def accept(manager, task_id, controller_id, *, lease=None):
             current = progress(manager, task_id, controller_id)
         tests = _test_logs(manager, task_id, run_id, tests)
         if current["stage"] == "acceptance_failed":
-            failed = "、".join(t["test_id"] for t in tests if t["status"] != "passed")
+            failed = "、".join(_test_failure(t) for t in tests if t["status"] != "passed")
             current["error"] = f"獨立驗收未通過（{failed}），請查看各項測試的輸出"
         return current | dict(run_id=run_id, tests=tests)
 
@@ -1153,7 +1166,19 @@ def _controller_unchanged(controller, review):
             and modes == review["controller"]["modes"])
 
 
-def _preflight(sealed, review, plan, work):
+def _test_failure(test):
+    files = "、".join(test.get("changed_files", []))
+    return f"{test['test_id']} ({test['status']})" + (f" 受驗檔案變動 {files}" if files else "")
+
+
+def _preflight(sealed, review, plan, work, manager, parent):
+    timeout = parent["team"]["integration_timeout_seconds"]
+    expiry = datetime.fromisoformat(parent["expires_at"])
+    deadline = monotonic() + timeout
+
+    def remaining():
+        return manager.write_remaining(deadline, monotonic, expiry)
+
     logs = work / "logs"
     logs.mkdir(parents=True)
     manifest = candidate_review._document(sealed.path, "candidate.manifest.json")
@@ -1161,8 +1186,10 @@ def _preflight(sealed, review, plan, work):
         raise LedgerError(20, "候選清單已變動，請檢查封存")
     limits = dw._limits(candidate_review._document(sealed.path, "controller.snapshot.json")["limits"])
     delivery_artifact._copy(sealed.path / "candidate", work / "copy", manifest, review["candidate"]["modes"], limits)
-    tests = joint_service._run_tests(work / "copy", plan, logs)
-    failed = [t["test_id"] + " (" + t["status"] + ")" for t in tests if t["status"] != "passed"]
+    if not team_plan.enough_time(parent["expires_at"], timestamp(manager.ledger.clock()), timeout):
+        raise LedgerError(12, team_plan.REASONS["insufficient_time"])
+    tests = joint_service._run_tests(work / "copy", plan, logs, manifest, review["candidate"]["modes"], remaining)
+    failed = [_test_failure(t) for t in tests if t["status"] != "passed"]
     if failed:
         raise LedgerError(30, f"候選預跑未通過 {'、'.join(failed)}，請依 {logs} 修正後重試整合")
     team_stage.verify_team_candidate(sealed)
@@ -1245,7 +1272,11 @@ def _integrate(manager, parent, status):
         raise LedgerError(20, "離線整合只能寫入已封存的文字差異，請檢查檔案內容與權限")
     # Recheck even a recovered card before launch. A card pins the archive but
     # cannot by itself attest to a successful run of the frozen plan.
-    _preflight(sealed, review, team["integration_acceptance_plan"], root / "preflight" / uuid4().hex)
+    now = timestamp(manager.ledger.clock())
+    if not team_plan.enough_time(parent["expires_at"], now, team["integration_timeout_seconds"]):
+        raise LedgerError(12, team_plan.REASONS["insufficient_time"])
+    _preflight(sealed, review, team["integration_acceptance_plan"], root / "preflight" / uuid4().hex,
+               manager, parent)
     if not child:
         snapshot = dw.prepare_snapshot(
             controller.repo, "integrated-" + uuid4().hex, team["shared"],

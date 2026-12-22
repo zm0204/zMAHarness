@@ -21,8 +21,7 @@ class IntegrationTests(TeamCase):
         check = "from pathlib import Path; "
         if expected:
             check += f"assert Path('main.txt').read_bytes() == {expected!r}; "
-        # A preflight is allowed to modify its private copy only.
-        check += "Path('one.txt').write_bytes(b'from test')"
+        check += "assert Path('one.txt').read_bytes() == b'one\\n'"
         self.start(plan=[{"test_id": "combined", "argv": [sys.executable, "-I", "-B", "-c", check]}])
         (self.controller / "main.txt").write_bytes(b"first\n")
         self.round(1, "worker-1", {"one.txt": "one\n"})

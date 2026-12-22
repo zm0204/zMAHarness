@@ -16,6 +16,9 @@
 !/tests/v2/test_team_capture.py
 !/tests/v2/test_team_messages.py
 !/tests/v2/test_team_integration.py
+!/tests/v2/test_team_candidate_tests.py
+!/tests/v2/test_team_release.py
+!/tests/v2/test_team_reservations.py
 !/tests/v2/test_team_claude.py
 !/.gitignore
 !/.gitattributes

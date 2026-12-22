@@ -33,7 +33,8 @@ from .executable_path import refuse_inside_roots
 from .ledger import (DELEGATE_TEMPLATE, IDENTIFIER, RUN_ID, SHA256, LedgerError, _team_kind, bound_scope,
                      digest as ledger_digest, grant_failure, path_identity, timestamp, valid_id)
 from .model_detect import parse_cli_version
-from .run_manager import _publish, _publish_round_posts, _result_document, _write_tree_is_empty, check_write_task
+from .run_manager import (WriteReleaseDenied, _publish, _publish_round_posts, _result_document,
+                          _write_tree_is_empty, check_write_task)
 
 _MAX_TASK_BYTES = 32 * 1024
 _JOINT_PROFILE = "offline-joint-v1"
@@ -1492,7 +1493,7 @@ def _run_contained_offline_process(manager, *, run_id, workspace, worker_input, 
     release_pending = False
     assigned = False
     returncode = None
-    with TemporaryDirectory(prefix="offline-writer-", ignore_cleanup_errors=True) as temporary:
+    with manager.write_guard(run_id), TemporaryDirectory(prefix="offline-writer-", ignore_cleanup_errors=True) as temporary:
         temp_dir = Path(temporary)
         prompt_path = temp_dir / "input.json"
         prompt_path.write_bytes(worker_input)
@@ -1521,6 +1522,7 @@ def _run_contained_offline_process(manager, *, run_id, workspace, worker_input, 
                 containment = "windows-job" if assigned else "linux-subreaper"
                 owner = manager.mark_running(run_id, pid=process.pid, write_containment=containment)
                 deadline = _offline_clock() + wait_limit
+                expiry = manager.team_write_expiry(run_id)
                 if _offline_clock() < deadline:
                     manager.mark_write_releasing(run_id, owner)
                     release_pending = True
@@ -1529,11 +1531,11 @@ def _run_contained_offline_process(manager, *, run_id, workspace, worker_input, 
                 else:
                     termination = "timeout"
                 while release_pending:
-                    if process.poll() is not None:
-                        break
-                    remaining = deadline - _offline_clock()
+                    remaining = manager.write_remaining(deadline, _offline_clock, expiry)
                     if remaining <= 0:
                         termination = "timeout"
+                        break
+                    if process.poll() is not None:
                         break
                     sleep(min(0.02, remaining))
             finally:
@@ -1697,6 +1699,8 @@ def _run_offline_writer(manager, *, run_id, workspace, task_sha256, timeout_seco
         manager.record_exit(run_id, 0)
     except KeyboardInterrupt:
         manager.mark_write_submission_unknown(run_id)
+        raise
+    except WriteReleaseDenied:
         raise
     except LedgerError:
         manager.mark_write_submission_unknown(run_id)

@@ -322,6 +322,29 @@ def expire_grants(db, now):
     db.execute("UPDATE grants SET status = 'EXPIRED' WHERE status = 'ACTIVE' AND expires_at <= ?", (now,))
 
 
+def inactive_team_reservations(db, now):
+    """Only unclaimed team debits whose child or parent authorization ended."""
+    rows = db.execute("""
+        SELECT r.*, g.dispatch_scope_json, p.grant_id AS parent_id
+        FROM runs r JOIN grants g USING(grant_id)
+        JOIN grants p ON p.grant_id=substr(g.approval_evidence,9)
+        WHERE g.approval_evidence GLOB 'derived:*'
+          AND r.state IN ('RESERVED','PREPARED') AND r.dispatch_consumed=1
+          AND r.template='delegate-implement' AND r.launched_at IS NULL AND r.pid IS NULL
+          AND NOT EXISTS (SELECT 1 FROM run_events e WHERE e.run_id=r.run_id
+                          AND e.to_state NOT IN ('RESERVED','PREPARED'))
+          AND (g.status IN ('CLOSED','EXPIRED','SUPERSEDED') OR g.expires_at<=?
+               OR p.status IN ('CLOSED','EXPIRED','SUPERSEDED') OR p.expires_at<=?)
+        """, (now, now))
+    stale = {}
+    for run in rows:
+        scope = json.loads(run["dispatch_scope_json"] or "{}")
+        if (_team_kind(scope) in ("round", "integration")
+                and scope["delivery_scope"]["joint_task"]["joint_grant_id"] == run["parent_id"]):
+            stale[run["run_id"]] = run
+    return stale
+
+
 def event(db, run_id, now, previous, state, detail=None, *, actor="mah"):
     db.execute(
         """INSERT INTO run_events (run_id, ts, from_state, to_state, actor, detail_json)
@@ -604,6 +627,7 @@ class GrantLedger:
                  dump(content["allowed_templates"]), dump(content["allowed_targets"]), content["max_dispatches"],
                  dump(scope) if scope else None),
             )
+            self._cancel_inactive_teams(db, approved)
             db.execute("UPDATE cards SET status = 'APPROVED' WHERE card_id = ?", (card_id,))
         return grant_id
 
@@ -617,13 +641,23 @@ class GrantLedger:
             expire_grants(db, timestamp(self.clock()))
             return db.execute(GRANTS_WITH_CARD_HASH + " ORDER BY approved_at, grant_id").fetchall()
 
+    def _cancel_inactive_teams(self, db, now):
+        for run in inactive_team_reservations(db, now).values():
+            self._transition(db, run, "CANCELLED", reason="team_stopped_before_launch")
+
+    def clear_inactive_teams(self):
+        with transaction(self.database) as db:
+            self._cancel_inactive_teams(db, timestamp(self.clock()))
+
     def close(self, grant_id):
         with transaction(self.database) as db:
+            now = timestamp(self.clock())
             if not db.execute(
                 "UPDATE grants SET status = 'CLOSED' WHERE grant_id = ? AND status = 'ACTIVE' AND expires_at > ?",
-                (grant_id, timestamp(self.clock())),
+                (grant_id, now),
             ).rowcount:
                 raise LedgerError(12, "Grant is not active")
+            self._cancel_inactive_teams(db, now)
 
     def get_run(self, run_id):
         with closing(connect(self.database)) as db:
@@ -639,6 +673,7 @@ class GrantLedger:
         with transaction(self.database) as db:
             now = timestamp(self.clock())
             expire_grants(db, now)
+            self._cancel_inactive_teams(db, now)
             grant = db.execute("SELECT * FROM grants WHERE grant_id = ?", (grant_id,)).fetchone()
             failure = self._reservation_failure(db, grant, now, run_id, repo, template, adapter, model, effort)
             if failure is None:
@@ -704,7 +739,7 @@ class GrantLedger:
             self._transition(db, run, state, reason=reason)
 
     def _transition(self, db, run, state, *, reason=None, evidence=None, pid=None,
-                    conversation_id=None, exit_code=None, result_sha256=None):
+                    conversation_id=None, exit_code=None, result_sha256=None, at=None):
         expected = run["state"]
         if run['template'] == 'delegate-implement' and state == 'SUCCEEDED' and expected != 'DELIVERED':
             raise LedgerError(30, '實作交付必須先 DELIVERED 再驗收')
@@ -721,7 +756,18 @@ class GrantLedger:
         )
         delegate_launch_failure = (run["template"] == DELEGATE_TEMPLATE and state == "FAILED"
                                    and expected in {"LAUNCHING", "LAUNCHED", "RUNNING"})
-        if state not in TRANSITIONS.get(expected, ()) and not (replaying_output or delegate_launch_failure):
+        refused_write = (run["template"] == DELEGATE_TEMPLATE and expected == "RUNNING"
+                         and state == "CANCELLED" and reason == "write_release_denied"
+                         and (evidence or {}).get("tree_empty") is True
+                         and evidence.get("write_launch", {}).get("stage") == "denied"
+                         and evidence.get("process", {}).get("pid") == run["pid"])
+        if refused_write:
+            last = db.execute("SELECT to_state,detail_json FROM run_events WHERE run_id=? ORDER BY id DESC LIMIT 1",
+                              (run["run_id"],)).fetchone()
+            refused_write = (last and last[0] == "RUNNING"
+                             and json.loads(last[1] or "{}") | {"tree_empty": True} == evidence)
+        if state not in TRANSITIONS.get(expected, ()) and not (
+                replaying_output or delegate_launch_failure or refused_write):
             raise LedgerError(20, "Invalid run transition")
         if state == "FAILED_PRE_SUBMIT" and reason not in PRE_SUBMIT_REASONS:
             raise LedgerError(20, "Known pre-submit evidence is required for a refund")
@@ -738,7 +784,7 @@ class GrantLedger:
         finished = state in EXECUTION_TERMINAL_STATES or (run["template"] == DELEGATE_TEMPLATE and state == "TIMED_OUT")
         if refund and not run["dispatch_consumed"]:
             raise LedgerError(20, "Run debit was already returned")
-        now = timestamp(self.clock())
+        now = at or timestamp(self.clock())
         run_id = run["run_id"]
         if expected == "DELIVERED" and state == "SUCCEEDED":
             # Failure rolls back both the verified event and the Run. Local renewals leave SUCCEEDED intact.
