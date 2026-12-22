@@ -36,38 +36,49 @@ def _team_commands(groups):
 
     def action(name, help_text):
         cmd = team.add_parser(name, help=help_text)
-        cmd.add_argument("--task-id", required=True)
-        cmd.add_argument("--controller-id", required=True)
+        cmd.add_argument("--task-id", required=True, help="團隊卡的任務代號")
+        cmd.add_argument("--controller-id", required=True, help="出卡時的主控代號")
         return cmd
 
     prepare = action("prepare", "建立主控工作副本與團隊卡，不核准也不派工")
-    prepare.add_argument("--repo", type=Path, required=True)
-    prepare.add_argument("--task-file", type=Path, required=True)
-    prepare.add_argument("--plan-file", type=Path, required=True, help="整合驗收計畫 JSON 陣列")
-    prepare.add_argument("--controller-file", action="append", required=True)
-    prepare.add_argument("--shared-file", action="append", default=[])
+    prepare.add_argument("--repo", type=Path, required=True, help="目標 Git 專案根目錄")
+    prepare.add_argument("--task-file", type=Path, required=True, help="UTF-8 任務原文，所有輪次共用")
+    prepare.add_argument("--plan-file", type=Path, required=True, help="整合驗收計畫 JSON 陣列，每項含 test_id、argv，可附 cwd_relative")
+    prepare.add_argument("--controller-file", action="append", required=True, help="主控負責修改的既有檔案，可重複")
+    prepare.add_argument("--shared-file", action="append", default=[], help="共用唯讀檔案，可重複")
     prepare.add_argument("--workers-file", type=Path, required=True,
                          help="兩筆 Worker JSON，各含 participant、write_scope，可指定 depends、max_rounds、"
                               "adapter、model、effort、timeout_seconds。預設為離線替身")
-    prepare.add_argument("--ttl-minutes", type=int, default=120)
+    prepare.add_argument("--ttl-minutes", type=int, default=120, help="授權有效分鐘數，預設 120")
     action("status", "唯讀查看團隊卡與輪次")
     dispatch = action("dispatch", "派指定輪次，重跑時沿用原卡")
-    dispatch.add_argument("--worker", required=True, choices=("worker-1", "worker-2"))
-    dispatch.add_argument("--round", type=int, required=True)
-    dispatch.add_argument("--instructions", default="")
+    dispatch.add_argument("--worker", required=True, choices=("worker-1", "worker-2"), help="本輪負責人")
+    dispatch.add_argument("--round", type=int, required=True, help="這位 Worker 的輪次，從 1 開始")
+    dispatch.add_argument("--instructions", default="", help="本輪補充指示，重跑時須相同")
     dispatch.add_argument("--edits-file", type=Path, help="離線替身的修改 JSON，未改檔用 {}")
     dispatch.add_argument("--posts-file", type=Path, help="離線替身的 posts 欄位原文")
     accept = action("accept-worker", "驗收這一輪的交付")
-    accept.add_argument("--run-id", required=True)
+    accept.add_argument("--run-id", required=True, help="dispatch 回傳的 Run 代號")
     accept.add_argument("--close-reason", help="已查看不合格留言，記錄結案理由，不代為發布")
     post = action("post", "發布主控訊息或技術裁決")
     post.add_argument("--request-id", required=True, help="同一發言重跑時沿用的識別碼")
     post.add_argument("--body-file", type=Path, required=True,
                       help="一則 requirement、constraint、contract、message 或 ruling 的 JSON")
     decide = action("decide", "記錄作者對需求歧義的決定")
-    decide.add_argument("--decision-ref", required=True)
+    decide.add_argument("--decision-ref", required=True, help="作者對這則歧義的決定代號")
     decide.add_argument("--body-file", type=Path, required=True, help="一則 user_decision 的 JSON")
     action("integrate", "封存三方候選、預跑驗收計畫並離線整合")
+    action("accept", "按原計畫獨立驗收整合候選，過期後重驗同一份候選")
+    report = action("report", "顯示完整團隊報告、雜湊與修補檔路徑")
+    report.add_argument("--self-tests-file", type=Path,
+                        help="選填開發自測 JSON，按 controller、worker-1、worker-2 列出 [{test_id, status}]")
+    for name, label in (("apply", "作者明確「採納並套用」後寫回"), ("reject", "記錄作者拒絕，不寫回")):
+        decision = action(name, label)
+        decision.add_argument("--report-sha256", help="作者看過的最新完整報告 SHA-256" +
+                              ("，必填" if name == "apply" else "，尚未出報告時省略"))
+        decision.add_argument("--decision-ref", required=True, help="本次作者決定的唯一代號，例如 final:reply-1")
+        decision.add_argument("--reason", required=True, help="記錄作者給的決定理由")
+    action("recover", "接續已採納但尚未開始的寫回，或撤回中斷的部分寫入")
 
 
 class _CommandParser(argparse.ArgumentParser):
@@ -101,15 +112,15 @@ def parser():
     joint = groups.add_parser("joint", help="主控與 Worker 共同開發（最後由使用者一次採納並套用）").add_subparsers(
         dest="action", required=True)
     joint_prepare = joint.add_parser("prepare", help="建立雙方工作副本與共同開發卡（不核准、不派工）")
-    joint_prepare.add_argument("--repo", type=Path, required=True)
-    joint_prepare.add_argument("--task-id", required=True)
-    joint_prepare.add_argument("--task-file", type=Path, required=True)
+    joint_prepare.add_argument("--repo", type=Path, required=True, help="目標 Git 專案根目錄")
+    joint_prepare.add_argument("--task-id", required=True, help="共同開發任務的唯一代號")
+    joint_prepare.add_argument("--task-file", type=Path, required=True, help="UTF-8 任務原文檔案")
     joint_prepare.add_argument("--controller-file", action="append", required=True, help="主控負責修改的檔案，可重複")
     joint_prepare.add_argument("--worker-file", action="append", required=True, help="Worker 負責修改的檔案，可重複")
     joint_prepare.add_argument("--shared-file", action="append", default=[], help="雙方共用的唯讀檔案，可重複")
     joint_prepare.add_argument("--plan-file", type=Path, required=True,
                                help="整合後獨立驗收的測試 JSON：[{test_id, argv, cwd_relative?}]")
-    joint_prepare.add_argument("--ttl-minutes", type=int, default=120)
+    joint_prepare.add_argument("--ttl-minutes", type=int, default=120, help="授權有效分鐘數，預設 120")
     joint_prepare.add_argument("--worker-adapter", choices=("fake", "claude-print"), default="fake",
                                help="預設為離線替身。真實 Worker 須明確指定 claude-print、模型及思考程度")
     joint_prepare.add_argument("--worker-model", help="claude-print 的模型 ID")
@@ -120,26 +131,32 @@ def parser():
     for action, text in (("status", "目前狀態與下一步"), ("accept-worker", "主控驗收 Worker 的部分"),
                          ("integrate", "封存並由 mah 確定性整合，過安全閘門"),
                          ("accept", "依核准時凍結的計畫做獨立驗收，過期後可重驗"), ("recover", "寫回中斷時復原")):
-        joint.add_parser(action, help=text).add_argument("--task-id", required=True)
+        joint.add_parser(action, help=text).add_argument("--task-id", required=True, help="出卡時的共同開發任務代號")
     joint_dispatch = joint.add_parser("dispatch", help="依已核准的共同開發卡派 Worker 一次")
-    joint_dispatch.add_argument("--task-id", required=True)
-    joint_dispatch.add_argument("--task-file", type=Path, required=True)
+    joint_dispatch.add_argument("--task-id", required=True, help="出卡時的共同開發任務代號")
+    joint_dispatch.add_argument("--task-file", type=Path, required=True, help="與出卡時位元組相同的任務原文檔案")
     joint_dispatch.add_argument("--worker-adapter", choices=("fake", "claude-print"), default="fake",
                                 help="必須與核准卡相同，預設為離線替身")
     joint_dispatch.add_argument("--edits-file", type=Path,
                                 help="離線替身 Worker 的修改內容 JSON：{相對路徑: 文字}")
     joint_report = joint.add_parser("report", help="產生交給使用者決定的報告")
-    joint_report.add_argument("--task-id", required=True)
+    joint_report.add_argument("--task-id", required=True, help="出卡時的共同開發任務代號")
     joint_report.add_argument("--summary-file", type=Path, help="選填，報告摘要 JSON")
     for action, text in (("apply", "使用者明確「採納並套用」後寫回"), ("reject", "使用者拒絕，不寫回")):
         decide = joint.add_parser(action, help=text)
-        decide.add_argument("--task-id", required=True)
+        decide.add_argument("--task-id", required=True, help="出卡時的共同開發任務代號")
         decide.add_argument("--decision-ref", required=True, help="指向這次使用者決定的識別碼，例如 final:20261220-1")
-        decide.add_argument("--reason", required=True)
+        decide.add_argument("--reason", required=True, help="記錄使用者給的決定理由")
         if action == "apply":
             decide.add_argument("--report-sha256", help="必填，使用者看過的最新報告完整 SHA-256")
     from .joint_handoff import add_commands
     add_commands(joint)
+    handoff_help = {"task_id": "出卡時的共同開發任務代號", "to": "接手主控的公開代稱",
+                    "operation_id": "本次交接的唯一代號，中斷重送時沿用"}
+    for name in ("handoff", "takeover"):
+        for option in joint.choices[name]._actions:
+            if not option.help and option.dest in handoff_help:
+                option.help = handoff_help[option.dest]
     delegate = groups.add_parser("delegate", help="準備委派實作").add_subparsers(dest="action", required=True)
     prepare = delegate.add_parser("prepare", help="建立純目錄快照及派工卡輸入檔")
     prepare.add_argument("--repo", type=Path, required=True)
@@ -628,12 +645,30 @@ def _json_file(path, kind):
 
 
 def _team_json(path):
-    from .adapters.cli_common import _json
+    from .adapters.cli_common import _invalid_constant
+
+    def fields(pairs):
+        obj = {}
+        for name, value in pairs:
+            if name in obj:
+                raise LedgerError(2, f"{path} 的欄位 {name!r} 重複，每個欄位只能出現一次")
+            try:
+                name.encode("utf-8")
+                if isinstance(value, str):
+                    value.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise LedgerError(2, f"{path} 的欄位 {name!r} 須為有效 UTF-8 文字") from exc
+            obj[name] = value
+        return obj
 
     try:
-        return _json(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=fields, parse_constant=_invalid_constant)
+    except LedgerError:
+        raise
+    except json.JSONDecodeError as exc:
+        raise LedgerError(2, f"{path} 第 {exc.lineno} 行第 {exc.colno} 欄應為合法 JSON（{exc.msg}）") from exc
     except (ValueError, RecursionError) as exc:
-        raise LedgerError(2, f"請檢查 UTF-8 JSON 格式及重複欄位 {path}") from exc
+        raise LedgerError(2, f"{path} 須為 UTF-8 JSON，請檢查編碼、數值與巢狀深度") from exc
 
 
 def _confirm_decision(task_id, repo, body):
@@ -659,20 +694,53 @@ def team_command(manager, config, args):
     if args.action == "status":
         return service.status(manager, **common)
     if args.action == "dispatch":
+        edits = _team_json(args.edits_file) if args.edits_file else None
+        if args.edits_file and not isinstance(edits, dict):
+            raise LedgerError(2, "--edits-file 應為授權檔名到完整新文字的 JSON 物件，未改檔請用 {}")
         return service.dispatch(manager, **common, worker=args.worker, number=args.round,
                                 instructions=args.instructions, config=config,
                                 posts=args.posts_file.read_bytes() if args.posts_file else None,
-                                edits=_team_json(args.edits_file) if args.edits_file else None)
+                                edits=edits)
     if args.action == "accept-worker":
         return service.accept_worker(manager, **common, run_id=args.run_id, close_reason=args.close_reason)
     if args.action == "integrate":
         return service.integrate(manager, **common)
+    if args.action == "accept":
+        return service.accept(manager, **common)
+    if args.action == "report":
+        tests = _team_json(args.self_tests_file) if args.self_tests_file else None
+        if args.self_tests_file and tests is None:
+            raise LedgerError(2, "--self-tests-file 應為按角色列出自測陣列的 JSON 物件")
+        return service.report(manager, **common, self_tests=tests)
+    if args.action in ("apply", "reject"):
+        decide = service.apply if args.action == "apply" else service.reject
+        return decide(manager, **common, decision_ref=args.decision_ref, reason=args.reason,
+                      report_sha256=args.report_sha256, approved_via=config.values["approval"]["mode"],
+                      confirm=_confirm_joint)
+    if args.action == "recover":
+        return service.recover(manager, **common)
     if args.action in ("post", "decide"):
         decision = args.action == "decide"
         return service.post(manager, **common, request_id=args.decision_ref if decision else args.request_id,
                             body=_team_json(args.body_file), decision=decision,
                             manual=config.values["approval"]["mode"] == "manual_cli", confirm=_confirm_decision)
     raise LedgerError(2, "請選擇團隊指令")
+
+
+def _team_error(args, exc, manager):
+    from . import team_service
+
+    details = dict(error=str(exc), next_step=f"請用 mah team {args.action} --help 核對參數與輸入檔案")
+    if manager is not None and args.action != "status":
+        try:
+            current = team_service.progress(manager, args.task_id, args.controller_id)
+        except (OSError, ValueError, KeyError, TypeError, OverflowError, sqlite3.Error):
+            pass  # A missing or foreign task must not hide the original failure.
+        else:
+            details.update(current)
+            if args.action in ("apply", "integrate") and current.get("blockers"):
+                details["error"] += "。" + "、".join(current["blockers"])
+    output(details)
 
 
 def joint_command(manager, config, args):
@@ -730,6 +798,7 @@ def _joint_action(manager, config, args):
 
 
 def main(argv=None):
+    manager = None
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
@@ -788,8 +857,7 @@ def main(argv=None):
                 recheck_t4_card(card_content, config)
             elif any(target["adapter"] == "claude-print" for target in card_content["allowed_targets"]):
                 check_t5_cooldown(config, now=utc_now())
-        if (args.group == "dispatch" or (args.group == "joint" and args.action in JOINT_RUN_ACTIONS)
-                or (args.group == "team" and args.action in ("dispatch", "accept-worker", "integrate"))):
+        if args.group == "dispatch" or (args.group in ("joint", "team") and args.action in JOINT_RUN_ACTIONS):
             # Before the ledger is opened, so no Run is created and no Grant is consumed.
             require_unsandboxed_dispatch(config.database.parent)
         if args.group == "cleanup":
@@ -823,8 +891,9 @@ def main(argv=None):
         ledger = GrantLedger(config.database, limits=config.ledger_limits)
         manager = RunManager(ledger, max_summary_chars=config.values["limits"]["max_result_summary_chars"])
         if args.group == "team":
-            output(team_command(manager, config, args))
-            return 0
+            result = team_command(manager, config, args)
+            output(result)
+            return 30 if "error" in result else 0
         if args.group == "joint":
             output(joint_command(manager, config, args))
             return 0
@@ -942,13 +1011,13 @@ def main(argv=None):
         return 0
     except LedgerError as exc:
         if args.group == "team":
-            output(dict(error=str(exc), next_step="請核對參數與 mah team status，勿重送狀態不明的 Run"))
+            _team_error(args, exc, manager)
             return exc.code
         print(f"錯誤：{exc}", file=sys.stderr)
         return exc.code
     except (OSError, ValueError, KeyError, TypeError, OverflowError, sqlite3.Error) as exc:
         if args.group == "team":
-            output(dict(error=str(exc), next_step="請核對輸入檔案與帳本，再用原參數重試"))
+            _team_error(args, exc, manager)
             return 2
         print(f"錯誤：{exc}", file=sys.stderr)
         return 2

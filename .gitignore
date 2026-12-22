@@ -1,5 +1,8 @@
 *
 !/mah/team_service.py
+!/tests/v2/test_team_commands.py
+!/tests/v2/test_team_examples.py
+!/tests/v2/test_team_progress.py
 !/tests/v2/test_team_service.py
 !/tests/v2/test_team_capture.py
 !/tests/v2/test_team_messages.py
@@ -109,6 +112,7 @@
 !/.agents/skills/zmaharness/references/
 !/.agents/skills/zmaharness/references/dispatch.md
 !/.agents/skills/zmaharness/references/joint.md
+!/.agents/skills/zmaharness/references/team.md
 !/.agents/skills/zmaharness/references/handoff.md
 !/.agents/skills/zmaharness/references/import.md
 !/mah/window_approval.py

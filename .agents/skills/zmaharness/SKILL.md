@@ -145,6 +145,10 @@ T4 與 T5 可用 `mah route --task delegate_implement --mode worktree` 檢查具
 
 已派工的共同開發要換對話時，依 [主控交接（開發中）](references/handoff.md) 查帳、交接和接手。不得為恢復進度而重派。
 
+## 團隊開發
+
+主控與一位 Worker 分工時用 `mah joint`。只有作者明確要求主控和兩位 Worker 組隊開發時，才依 [團隊開發](references/team.md) 用 `mah team` 管理輪次、討論、整合與寫回。
+
 ## 輕量主控
 
 只有自然觸發 T1、T2 或 T5 時，才直接讀取 `%LOCALAPPDATA%\zMAHarness\harness.local.toml` 的
