@@ -1,6 +1,7 @@
 """Traditional Chinese consent text for delegated implementation."""
 import json
 
+LOCAL_ACCEPTANCE_NOTICE = "測試在你的電腦上執行，沒有隔離"
 ACTIONS = {"create": "新增", "modify": "修改", "delete": "刪除"}
 LIMITS = {
     "max_changed_paths": "個變更檔案",
@@ -11,19 +12,26 @@ LIMITS = {
 }
 
 
-def _acceptance_commands(plan):
-    return "；".join(f"{t['test_id']}（工作目錄 {t['cwd_relative']}）{json.dumps(t['argv'], ensure_ascii=False)}"
-                    for t in plan)
+def _acceptance_line(plan):
+    commands = "；".join(f"{t['test_id']}（工作目錄 {t['cwd_relative']}）{json.dumps(t['argv'], ensure_ascii=False)}"
+                        for t in plan)
+    if not commands:
+        return "【整合後獨立驗收】未設定"
+    return f"【整合後獨立驗收】{commands}　{LOCAL_ACCEPTANCE_NOTICE}"
 
 
 def _team_card_text(card, joint, limits, analysis):
     if joint["kind"] != "team":
         action = (f"{joint['participant']} 第 {joint['round']} 輪" if joint["kind"] == "round"
                   else "本機整合")
-        return "\n".join([
+        lines = [
             f"【zMAHarness 團隊衍生卡】{joint['task_id']} · {action}",
             f"【授權來源】沿用團隊卡 {joint['joint_card_id']} 的授權 {joint['joint_grant_id']}，無需再次核准",
-        ])
+        ]
+        plan = card["delivery_scope"].get("acceptance_plan")
+        if joint["kind"] == "integration" and plan:
+            lines.append(_acceptance_line(plan))
+        return "\n".join(lines)
 
     workers = joint["workers"]
     controller = joint["controller"]["write_scope"]
@@ -62,7 +70,7 @@ def _team_card_text(card, joint, limits, analysis):
         "【核准後】每一輪派工和整合都不再詢問。一輪失敗，整個團隊就停下，不會自動重試",
         "【仍由你決定】釐清有歧義的需求、變更範圍、最後是否採納並套用。未經你同意不會寫回專案",
         f"【整合】由 mah 在本機執行一次，最長 {integration} 秒，不送任何模型",
-        f"【整合後獨立驗收】{_acceptance_commands(joint['integration_acceptance_plan'])}",
+        _acceptance_line(joint["integration_acceptance_plan"]),
     ])
 
 
@@ -70,7 +78,6 @@ def _joint_card_text(card, scope, target, limits, analysis):
     joint = scope["joint_task"]
     integrated = joint.get("integrated") is True
     plan = scope["acceptance_plan"] if integrated else joint.get("integration_acceptance_plan", ())
-    tests = _acceptance_commands(plan)
     lines = [
         "【zMAHarness 共同開發整合卡】" if integrated else "【zMAHarness 共同開發】",
         f"【專案】{card['repo_root']}",
@@ -95,7 +102,7 @@ def _joint_card_text(card, scope, target, limits, analysis):
         ])
     return "\n".join(lines + [
         "【整合】由 mah 本機確定性整合，不送任何模型",
-        f"【整合後獨立驗收】{tests or '未設定'}",
+        _acceptance_line(plan),
         "【最後決定】驗收後出一份報告，由你一次決定「採納並套用」或拒絕。沒有你的決定不會寫回",
     ])
 

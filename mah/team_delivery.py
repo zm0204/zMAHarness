@@ -336,6 +336,8 @@ def _rebuild(db, journal, state, document):
     self_tests = {role: part["self_tests"] for role, part in summary["workers"].items()}
     self_tests["controller"] = summary["controller"]["self_tests"]
     rebuilt = _build(db, journal, state, r["reported_at"], self_tests=self_tests)
+    if "acceptance_execution" not in r:
+        rebuilt = joint_report._legacy_report(rebuilt)
     _require(dump(rebuilt) == dump(document), "討論、驗收或團隊交付已變更，請重新出報告")
     return rebuilt["receipt"]
 
