@@ -288,3 +288,125 @@ class TeamStageTests(unittest.TestCase):
             with self.assertRaises(LedgerError):
                 team.verify_team_candidate(sealed)
             stream.unlink()
+
+    def test_confirmed_downstream_reuses_delivery_and_verifies_detached(self):
+        self.prepare(dependent=True)
+        old = self.first
+        self.first = self.worker(FIRST, 2, [old])
+        binding = self.snapshot(FILE, sources=[self.second, self.first])
+        confirmation = team.WorkerConfirmation(SECOND, 2, binding)
+        shutil.rmtree(old.delivery.path)
+        sealed = self.seal(edges=EDGES, confirmations=[confirmation])
+        self.assertEqual((sealed.path / "candidate/a.txt").read_bytes(), b"worker-1 round 2\r\n")
+        self.assertEqual((sealed.path / "candidate" / FILE).read_bytes(), b"worker-2 round 1\r\n")
+        self.toy.temp.cleanup()
+        self.assertFalse(self.toy.root.exists())
+        with patch("subprocess.Popen", side_effect=AssertionError("verification launched a process")), \
+                patch.object(dw, "TRUSTED_GIT", None):
+            receipt = team.verify_team_candidate(team.SealedTeamCandidate(sealed.path, sealed.receipt_sha256))
+        self.assertEqual(receipt["confirmations"], [
+            dict(participant=SECOND, round=2, run_id=binding.run_id, snapshot_receipt_sha256=binding.receipt_sha256)])
+        self.assertEqual(receipt["workers"][SECOND]["round"], 1)
+        self.assertEqual(receipt["workers"][SECOND]["receipt_sha256"], self.second.delivery.receipt_sha256)
+
+    def test_confirmation_requires_current_upstream_self_and_valid_old_start(self):
+        self.prepare(dependent=True)
+        stale = team.WorkerConfirmation(SECOND, 2, self.snapshot(FILE, sources=[self.first, self.second]))
+        newer = self.worker(FIRST, 2, [self.first])
+        with self.assertRaises(team.StaleUpstreamError) as result:
+            self.seal(newer, self.second, edges=EDGES, confirmations=[stale])
+        self.assertEqual((result.exception.participant, result.exception.upstream), (SECOND, FIRST))
+        missing = team.WorkerConfirmation(SECOND, 2, self.snapshot(FILE, sources=[self.first]))
+        self.rejected(edges=EDGES, confirmations=[missing])
+        # The delivery reused its own round number. A valid later confirmation cannot repair that.
+        bad = self.worker(SECOND, 1, [self.first, self.second], raw=b"another edit\n")
+        current = team.WorkerConfirmation(SECOND, 2, self.snapshot(FILE, sources=[self.first, bad]))
+        self.rejected(self.first, bad, edges=EDGES, confirmations=[current])
+
+    def test_confirmation_round_duplicates_scope_and_project(self):
+        self.prepare(dependent=True)
+        sources = [self.first, self.second]
+        binding = self.snapshot(FILE, sources=sources)
+        valid = team.WorkerConfirmation(SECOND, 2, binding)
+        self.rejected(edges=EDGES, confirmations=[valid, valid])
+        wrong_reads = dw.prepare_snapshot(
+            self.toy.repo, "run-" + uuid4().hex, [p for p in FILES if p != FILE], modify(FILE),
+            worktree_root=binding.worktree_root, runs_root=binding.runs_root, overlays=sources)
+        for change in (dict(round=1), dict(round=True), dict(participant="controller"),
+                       dict(snapshot=replace(binding, receipt_sha256="0" * 64)),
+                       dict(snapshot=self.snapshot("shared.txt", sources=sources)), dict(snapshot=wrong_reads)):
+            with self.subTest(change=change):
+                self.rejected(edges=EDGES, confirmations=[replace(valid, **change)])
+
+        # Keep the same files and overlay pins, but bind the confirmation to a different Git root.
+        clone = self.toy.root / "other"
+        subprocess.run([dw.TRUSTED_GIT, "-c", "core.autocrlf=false", "clone", "--no-hardlinks", "-q",
+                        str(self.toy.repo), str(clone)], check=True, capture_output=True)
+        snapshot, _, _ = dw._load(binding)
+        source, _, _ = dw._source(clone, FILES, snapshot["write_scope"], dw.SnapshotLimits())
+        snapshot.update(repo_path=str(clone), repo_identity=dw._identity(clone),
+                        source_manifest_sha256=dw._digest(source))
+        (binding.control / "source.manifest.json").write_bytes(dw.canonical(source))
+        (binding.control / "snapshot.receipt.json").write_bytes(dw.canonical(snapshot))
+        other = replace(binding, repo=clone, receipt_sha256=dw._digest(snapshot))
+        dw.check_snapshot(other)
+        self.rejected(edges=EDGES, confirmations=[replace(valid, snapshot=other)])
+
+    def test_confirmation_workspace_changed_before_or_during_seal(self):
+        self.prepare(dependent=True)
+        binding = self.snapshot(FILE, sources=[self.first, self.second])
+        confirmation = team.WorkerConfirmation(SECOND, 2, binding)
+        path = binding.workspace / FILE
+        original = path.read_bytes()
+        path.write_bytes(b"unreported edit\n")
+        self.rejected(edges=EDGES, confirmations=[confirmation])
+        path.write_bytes(original)
+        build = review._build_patches
+
+        def mutate(*args, **kwargs):
+            patches = build(*args, **kwargs)
+            path.write_bytes(b"late edit\n")
+            return patches
+
+        with patch.object(review, "_build_patches", side_effect=mutate):
+            self.rejected(edges=EDGES, confirmations=[confirmation])
+        self.assertEqual(path.read_bytes(), b"late edit\n")
+
+    def test_confirmation_order_archive_membership_and_legacy_format(self):
+        self.prepare()
+        legacy = self.seal()
+        self.assertNotIn("confirmations", team.verify_team_candidate(legacy))
+        self.assertFalse((legacy.path / "confirmations").exists())
+        first = team.WorkerConfirmation(FIRST, 2, self.snapshot("a.txt", sources=[self.first]))
+        second = team.WorkerConfirmation(SECOND, 2, self.snapshot(FILE, sources=[self.second]))
+        sealed = self.seal(confirmations=[second, first], archive_root=self.storage / "confirmed")
+        reverse = self.seal(confirmations=[first, second], archive_root=self.storage / "reverse")
+        self.assertEqual(sealed.receipt_sha256, reverse.receipt_sha256)
+        receipt = team.verify_team_candidate(sealed)
+        self.assertEqual([c["participant"] for c in receipt["confirmations"]], [FIRST, SECOND])
+        folder = sealed.path / "confirmations"
+        for path in (folder / FIRST / "snapshot.receipt.json", folder / SECOND / "workspace" / FILE):
+            raw = path.read_bytes()
+            path.write_bytes(raw + b"x")
+            with self.assertRaises(LedgerError):
+                team.verify_team_candidate(sealed)
+            path.unlink()
+            with self.assertRaises((LedgerError, OSError)):
+                team.verify_team_candidate(sealed)
+            path.write_bytes(raw)
+        for root in (folder, folder / FIRST, folder / SECOND / "workspace"):
+            extra = root / "extra"
+            extra.write_bytes(b"unexpected")
+            with self.assertRaises(LedgerError):
+                team.verify_team_candidate(sealed)
+            extra.unlink()
+        self.assertEqual(team.verify_team_candidate(sealed), receipt)
+
+        # Rewriting the outer receipt and marker cannot make the delivery
+        # round itself count as a subsequent confirmation.
+        receipt["confirmations"][0]["round"] = 1
+        digest = dw._digest(receipt)
+        (sealed.path / team.RECEIPT).write_bytes(dw.canonical(receipt))
+        (sealed.path / "SEALED").write_bytes(dw.canonical({"receipt_sha256": digest}))
+        with self.assertRaisesRegex(LedgerError, "confirmation round"):
+            team.verify_team_candidate(replace(sealed, receipt_sha256=digest))
