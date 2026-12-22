@@ -360,7 +360,24 @@ def accept_worker(manager, storage, task_id):
     result = service.collect(record.worker_run_id)
     _require(result["gate"] == "ready", "Worker delivery did not pass the gate", 30)
     _verify(manager, storage, task_id, record.worker_run_id, task_sha256=record.task_sha256, plan=[])
-    return service.result(record.worker_run_id)
+    accepted = service.result(record.worker_run_id)
+    sealed = service.journal._seal(accepted["delivery"])
+    receipt = safe_apply._document(sealed.path, "delivery.receipt.json", sealed.receipt_sha256)
+
+    def evidence(name):
+        raw = dw._read(sealed.path, f"evidence/{name}.json", 8 * 1024 * 1024, check_streams=True)
+        _require(raw and dw._hash(raw) == receipt[name + "_sha256"], "Worker 封存紀錄不符")
+        return json.loads(raw)
+
+    result, capture = evidence("result"), evidence("capture")
+    payload = result["template_payload"]
+    # The delegate template puts free-form caveats and assumptions in notes.
+    accepted["worker_self_report"] = dict(
+        label="Worker 自述", summary=result["summary"], notes=payload.get("notes"),
+        risks=payload.get("risks", payload.get("notes")), open_questions=result["open_questions"],
+        boundary_attempts=capture.get("boundary_attempts"),
+    )
+    return accepted
 
 
 def _changed(candidate, workspace, paths):
@@ -563,6 +580,36 @@ def _verified_results(service, run_id, view):
     return verified, _test_results(joint_report.project_tests(service.verified_tests(run_id, verified)))
 
 
+def acceptance_output(manager, storage, task_id, tests):
+    """Add local logs only to command output. Never copy them into a report or handoff."""
+    run_id = _load(storage, task_id)["integration_run_id"]
+    service = DeliveryService(manager)
+    event = service.history(service.result(run_id)["delivery"]["delivery_id"])[-1]
+    payload = event["payload"]
+    root = manager._directory(run_id) / "verification"
+    passed = event["kind"] == "verified"
+    if passed:
+        folder = root / payload["review_sha256"]
+        evidence = service.verified_tests(run_id, payload)
+    else:
+        _require(payload.get("reason") == "verification_failed", "驗收紀錄已變動")
+        digest = payload["observation_sha256"]
+        evidence = safe_apply._document(root / digest, "failed.json", digest)["tests"]
+    _require(len(evidence) == len(tests), "驗收測試清單已變動")
+    rows = []
+    for index, (test, original) in enumerate(zip(tests, evidence)):
+        row = test.copy()
+        _require(test["test_id"] == original["test_id"], "驗收測試已變動")
+        for stream in ("stdout", "stderr"):
+            path = folder / f"{index}.{stream}.log" if passed else Path(original[stream + "_path"])
+            raw = dw._read(path.parent, path.name, 8 * 1024 * 1024, check_streams=True)
+            _require(raw is not None and dw._hash(raw) == test[stream + "_sha256"], "驗收測試紀錄已變動")
+            row[stream + "_path"] = str(path)
+            row[stream + "_tail"] = raw[-4096:].decode("utf-8", "replace").splitlines()[-5:]
+        rows.append(row)
+    return rows
+
+
 def accept(manager, storage, task_id):
     """Independent acceptance of the integrated candidate against the plan frozen at approval."""
     state = _load(storage, task_id)
@@ -618,6 +665,7 @@ def _elapsed(start, end):
 
 
 def _measured_summary(manager, record, run, sealed, summary):
+    summary = joint_report.validate_summary(summary)
     worker = manager.ledger.get_run(record.worker_run_id)
     metrics = {"duration_seconds": _elapsed(worker["launched_at"], worker["finished_at"]),
                "total_tokens": None, "cost_usd": None}
@@ -720,7 +768,8 @@ def report(manager, storage, task_id, *, summary=None):
     acceptance = evidence["acceptance"]
     now = timestamp(_now(manager))
     _require(now < acceptance["expires_at"], "獨立驗收已過期，請先執行 mah joint accept 重新驗收", 10)
-    summary = summary or _default_summary(record, _scope(manager, record.card_id)["joint_task"])
+    if summary is None:
+        summary = _default_summary(record, _scope(manager, record.card_id)["joint_task"])
     measured = _measured_summary(manager, record, run, sealed, summary)
     built = joint_report.build_report(**evidence, summary=measured, reported_at=now)
     joint_report.verify_report(built)
@@ -742,6 +791,21 @@ def _report(manager, state):
     joint_report.verify_report(document)
     _require(document["report_sha256"] == state["report_sha256"], "Stored report does not match", 20)
     return document
+
+
+def report_output(manager, state, document):
+    """Render local review aids outside the immutable report, including on takeover."""
+    service = DeliveryService(manager)
+    view = service.result(state["integration_run_id"])["delivery"]
+    sealed = service.journal._seal(view)
+    receipt = safe_apply._document(sealed.path, "delivery.receipt.json", sealed.receipt_sha256)
+    patch = dw._read(sealed.path, "artifact.patch", DeliveryLimits().max_patch_bytes, check_streams=True)
+    _require(patch and dw._hash(patch) == receipt["patch_sha256"]
+             == document["receipt"]["subject"]["candidate_patch_sha256"], "修補檔與報告不符")
+    return dict(report_sha256=document["report_sha256"], blockers=document["receipt"]["blockers"],
+                text=document["text"], patch_path=str(sealed.path / "artifact.patch"),
+                changes=[{k: item[k] for k in ("path", "added_lines", "deleted_lines")}
+                         for item in receipt["changes"]])
 
 
 def _decision_file(storage, task_id, payload):

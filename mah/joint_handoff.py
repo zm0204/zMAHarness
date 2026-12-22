@@ -405,9 +405,10 @@ def _command(manager, storage, args, invoke):
                         from . import joint_service
 
                         require(not args.summary_file, "Cannot replace the pending report")
-                        built = joint_service._report(manager, joint_service._load(storage, tid))
+                        state = joint_service._load(storage, tid)
+                        built = joint_service._report(manager, state)
                         require(built["report_sha256"] == pinned, "Pending report changed")
-                        return dict(report_sha256=pinned, blockers=built["receipt"]["blockers"], text=built["text"])
+                        return joint_service.report_output(manager, state, built) | dict(next=result["next"])
                     if action == "apply":
                         require(getattr(args, "report_sha256", None) == pinned,
                                 "請用 --report-sha256 指定使用者看過的最新報告")
@@ -427,9 +428,36 @@ def _command(manager, storage, args, invoke):
                 require(confirmation is None, "No controller transfer recorded")
                 if action != "prepare":
                     _check_task(db, storage, tid)
-        if action == "integrate" and head:
-            with joint_checkpoint.bind(tid, result):
-                return invoke()
+        if action in ("accept-worker", "integrate", "accept", "report", "apply"):
+            from . import joint_service
+
+            if action == "integrate" and head:
+                with joint_checkpoint.bind(tid, result):
+                    output = invoke()
+            elif action == "report":
+                # Decode once here so explicit JSON null cannot select the default summary.
+                from .cli import _json_file
+
+                summary = None
+                if args.summary_file:
+                    summary = _json_file(args.summary_file, "報告摘要")
+                    if summary is None:
+                        raise LedgerError(2, "summary 預期 JSON 物件")
+                built = joint_service.report(manager, storage, tid, summary=summary)
+                output = joint_service.report_output(manager, joint_service._load(storage, tid), built)
+            else:
+                output = invoke()
+            if not isinstance(output, dict):
+                return output
+            if action == "accept":
+                output["tests"] = joint_service.acceptance_output(manager, storage, tid, output["tests"])
+            if head:
+                with transaction(manager.database) as db:
+                    progress = _closed(db, head, saved) or _takeover(
+                        manager, storage, head, events, saved, args.controller, args.lease)
+            else:
+                progress = joint_service.status(manager, storage, tid)
+            return output | dict(next=progress["next"])
         if action != "dispatch":
             return invoke()
     # Dispatch waits synchronously. A first transfer waits for a confirmed

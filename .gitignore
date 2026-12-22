@@ -351,3 +351,5 @@
 !/tests/v2/test_team_round_guards.py
 !/tests/v2/test_team_decision_guards.py
 !/tests/v2/test_joint_task_ids.py
+!/tests/v2/test_joint_summary.py
+!/tests/v2/test_joint_output.py
