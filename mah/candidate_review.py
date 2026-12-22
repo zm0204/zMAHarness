@@ -174,16 +174,23 @@ def _project(task_id, task_sha256, snapshot, source, worker, delivery, controlle
 
 def _patches(storage, worker, base, sides, receipt, controller, candidate):
     """C2 raw import, bounded diff and independent cached round-trip only."""
+    roots = {"controller": controller, "candidate": candidate}
+    return _build_patches(storage, worker.path / "base", base, sides, roots,
+                          {role: receipt[role]["changes"] for role in roots}, expected_tree=receipt["base_tree"])
+
+
+def _build_patches(storage, base_root, base, sides, roots, changed, *, expected_tree=...):
+    """Check each independent patch against the same original tree."""
     limits = da.DeliveryLimits()
     patches = {}
     with TemporaryDirectory(dir=storage) as temp:
         store = da._Git(Path(temp) / "build")
-        base_root = worker.path / "base"
         tree, _ = store.tree(base_root, *base, "base")
-        _require(tree == receipt["base_tree"], "base tree mismatch")
-        for role, root in (("controller", controller), ("candidate", candidate)):
+        if expected_tree is not ...:
+            _require(tree == expected_tree, "base tree mismatch")
+        for role, root in roots.items():
             manifest, modes = sides[role]
-            changes = {p: {} for p in receipt[role]["changes"]}
+            changes = {p: {} for p in changed[role]}
             sizes = [manifest["files"][p]["bytes"] for p in changes if p in manifest["files"]]
             _require(len(changes) <= limits.max_changed_paths and sum(sizes) <= limits.max_after_total_bytes
                      and max(sizes, default=0) <= limits.max_after_file_bytes, "D6 path/byte limit")
