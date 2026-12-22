@@ -3,6 +3,15 @@
 !/tests/v2/test_team_commands.py
 !/tests/v2/test_team_examples.py
 !/tests/v2/test_team_progress.py
+!/mah/team_handoff.py
+!/tests/v2/test_team_handoff.py
+!/tests/v2/test_team_handoff_contention.py
+!/tests/v2/test_team_handoff_finish.py
+!/tests/v2/test_team_handoff_protection.py
+!/tests/v2/test_team_handoff_examples.py
+!/tests/v2/test_team_handoff_delivery.py
+!/tests/v2/test_team_handoff_running.py
+!/tests/v2/test_handoff_packet.py
 !/tests/v2/test_team_service.py
 !/tests/v2/test_team_capture.py
 !/tests/v2/test_team_messages.py

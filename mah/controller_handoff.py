@@ -121,7 +121,29 @@ def _balance_progress(old, new):
             and (left is None or new["remaining_micros"] is not None and new["remaining_micros"] <= left))
 
 
+def check_team_progress(previous, packet):
+    """A later team snapshot may add rounds but never erase a debit or rebind its card."""
+    require(previous["card_sha256"] == packet["card_sha256"] and previous["grant_sha256"] == packet["grant_sha256"]
+            and previous["discussion_seq"] <= packet["discussion_seq"]
+            and (previous["discussion_seq"] != packet["discussion_seq"]
+                 or previous["discussion_sha256"] == packet["discussion_sha256"])
+            and len(previous["runs"]) <= len(packet["runs"]), "Team history changed")
+    for old, new in zip(previous["runs"], packet["runs"]):
+        before, after = old["state"], new["state"]
+        require(old["run_id"] == new["run_id"] and old["card_sha256"] == new["card_sha256"]
+                and (old["receipt_sha256"] is None or old["receipt_sha256"] == new["receipt_sha256"])
+                and (before == after or (before not in _TERMINAL and
+                     (after == "FAILED" or after in _PHASES and _PHASES.index(before) < _PHASES.index(after)))),
+                "Team Run rebound or regressed")
+    if previous["report_sha256"] and previous["verification_sha256"] == packet["verification_sha256"]:
+        require(previous["report_sha256"] == packet["report_sha256"], "Pending team report changed")
+
+
 def _check_successor(previous, packet):
+    if 3 in (previous["schema_version"], packet["schema_version"]):
+        require(previous["schema_version"] == packet["schema_version"] == 3
+                and packet["created_at"] >= previous["created_at"], "Incompatible team history")
+        return check_team_progress(previous, packet)
     require(packet["schema_version"] >= previous["schema_version"], "Handoff version regressed")
     if previous.get("worker_check_id") is not None:
         require(packet.get("worker_check_id") == previous["worker_check_id"], "Worker check changed")
@@ -384,6 +406,7 @@ def reconcile_takeover(raw: bytes, snapshot: dict, *, current: ControllerLease,
     validate_controller_lease(current, presented)
     require(uint(now), "Invalid observation clock")
     packet = verify_handoff_packet(raw, expected_sha256=current.packet_sha256)
+    require(packet["schema_version"] != 3, "Team packet requires team takeover")
     require(packet["handoff_epoch"] == current.handoff_epoch and packet["task_id"] == current.task_id
             and packet["to_controller"] == current.controller_id, "Packet does not belong to head")
     reasons = set()

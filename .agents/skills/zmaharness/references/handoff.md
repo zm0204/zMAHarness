@@ -86,3 +86,101 @@ python -B -m mah joint reject --task-id <任務> --controller bravo --lease <當
 Worker Grant 過期時，尚未整合或從未通過驗收的任務必須停止。已整合、封存且曾通過獨立驗收的候選，只要租約有效、來源、候選雜湊與凍結計畫都沒變，仍可依 `next` 本機重驗、出報告並等作者做最終決定。重驗不呼叫模型、不新增 Run、不消耗 Grant。舊報告一律不能寫回。
 
 範圍不符或 `requires_user_approval` 為真時，停止並告知作者。重派、換模型、增加費用或擴權一律需要另外同意。可用 `takeover --intent retry` 查核限制，這不會執行重試或取得授權。
+
+## 團隊任務的主控交接
+
+`kind=team` 的任務使用 `mah team`。在同一台電腦沿用原設定與帳本。團隊卡核准後即可換手，不需重新核准，分工、輪次、期限和作者決定權都不變。
+
+### 登記與接手
+
+以下接續[團隊開發](team.md)的離線範例第 2 節。先備妥第 3 節的 JSON 檔。原主控 `lead` 收完第一輪後存檔、停用延後寫入，核對進度再交給 `bravo`。代稱和操作代號須能公開。任務代號須保留原大小寫。
+
+```text
+python -B -m mah team status --task-id sample --controller-id lead
+python -B -m mah team handoff --task-id sample --controller-id lead --to bravo --operation-id move-1
+```
+
+交接成功後原主控停止編輯與操作。若回覆遺失，只能原樣重試最後一次交接。新主控用 `takeover` 取得 `lease`。每次換手後都要更新租約，即使再次使用舊代稱也一樣。忘記租約時，用現任代稱、不帶租約重查 `takeover`。
+
+```text
+python -B -m mah team takeover --task-id sample --controller-id bravo
+python -B -m mah team status --task-id sample --controller-id bravo --lease <租約>
+```
+
+`packet` 是交接當時的摘要。以目前的 `status` 或 `takeover` 回傳的 `next_step` 為準，保留任務代號、現任主控和完整租約，將尖括號連同內容換成實際參數。只在本機用 `status` 查看原卡、留言與工作副本，勿把私人路徑、原始對話或憑證寫入摘要。
+
+| 階段或線索 | 接手後的下一步 |
+| --- | --- |
+| 輪次卡尚未啟動、`RESERVED`、`PREPARED`、`LAUNCHING` | 暫緩交接。等原派工確認啟動，若中斷先核對原卡和 Run。 |
+| Worker 執行中或任務鎖忙碌 | 等候後查進度。若結束時鎖被占用，依指示對原 Run 執行 `accept-worker`，不可重派。 |
+| `unprocessed`、`needs_review`、`open_disputes` | 收件並處理留言。須檢查時加 `--close-reason`。技術異議由主控裁決，需求歧義先問作者。 |
+| 開發中 | 依 `workers`、`stale` 和剩餘輪數派工、收件。完成主控分工並解決異議後才整合。已啟動的整合只接續原 Run。 |
+| `review_controller_changes` | 先核對主控檔案差異，再確認整合或再次交接。 |
+| `pending_acceptance`、`pending_report` | 前者用 `accept` 在新副本獨立驗收，後者用 `report` 出報告。 |
+| `awaiting_decision` | 用 `report` 讀回原報告。等作者決定後才選 `decision_steps` 中的採納或拒絕指令。 |
+| `acceptance_expired` | 交接不延長 30 分鐘驗收期限。若要採納，先對同一候選重跑 `accept`、`report`，請作者重新決定。 |
+| 團隊授權過期、整合已過閘門但從未通過驗收 | 作者仍可拒絕。若要繼續開發，換新任務代號重新提案。 |
+| `write_pending` | 只用 `recover` 接續或撤回原寫回，不再送決定。 |
+| 已完成、拒絕、撤回、寫入前過期或關閉 | 核對結果後停止，不再交接。 |
+| 閘門阻擋、驗收失敗、證據不符或狀態不明 | 停止並檢查帳本和封存，勿改世代、重派或再交接。 |
+
+### 接續開發、整合與驗收
+
+本例由 `bravo` 裁決換行格式。**先等作者回答索引順序**，確認答覆與 `answer.json` 一致才執行 `decide`。依序派工，每次用剛取得的 `run_id` 收件。
+
+```text
+python -B -m mah team post --task-id sample --controller-id bravo --lease <租約> --request-id newline --body-file ruling.json
+python -B -m mah team decide --task-id sample --controller-id bravo --lease <租約> --decision-ref answer-1 --body-file answer.json
+python -B -m mah team dispatch --task-id sample --controller-id bravo --lease <租約> --worker worker-1 --round 2 --instructions 核對大小寫 --edits-file one.json
+python -B -m mah team accept-worker --task-id sample --controller-id bravo --lease <租約> --run-id <run_id>
+python -B -m mah team dispatch --task-id sample --controller-id bravo --lease <租約> --worker worker-2 --round 1 --edits-file two.json
+python -B -m mah team accept-worker --task-id sample --controller-id bravo --lease <租約> --run-id <run_id>
+```
+
+依第 3 節在 `controller_workspace` 完成 `main.txt`，再查差異。
+
+```text
+python -B -m mah team takeover --task-id sample --controller-id bravo --lease <租約>
+```
+
+逐一比對 `controller_diff` 的路徑、前後雜湊和實際內容。確認保留後才可用這次的 `controller_review_sha256`。若先交接，將同一確認參數加在 `handoff`。檔案或租約改變須重新檢閱。沒有差異則省略確認參數。閘門通過才驗收，驗收通過才出報告。
+
+```text
+python -B -m mah team integrate --task-id sample --controller-id bravo --lease <租約> --confirm-controller-sha256 <已檢閱的完整雜湊>
+python -B -m mah team accept --task-id sample --controller-id bravo --lease <租約>
+python -B -m mah team report --task-id sample --controller-id bravo --lease <租約>
+```
+
+### 等作者決定時再次交接
+
+`bravo` 用目前租約和新的操作代號交接。`charlie` 用新租約讀回同一份報告。核對 `report_sha256`，把完整 `text` 和 `patch_path` 交給作者。不得用不同的自測內容替換原報告。
+
+```text
+python -B -m mah team handoff --task-id sample --controller-id bravo --lease <租約> --to charlie --operation-id move-2
+python -B -m mah team takeover --task-id sample --controller-id charlie
+python -B -m mah team report --task-id sample --controller-id charlie --lease <新租約>
+```
+
+**依作者決定二選一**，使用新的決定代號與作者的理由。原卡或目前設定為 `manual_cli` 時，兩種決定都須作者在互動終端親自確認。只有沒有阻擋項目且作者明確說「採納並套用」才執行以下指令。
+
+```text
+python -B -m mah team apply --task-id sample --controller-id charlie --lease <新租約> --report-sha256 <report_sha256> --decision-ref final:yes-1 --reason 作者確認索引順序並採納
+```
+
+若作者拒絕，改用下列指令，專案維持原樣。整合過閘門後即使未驗收或驗收已過期也能拒絕。尚未出報告時省略 `--report-sha256` 和其值，已有報告時須附最新完整雜湊。
+
+```text
+python -B -m mah team reject --task-id sample --controller-id charlie --lease <新租約> --report-sha256 <report_sha256> --decision-ref final:no-1 --reason 作者拒絕此版
+```
+
+回覆遺失先查狀態。
+
+```text
+python -B -m mah team status --task-id sample --controller-id charlie --lease <新租約>
+```
+
+只在 `write_pending` 時復原。首次寫入前且驗收仍有效會接續寫回，已過期則結束。部分寫入會撤回。若有衝突，先保留備份並請作者核對。
+
+```text
+python -B -m mah team recover --task-id sample --controller-id charlie --lease <新租約>
+```

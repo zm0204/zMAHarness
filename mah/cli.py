@@ -37,7 +37,8 @@ def _team_commands(groups):
     def action(name, help_text):
         cmd = team.add_parser(name, help=help_text)
         cmd.add_argument("--task-id", required=True, help="團隊卡的任務代號")
-        cmd.add_argument("--controller-id", required=True, help="出卡時的主控代號")
+        cmd.add_argument("--controller-id", required=True, help="目前的主控代號")
+        cmd.add_argument("--lease", help="交接後推進任務時，提供 team takeover 的當前租約")
         return cmd
 
     prepare = action("prepare", "建立主控工作副本與團隊卡，不核准也不派工")
@@ -67,7 +68,13 @@ def _team_commands(groups):
     decide = action("decide", "記錄作者對需求歧義的決定")
     decide.add_argument("--decision-ref", required=True, help="作者對這則歧義的決定代號")
     decide.add_argument("--body-file", type=Path, required=True, help="一則 user_decision 的 JSON")
-    action("integrate", "封存三方候選、預跑驗收計畫並離線整合")
+    integrate = action("integrate", "封存三方候選、預跑驗收計畫並離線整合")
+    handoff = action("handoff", "將原團隊卡和進度交給下一位主控")
+    handoff.add_argument("--to", required=True)
+    handoff.add_argument("--operation-id", required=True)
+    action("takeover", "核對交接紀錄，取得當前租約和下一步")
+    for cmd in (integrate, handoff):
+        cmd.add_argument("--confirm-controller-sha256", help="檢閱主控檔案差異後，提供 takeover 的確認雜湊")
     action("accept", "按原計畫獨立驗收整合候選，過期後重驗同一份候選")
     report = action("report", "顯示完整團隊報告、雜湊與修補檔路徑")
     report.add_argument("--self-tests-file", type=Path,
@@ -685,7 +692,14 @@ def _confirm_decision(task_id, repo, body):
 def team_command(manager, config, args):
     from . import team_service as service
 
-    common = dict(task_id=args.task_id, controller_id=args.controller_id)
+    common = dict(task_id=args.task_id, controller_id=args.controller_id, lease=args.lease)
+    if args.action in ("handoff", "takeover"):
+        from . import team_handoff
+
+        if args.action == "takeover":
+            return team_handoff.takeover(manager, **common)
+        return team_handoff.transfer(manager, **common, to=args.to, operation_id=args.operation_id,
+                                     confirmation=args.confirm_controller_sha256)
     if args.action == "prepare":
         return service.prepare(manager, args.repo, **common, task=args.task_file.read_bytes(),
                                workers=_team_json(args.workers_file),
@@ -704,7 +718,7 @@ def team_command(manager, config, args):
     if args.action == "accept-worker":
         return service.accept_worker(manager, **common, run_id=args.run_id, close_reason=args.close_reason)
     if args.action == "integrate":
-        return service.integrate(manager, **common)
+        return service.integrate(manager, **common, confirmation=args.confirm_controller_sha256)
     if args.action == "accept":
         return service.accept(manager, **common)
     if args.action == "report":
@@ -731,6 +745,8 @@ def _team_error(args, exc, manager):
     from . import team_service
 
     details = dict(error=str(exc), next_step=f"請用 mah team {args.action} --help 核對參數與輸入檔案")
+    if "mah team takeover" in str(exc):
+        details["next_step"] = f"mah team takeover --task-id {args.task_id} --controller-id {args.controller_id}"
     if manager is not None and args.action != "status":
         try:
             current = team_service.progress(manager, args.task_id, args.controller_id)
@@ -857,6 +873,13 @@ def main(argv=None):
                 recheck_t4_card(card_content, config)
             elif any(target["adapter"] == "claude-print" for target in card_content["allowed_targets"]):
                 check_t5_cooldown(config, now=utc_now())
+        if args.group == "team" and args.action in ("handoff", "takeover") and not config.database.is_file():
+            raise LedgerError(2, "找不到帳本，請先核對本機設定和原團隊卡")
+        if args.group == "team" and args.action not in ("status", "takeover"):
+            from .team_handoff import check_before_inputs
+
+            check_before_inputs(config.database, args.task_id, args.controller_id, args.lease,
+                                handoff=args if args.action == "handoff" else None)
         if args.group == "dispatch" or (args.group in ("joint", "team") and args.action in JOINT_RUN_ACTIONS):
             # Before the ledger is opened, so no Run is created and no Grant is consumed.
             require_unsandboxed_dispatch(config.database.parent)
