@@ -1,0 +1,251 @@
+"""Optional team development tests. No acceptance or host execution path."""
+from contextlib import contextmanager
+from io import BytesIO
+import json
+import posixpath
+import re
+import sys
+
+from . import isolated_output, isolated_runner
+from .db import transaction
+from .joint_handoff import _writer
+from .ledger import IDENTIFIER, LedgerError, digest, dump, timestamp, valid_id
+
+
+_STORAGE = (
+    """CREATE TABLE IF NOT EXISTS team_dev_containers (
+        container_name TEXT PRIMARY KEY NOT NULL, run_id TEXT NOT NULL REFERENCES runs(run_id),
+        test_id TEXT NOT NULL, receipt_sha256 TEXT NOT NULL, candidate_sha256 TEXT NOT NULL,
+        image_id TEXT NOT NULL, controller_id TEXT NOT NULL, epoch INTEGER NOT NULL,
+        recorded_at TEXT NOT NULL, removed_at TEXT)""",
+    """CREATE INDEX IF NOT EXISTS team_dev_pending ON team_dev_containers(run_id, removed_at)""",
+    """CREATE TABLE IF NOT EXISTS team_dev_results (
+        run_id TEXT NOT NULL REFERENCES runs(run_id), test_id TEXT NOT NULL,
+        receipt_sha256 TEXT NOT NULL, candidate_sha256 TEXT NOT NULL, image_id TEXT,
+        container_name TEXT REFERENCES team_dev_containers(container_name),
+        controller_id TEXT NOT NULL, epoch INTEGER NOT NULL, recorded_at TEXT NOT NULL,
+        result_json TEXT NOT NULL, result_sha256 TEXT NOT NULL, PRIMARY KEY(run_id, test_id))""",
+)
+
+
+def initialize(db):
+    for statement in _STORAGE:
+        db.execute(statement)
+
+
+def ready_image(manager):
+    try:
+        from .isolation import ready_image as check
+    except ModuleNotFoundError as exc:
+        if exc.name != __package__ + ".isolation":
+            raise
+        raise LedgerError(10, "隔離環境尚未設定") from None
+    return check(manager)
+
+
+def _image(manager):
+    image = ready_image(manager)
+    if not isinstance(image, str) or not re.fullmatch("sha256:[0-9a-f]{64}", image):
+        raise LedgerError(10, "隔離環境未提供可核對的本機映像檔")
+    return image
+
+
+def check_environment(manager):
+    try:
+        _image(manager)
+    except LedgerError as exc:
+        raise LedgerError(exc.code, f"{exc}。請主控修好隔離環境或拿掉 dev_tests 自測再出卡") from exc
+
+
+def validate(worker, paths, plan):
+    tests = worker.get("dev_tests", [])
+    if not isinstance(tests, list) or len(tests) > 5:
+        raise LedgerError(2, "dev_tests 應為陣列，每位 Worker 最多 5 項")
+    seen = {t["test_id"] for t in plan}
+    for item in tests:
+        if (not isinstance(item, dict) or set(item) != {"test_id", "path"}
+                or not valid_id(IDENTIFIER, item["test_id"]) or item["test_id"] in seen):
+            raise LedgerError(2, "dev_tests 每項須含 test_id 與 path，代號不可重複或與驗收計畫相同")
+        seen.add(item["test_id"])
+        if (item["path"] not in paths or not item["path"].endswith(".py")
+                or not item["path"].isprintable()):
+            raise LedgerError(2, "dev_tests 的 path 須是團隊檔案清單裡已有的 Python 測試檔")
+    if tests:
+        # The plan is argv, not a file manifest. Protect the whole read scope
+        # and reject direct references to writable Python test scripts.
+        for entry in plan:
+            for arg in entry["argv"]:
+                path = posixpath.normpath(posixpath.join(entry["cwd_relative"], arg.replace("\\", "/")))
+                if path.endswith(".py") and path in worker["write_scope"]:
+                    raise LedgerError(2, "獨立驗收測試檔不能由這位 Worker 修改，請移至唯讀範圍")
+
+
+def _verdict(result):
+    # Only describe unavailable tests for display. Preserve the original runner
+    # verdict and evidence in the journal. Text never authorizes any operation.
+    tail = result.get("output_tail") or ""
+    if (result["status"] == "failed" and "Failed to import test module:" in tail
+            and "ModuleNotFoundError: No module named" in tail):
+        return "not_run", "測試載入時回報缺少模組，容器僅提供 Linux Python 標準函式庫"
+    if result["status"] == "incomplete":
+        ran = re.search(r"(?m)^Ran (\d+) tests? in ", tail)
+        skipped = re.search(r"(?m)^OK \(skipped=(\d+)\)\s*$", tail)
+        if ran and (ran[1] == "0" or (skipped and skipped[1] == ran[1])):
+            return "not_run", "沒有找到可執行的測試，或測試在 Linux 全數略過"
+    return result["status"], result["reason"]
+
+
+def results(db, spec, pin, *, complete=False, output=False):
+    """Only the latest changed Run supplies feedback, including after no-op rounds."""
+    if not pin or not spec.get("dev_tests"):
+        return []
+    rows = {r["test_id"]: r for r in db.execute("SELECT * FROM team_dev_results WHERE run_id=?",
+                                               (pin["run_id"],))}
+    items = []
+    for test in spec["dev_tests"]:
+        row = rows.get(test["test_id"])
+        if row is None:
+            if complete:
+                raise LedgerError(10, f"請先接續 mah team accept-worker 收件 {pin['run_id']}，完成隔離自測")
+            continue
+        if (row["receipt_sha256"] != pin["receipt_sha256"]
+                or digest(dump(list(row)[:-1])) != row["result_sha256"]):
+            raise LedgerError(20, "隔離自測與封存收據或帳本雜湊不符")
+        result = json.loads(row["result_json"])
+        status, reason = _verdict(result)
+        item = test | dict(status=status, reason=reason)
+        if output:
+            item.update({k: v for k, v in result.items() if k.startswith("output_")})
+        items.append(item)
+    return items
+
+
+def progress(db, team, state):
+    pending = []
+    for spec in team["workers"]:
+        if not spec.get("dev_tests"):
+            continue
+        worker = state["workers"][spec["participant"]]
+        pin = worker["latest"]
+        tests = results(db, spec, pin)
+        worker["dev_tests"] = tests
+        if any(t["status"] != "passed" for t in tests):
+            worker["dev_test_reminder"] = "自測未全數通過，請主控檢查並決定是否另開一輪。自測不算驗收。"
+        if pin and len(tests) < len(spec["dev_tests"]):
+            pending.append(pin["run_id"])
+            worker.update(can_dispatch=False, reason="dev_tests",
+                          message="隔離自測尚未完成，中斷時請接續原收件。")
+            state.update(can_integrate=False, integration_reason="dev_tests")
+    return pending
+
+
+def _clean_reason(reason):
+    if not reason:
+        return None
+    safe = isolated_output.read_tail(BytesIO(reason.encode()))["output_tail"]
+    return " ".join(safe.split())[:512] or "隔離環境不可用"
+
+
+class _Session:
+    """Serialize retries for one Run. Only short ledger transactions fence transfers."""
+
+    def __init__(self, manager, parent, child, pin, receipt):
+        self.manager, self.parent, self.child = manager, parent, child
+        self.pin, self.receipt = pin, receipt
+        self.run_id = pin["run_id"]
+        head = parent["head"]
+        self.controller = head.controller_id if head else parent["origin"]
+        self.epoch = head.handoff_epoch if head else 0
+
+    @contextmanager
+    def checked(self):
+        from . import team_plan, team_service
+
+        with transaction(self.manager.database) as db:
+            now = timestamp(self.manager.ledger.clock())
+            team_service._check_controller(db, self.parent["team"]["task_id"], self.controller, self.parent)
+            grant = db.execute("SELECT * FROM grants WHERE grant_id=?", (self.child["grant_id"],)).fetchone()
+            if not grant:
+                raise LedgerError(10, "找不到自測輪次授權")
+            parent, card = team_plan.require_origin(db, grant)
+            reason = team_plan._inactive(parent, now)
+            if reason:
+                raise LedgerError(12, team_plan.REASONS[reason])
+            run = db.execute("""SELECT r.*, d.delivery_id, d.receipt_sha256 FROM runs r
+                                JOIN deliveries d USING(run_id) WHERE run_id=?""", (self.run_id,)).fetchone()
+            if (parent["sha"] != self.parent["sha"] or card != self.child["card"]
+                    or grant["status"] != "EXHAUSTED" or grant["superseded_by"] or grant["used_dispatches"] != 1
+                    or not run or run["state"] != "SUCCEEDED" or not run["dispatch_consumed"]
+                    or run["grant_id"] != grant["grant_id"] or run["task_sha256"] != card["task_sha256"]
+                    or run["receipt_sha256"] != self.pin["receipt_sha256"] or team_plan._failed(db, run)):
+                raise LedgerError(10, "自測輪次、授權或封存已變更，請核對帳本")
+            yield db, now
+
+    def record(self, test_id, image, name):
+        with self.checked() as (db, now):
+            db.execute("""INSERT INTO team_dev_containers VALUES (?,?,?,?,?,?,?,?,?,NULL)""",
+                       (name, self.run_id, test_id, self.pin["receipt_sha256"], self.receipt["candidate_manifest_sha256"],
+                        image, self.controller, self.epoch, now))
+
+    def finish(self, test_id, image, result):
+        name = result.get("container_name")
+        with self.checked() as (db, now):
+            if name and result.get("cleanup") == "removed":
+                db.execute("UPDATE team_dev_containers SET removed_at=? WHERE container_name=? AND run_id=?",
+                           (now, name, self.run_id))
+            fields = (self.run_id, test_id, self.pin["receipt_sha256"], self.receipt["candidate_manifest_sha256"],
+                      image, name, self.controller, self.epoch, now, dump(result))
+            db.execute("INSERT INTO team_dev_results VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                       (*fields, digest(dump(fields))))
+
+    def execute(self, spec):
+        from . import team_plan
+
+        scope = self.child["card"]["delivery_scope"]
+        tests = [isolated_runner.DevelopmentTest(**item) for item in spec["dev_tests"]]
+        paths = set(scope["read_scope"]).union(scope["write_scope"])
+        inputs = sorted(paths - {t.path for t in tests})
+        snapshot = team_plan._binding(scope)
+        policy = dict(acceptance_plan=self.parent["team"]["integration_acceptance_plan"],
+                      acceptance_paths=scope["read_scope"], tests=tests, inputs=inputs)
+        with self.checked() as (db, _):
+            done = {t["test_id"] for t in results(db, spec, self.pin)}
+            pending = db.execute("""SELECT container_name FROM team_dev_containers
+                                    WHERE run_id=? AND removed_at IS NULL""", (self.run_id,)).fetchall()
+        cleanup_pending = False
+        for (name,) in pending:
+            removed = isolated_runner.IsolatedRunner(snapshot, **policy).cleanup(name)
+            if removed["cleanup"] != "removed":
+                cleanup_pending = True
+                continue
+            with self.checked() as (db, now):
+                db.execute("UPDATE team_dev_containers SET removed_at=? WHERE container_name=?", (now, name))
+        for index, test in enumerate(tests, 1):
+            if test.test_id in done:
+                continue
+            print(f"隔離自測 {index}/{len(tests)}　{test.test_id}，每項最多 60 秒，含環境核驗可能超過 5 分鐘。",
+                  file=sys.stderr, flush=True)
+            try:
+                if cleanup_pending:
+                    raise LedgerError(30, "上次自測容器尚未確認移除，請修好隔離環境後接續原收件清理")
+                image = _image(self.manager)
+            except LedgerError as exc:
+                self.finish(test.test_id, None, dict(status="not_run", reason=_clean_reason(str(exc)), evidence=None))
+                continue
+            hashes = {p: self.receipt["files"]["candidate/" + p]["sha256"] for p in [*inputs, test.path]}
+            runner = isolated_runner.IsolatedRunner(snapshot, image_id=image, **policy)
+            result = runner.run(test.test_id, expected_hashes=hashes,
+                                before_create=lambda name: self.record(test.test_id, image, name))
+            if result["reason"] == "name_not_recorded":
+                # The runner deliberately conceals callback exceptions. Recheck the lease first.
+                with self.checked():
+                    raise LedgerError(30, "未記下自測容器名稱，請接續原收件")
+            cleanup_pending = result.get("cleanup") == "unconfirmed"
+            self.finish(test.test_id, image, result)
+        with self.checked() as (db, _):
+            return results(db, spec, self.pin, complete=True)
+
+
+def run(manager, parent, child, spec, pin, receipt):
+    with _writer(manager, "dev-" + digest(pin["run_id"])[:48]):
+        return _Session(manager, parent, child, pin, receipt).execute(spec)

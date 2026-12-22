@@ -60,6 +60,11 @@ def _team_card_text(card, joint, limits, analysis):
             f"可讀不可改　{'、'.join(readonly)}",
             f"{wait}，最多 {worker['max_rounds']} 輪，單輪逾時 {worker['timeout_seconds']} 秒",
         ])
+        if worker.get("dev_tests"):
+            lines.append("開發自測　在隔離容器執行，結果不算驗收。每項最多 60 秒，收件可能超過 5 分鐘。")
+            for test in worker["dev_tests"]:
+                note = "（測試檔由這位 Worker 修改）" if test["path"] in worker["write_scope"] else ""
+                lines.append(f"  • {test['test_id']}　{test['path']}{note}")
     return "\n".join(lines + [
         f"【派工上限】依序派工，合計最多 {rounds} 次。Worker 最長共 {seconds} 秒，含本機整合最長 {seconds + integration} 秒",
         f"【費用】{cost}",

@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from . import candidate_review, collaboration, delegate_workspace as dw, delivery_artifact, delivery_ledger
 from . import joint_report, joint_service, run_manager, safe_apply, shared_discussion, team_delivery
-from . import team_discussion, team_handoff, team_plan, team_posts, team_stage
+from . import team_dev_tests, team_discussion, team_handoff, team_plan, team_posts, team_stage
 from .db import connect_read_only, transaction
 from .delegate_card import delegate_card_text
 from .delegate_prepare import check_t5_cooldown, check_write_version, claude_write_adapter
@@ -146,7 +146,7 @@ def _prepare_workers(manager, repo, task, workers, config, existing):
     _require(isinstance(workers, list) and len(workers) == 2, "--workers-file 應為含兩位 Worker 的陣列", 2)
     specs = []
     limit = min(config.values["limits"]["max_task_bytes"], collaboration._MAX_TASK_BYTES)
-    allowed = (team_plan.DEFAULT_WORKER.keys() - {"profile"}) | {"participant", "write_scope", "depends"}
+    allowed = (team_plan.DEFAULT_WORKER.keys() - {"profile"}) | {"participant", "write_scope", "depends", "dev_tests"}
     for index, item in enumerate(workers):
         field = f"workers[{index}]"
         _require(isinstance(item, dict), f"{field} 應為含 participant、write_scope 的物件", 2)
@@ -213,7 +213,7 @@ def prepare(manager, repo, *, task_id, controller_id, task, controller_files, sh
                 worktree_root=root / "work", runs_root=manager.root)
             team_plan.propose_team(ledger, controller=snapshot, task_id=task_id, task=task, workers=specs,
                                    integration_acceptance_plan=plan, shared=shared, ttl_minutes=ttl_minutes,
-                                   card_id=_card_id(task_id, controller_id), max_task_bytes=limit)
+                                   card_id=_card_id(task_id, controller_id), max_task_bytes=limit, manager=manager)
             existing = _find(manager, task_id, controller_id)
         _discussion_init(ledger, task_id, existing["sha"], controller_id)
         proposal = _proposal(manager, existing)
@@ -324,6 +324,11 @@ def _guidance(manager, parent, controller_id, state, runs, discussion, *, db, no
     head = parent["head"]
     flags = _flags(parent["team"]["task_id"], controller_id, head)
     result = {}
+    pending = team_dev_tests.progress(db, parent["team"], state)
+    if pending and not state["stopped"] and not discussion["unprocessed"]:
+        return dict(stage="developing", next="accept_worker",
+                    next_step=f"mah team accept-worker{flags} --run-id {pending[0]}",
+                    message="隔離自測尚未完成。若收件已中斷，請用原 Run 接續。")
     if state["integration_run_id"]:
         result = _delivery_progress(manager, parent, state, discussion, flags, db=db, now=now)
     if not result:
@@ -575,7 +580,8 @@ def _round_card(manager, parent, spec, state, number, instructions):
         _require(child["grant_status"] == "ACTIVE", "這張輪次卡已失效，請核對團隊授權")
         _require(not waiting, "先用 mah team accept-worker 處理留言 " + "、".join(waiting))
         data = _restore_discussion(ledger, parent, joint)
-        task = team_plan._round_bytes(team, spec, number, joint["inputs"], joint["instructions"], data)
+        task = team_plan._round_bytes(team, spec, number, joint["inputs"], joint["instructions"], data,
+                                      joint.get("dev_feedback", ""))
         return child, task
     reason = state["reason"]
     if reason:
@@ -674,7 +680,7 @@ def _check_worker(manager, result, *, statement=False):
                    duration_seconds=elapsed if elapsed is not None else "未知", **usage)
     return no_change, details, dict(source="Worker 自述", summary=document["summary"], risks=[notes] if notes else [],
                                     open_questions=document["open_questions"],
-                                    boundary_attempts=usage["boundary_attempts"])
+                                    boundary_attempts=usage["boundary_attempts"]), receipt
 
 
 def _round_evidence(manager, result, sealed, receipt):
@@ -709,7 +715,7 @@ def accept_worker(manager, task_id, controller_id, *, run_id, close_reason=None,
                       and c["card"]["delivery_scope"]["joint_task"]["kind"] == "round"), None)
         _require(child, "請從 mah team status 選擇本任務的 Worker Run")
         result = _collect(manager, run_id)
-        no_change, details, statement = _check_worker(manager, result, statement=True)
+        no_change, details, statement, receipt = _check_worker(manager, result, statement=True)
         if close_reason is not None:
             posts = _close_review(manager.ledger, parent, controller_id, run_id, close_reason)
         else:
@@ -718,9 +724,26 @@ def accept_worker(manager, task_id, controller_id, *, run_id, close_reason=None,
                                       task_sha256=child["card"]["task_sha256"], plan=[])
             posts = _process_posts(manager.ledger, parent, run_id, manager,
                                    bool(statement["risks"] or statement["open_questions"]))
-        return dict(run_id=run_id, no_change=no_change, received=True, posts=posts, **details,
-                    notice="mah 只核對了檔案範圍和封存，沒有執行測試，請主控看差異並自己跑測試。",
-                    worker_statement=statement) | progress(manager, task_id, controller_id)
+        joint = child["card"]["delivery_scope"]["joint_task"]
+        role = joint["participant"]
+        spec = next(w for w in parent["team"]["workers"] if w["participant"] == role)
+        response = dict(run_id=run_id, no_change=no_change, received=True, posts=posts, **details,
+                        notice="mah 只核對了檔案範圍和封存，沒有執行測試，請主控看差異並自己跑測試。",
+                        worker_statement=statement)
+        if not spec.get("dev_tests"):
+            return response | progress(manager, task_id, controller_id)
+        if no_change:
+            prior = next((p for p in joint["inputs"] if p["participant"] == role), None)
+            with _snapshot(manager.database) as db:
+                previous = team_dev_tests.results(db, spec, prior, complete=True)
+            response.update(dev_tests=previous,
+                            notice="本輪未改檔，沿用上次隔離自測結果（如有），不算驗收。")
+            return response | progress(manager, task_id, controller_id)
+        pin = dict(run_id=run_id, receipt_sha256=result["delivery"]["receipt_sha256"])
+    # The Worker is sealed and its posts committed. Other participants can proceed.
+    tests = team_dev_tests.run(manager, parent, child, spec, pin, receipt)
+    response.update(dev_tests=tests, notice="隔離自測結果不算驗收，請主控看差異並決定是否另開一輪。")
+    return response | progress(manager, task_id, controller_id)
 
 
 def _board_writer(manager, task_id):
@@ -1050,7 +1073,8 @@ def _check_publication_budget(team, board):
             roles.append(worker["participant"])
         inputs = [dict(participant=p, round=1) for p in sorted(roles)]
         fixed = team_plan._round_bytes(team, worker, worker["max_rounds"], inputs, _round_instructions(""), b"")
-        _render(board, worker["participant"], len(board.records), team["max_task_bytes"] - len(fixed) - 1024)
+        budget = team["max_task_bytes"] - len(fixed) - 1024 - team_plan._feedback_reserve(worker)
+        _render(board, worker["participant"], len(board.records), budget)
 
 
 def _discussion_time(ledger, board):
