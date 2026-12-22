@@ -27,10 +27,10 @@ from .. import process_tree
 from ..delivery_protocol import runner as contained_runner
 from ..delivery_protocol.validator import ProtocolError
 from ..executable_path import refuse_inside_roots
-from ..ledger import (AGY_OUTPUT_CONFLICT, READ_ONLY_TEMPLATES, TARGET_ID, TEMPLATE_TIMEOUTS,
+from ..ledger import (AGY_OUTPUT_CONFLICT, READ_ONLY_TEMPLATES, TARGET_ID, TEMPLATE_TIMEOUTS, _team_kind,
                       EXECUTION_TERMINAL_STATES as TERMINAL_STATES,
                       LedgerError, event, path_identity, require_bound_workspace, timestamp, valid_id)
-from ..run_manager import (_bytes, _definite_spawn_error, _publish, _read, _result_document,
+from ..run_manager import (_bytes, _definite_spawn_error, _publish, _publish_round_posts, _read, _result_document,
                            _write_tree_is_empty, record_observation)
 from ..verifier import Verifier, _template_valid, requirements_for
 from .cli_common import (CAPTURE_STATES, InvocationPlan, _bundle_workspace_snapshot, _count, _invocation_snapshot,
@@ -432,7 +432,8 @@ class CliWorkerAdapter:
         refuse_inside_roots(executable, (snapshot.repo, cwd, snapshot.worktree_root, snapshot.runs_root))
         refuse_inside_roots(sys.executable, (snapshot.repo, cwd, snapshot.worktree_root, snapshot.runs_root))
         model, effort = run["model_requested"], run["effort_requested"]
-        argv = self.build_write_argv(executable, run_id=run_id, model=model, effort=effort)
+        team_round = _team_kind({"delivery_scope": scope}) == "round"
+        argv = self.build_write_argv(executable, run_id=run_id, model=model, effort=effort, team_round=team_round)
         prompt = (task + b"\n\n" + (
             "只用 Read 與 Edit 在核准範圍內工作。用 StructuredOutput 回傳單一結果，"
             "commands_run 必須是空陣列。\n").encode())
@@ -446,9 +447,9 @@ class CliWorkerAdapter:
             cli_version=version, stdin_file=prompt_path.name, prompt_sha256=sha256(prompt).hexdigest())
         plan = InvocationPlan(run_id, argv, cwd, run["workspace_kind"], timeout_s, dw.canonical(metadata),
                               snapshot.receipt_sha256, run["task_sha256"], model, effort, run["template"], prompt_path)
-        self.check_write(plan)
+        self.check_write(plan, team_round=team_round)
         manager = self.manager
-        audit = self.write_audit(cwd, version)
+        audit = self.write_audit(cwd, version, team_round=team_round)
         with TemporaryDirectory(prefix="delegate-stream-") as temporary:
             _publish(prompt_path, prompt)
             launch_scope = manager.claim_launch(run_id, invocation=plan.metadata)
@@ -609,6 +610,8 @@ class CliWorkerAdapter:
             capture["failure_reason"] = failure
         elif complete and raw is not None:
             capture.update(audit.metrics())
+            if audit.team_round:
+                _publish_round_posts(plan.stdin_file.parent, capture, audit.posts_raw)
         process = dict(**binding, owner_identity=owner, containment="windows-job" if os.name == "nt" else "linux-subreaper",
                        tree_empty=True, capture_complete=complete, capture_sha256=digest(capture))
         directory = plan.stdin_file.parent

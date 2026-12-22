@@ -62,7 +62,7 @@ def _invocation_snapshot(plan):
     return _workspace_snapshot(plan.cwd)
 
 
-def _response_schema(run_id, template, max_summary_chars):
+def _response_schema(run_id, template, max_summary_chars, *, team_round=False):
     payload = _json((TEMPLATES_DIR / template / "result.schema.json").read_bytes())
     properties = {
         "schema_version": {"const": "2.0"}, "run_id": {"const": run_id}, "template": {"const": template},
@@ -72,7 +72,11 @@ def _response_schema(run_id, template, max_summary_chars):
         "open_questions": {"type": "array", "items": {"type": "string"}},
         "template_payload": payload["properties"]["template_payload"],
     }
-    return {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
+    required = list(properties)
+    if team_round and template == "delegate-implement":
+        from ..team_posts import posts_schema
+        properties["posts"] = posts_schema()
+    return {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
 
 
 @dataclass(frozen=True)

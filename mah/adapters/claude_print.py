@@ -1,5 +1,6 @@
 """Claude Code print-mode Worker profiles."""
 from math import isfinite
+import json
 import ntpath
 import os
 from pathlib import Path
@@ -216,14 +217,14 @@ class ClaudePrintAdapter(CliWorkerAdapter):
             argv += ["--tools", ""]
         return tuple(argv)
 
-    def build_write_argv(self, executable, *, run_id, model, effort):
-        schema = _response_schema(run_id, "delegate-implement", self.manager.max_summary_chars)
+    def build_write_argv(self, executable, *, run_id, model, effort, team_round=False):
+        schema = _response_schema(run_id, "delegate-implement", self.manager.max_summary_chars, team_round=team_round)
         return (str(executable), "-p", "--output-format", "stream-json", "--verbose", "--model", model,
                 "--effort", effort, "--restricted", "--strict-mcp-config", "--safe-mode", "--disable-slash-commands",
                 "--permission-mode", "acceptEdits", "--permission-prompts", "none", "--no-session-persistence",
                 "--tools", ",".join(WRITE_TOOLS), "--json-schema", _bytes(schema).decode())
 
-    def check_write(self, plan):
+    def check_write(self, plan, *, team_round=False):
         try:
             metadata = _json(plan.metadata)
         except (ValueError, RecursionError):
@@ -234,7 +235,7 @@ class ClaudePrintAdapter(CliWorkerAdapter):
         executable = self.resolve_executable()
         if (not valid_id(TARGET_ID, plan.model) or plan.effort not in self.efforts
                 or plan.argv != self.build_write_argv(executable, run_id=plan.run_id, model=plan.model,
-                                                     effort=plan.effort)
+                                                     effort=plan.effort, team_round=team_round)
                 or any(word in token.lower() for token in plan.argv[1:] for word in FORBIDDEN_WORDS)):
             raise LedgerError(17, "Claude argv 不符固定寫入設定")
 
@@ -250,8 +251,8 @@ class ClaudePrintAdapter(CliWorkerAdapter):
             raise LedgerError(14, WRITE_VERSION_MISMATCH)
         return actual
 
-    def write_audit(self, workspace, version):
-        return ClaudeWriteAudit(workspace, version)
+    def write_audit(self, workspace, version, *, team_round=False):
+        return ClaudeWriteAudit(workspace, version, team_round=team_round)
 
     def check_readonly(self, plan):
         if plan.workspace_kind not in ("read_only", "disposable_worktree"):
@@ -347,12 +348,69 @@ def _outside_workspace(workspace, file_path):
         return True  # Different drives, or a relative path with no absolute root.
 
 
+def _raw_members(text):
+    """Split just one object level, leaving the bytes of each value for its own decoder.
+
+    Skip strings and track nesting iteratively so even excessively deep posts
+    can be isolated. The CLI envelope and all other fields still go through _json.
+    """
+    if not text.startswith("{") or not text.endswith("}"):
+        raise ValueError("Expected JSON object")
+    if not text[1:-1].strip(" \r\n\t"):
+        return
+    start = index = 1
+    depth = 0
+    while index < len(text):
+        char = text[index]
+        if char == '"':
+            _, index = json.decoder.scanstring(text, index + 1)
+            continue
+        if depth == 0 and (char == "," or index == len(text) - 1):
+            member = text[start:index].lstrip(" \r\n\t")
+            if not member.startswith('"'):
+                raise ValueError("Missing JSON key")
+            key, end = json.decoder.scanstring(member, 1)
+            value = member[end:].lstrip(" \r\n\t")
+            if not value.startswith(":"):
+                raise ValueError("Missing JSON separator")
+            yield key, value[1:].strip(" \r\n\t")
+            start = index + 1
+        elif char in "[{":
+            depth += 1
+        elif char in "]}":
+            depth -= 1
+        index += 1
+    if start != len(text):
+        raise ValueError("Unbalanced JSON object")
+
+
+def _round_event(text):
+    """Only the final structured result may carry a separate, untrusted posts field."""
+    fields, posts = [], []
+    for key, value in _raw_members(text.strip(" \r\n\t")):
+        if key == "structured_output" and value.startswith("{"):
+            result = []
+            for name, raw in _raw_members(value):
+                if name == "posts":
+                    posts.append('"posts":' + raw)
+                else:
+                    result.append(json.dumps(name) + ":" + raw)
+            value = "{" + ",".join(result) + "}"
+        fields.append(json.dumps(key) + ":" + value)
+    event = _json("{" + ",".join(fields) + "}")
+    if event.get("type") != "result":
+        return _json(text), None
+    return event, ("{" + ",".join(posts) + "}").encode()
+
+
 class ClaudeWriteAudit:
     """Audit complete JSON lines while the contained Worker is still running."""
 
-    def __init__(self, workspace, version):
+    def __init__(self, workspace, version, *, team_round=False):
         self.workspace = workspace
         self.version = version
+        self.team_round = team_round
+        self.posts_raw = b"{}" if team_round else None
         self.pending = b""
         self.initialized = False
         self.failure = None
@@ -372,7 +430,11 @@ class ClaudeWriteAudit:
 
     def _event(self, line):
         try:
-            event = _json(line.decode("utf-8-sig"))
+            text = line.decode("utf-8-sig")
+            if self.team_round:
+                event, posts = _round_event(text)
+            else:
+                event, posts = _json(text), None
         except (ValueError, RecursionError, UnicodeError):
             event = None
         if not isinstance(event, dict):
@@ -399,6 +461,7 @@ class ClaudeWriteAudit:
             return
         if event.get("type") == "result":
             self.final = event
+            self.posts_raw = posts
         for block in self._tool_blocks(event):
             self._audit_tool(block)
             if self.failure:

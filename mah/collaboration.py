@@ -30,10 +30,10 @@ from .delivery_protocol import runner as contained_runner
 from .delivery_protocol.validator import ProtocolError
 from .delivery_service import DeliveryService
 from .executable_path import refuse_inside_roots
-from .ledger import (DELEGATE_TEMPLATE, IDENTIFIER, RUN_ID, SHA256, LedgerError, bound_scope,
+from .ledger import (DELEGATE_TEMPLATE, IDENTIFIER, RUN_ID, SHA256, LedgerError, _team_kind, bound_scope,
                      digest as ledger_digest, grant_failure, path_identity, timestamp, valid_id)
 from .model_detect import parse_cli_version
-from .run_manager import _publish, _result_document, _write_tree_is_empty, check_write_task
+from .run_manager import _publish, _publish_round_posts, _result_document, _write_tree_is_empty, check_write_task
 
 _MAX_TASK_BYTES = 32 * 1024
 _JOINT_PROFILE = "offline-joint-v1"
@@ -1551,8 +1551,14 @@ def _run_contained_offline_process(manager, *, run_id, workspace, worker_input, 
 
 
 def _run_offline_writer(manager, *, run_id, workspace, task_sha256, timeout_seconds,
-                        invocation_hash, edits, scenario, summary):
+                        invocation_hash, edits, scenario, summary, posts_raw=None):
     """Run the deterministic offline writer once for an already claimed Run and publish its evidence."""
+    with closing(connect_read_only(manager.database)) as db:
+        grant = db.execute("""SELECT dispatch_scope_json FROM runs JOIN grants USING(grant_id)
+                              WHERE run_id=?""", (run_id,)).fetchone()
+        team_round = bool(grant and _team_kind(json.loads(grant[0] or "{}")) == "round")
+    if posts_raw is not None and (not team_round or not isinstance(posts_raw, bytes)):
+        raise LedgerError(2, "只有團隊輪次可附上離線留言")
     result_template = {
         "schema_version": "2.0",
         "run_id": run_id,
@@ -1566,12 +1572,18 @@ def _run_offline_writer(manager, *, run_id, workspace, task_sha256, timeout_seco
             "commands_run": [],
         },
     }
-    worker_input = json.dumps({
+    payload = {
         "workspace": str(workspace),
         "edits": edits,
         "result": result_template,
-    }, ensure_ascii=False).encode("utf-8")
-    worker_argv = (sys.executable, "-I", "-B", "-c", _OFFLINE_JOINT_WORKER, scenario)
+    }
+    script = _OFFLINE_JOINT_WORKER
+    if team_round:
+        # A separate frame prevents even malformed fake posts from corrupting the result.
+        payload["posts_hex"] = (b"{}" if posts_raw is None else b'{"posts":' + posts_raw + b"}").hex()
+        script += 'sys.stdout.buffer.write(b"\\n" + bytes.fromhex(payload["posts_hex"]))\n'
+    worker_input = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    worker_argv = (sys.executable, "-I", "-B", "-c", script, scenario)
     wait_limit = 0.2 if scenario == "timeout" else timeout_seconds
     try:
         owner, containment, returncode, termination, stdout = _run_contained_offline_process(
@@ -1625,8 +1637,13 @@ def _run_offline_writer(manager, *, run_id, workspace, task_sha256, timeout_seco
             parsed = None
         else:
             try:
-                parsed = json.loads(stdout.decode("utf-8"))
-            except (UnicodeError, ValueError):
+                if team_round:
+                    from .adapters.cli_common import _json
+                    result_bytes, separator, posts = stdout.partition(b"\n")
+                    parsed = _json(result_bytes.decode("utf-8")) if separator else None
+                else:
+                    parsed = json.loads(stdout.decode("utf-8"))
+            except (UnicodeError, ValueError, RecursionError):
                 parsed = None
         current_run = manager.ledger.get_run(run_id)
         if parsed is None:
@@ -1652,6 +1669,8 @@ def _run_offline_writer(manager, *, run_id, workspace, task_sha256, timeout_seco
             "truncated": False,
             "command_violation": False,
         }
+        if team_round:
+            _publish_round_posts(run_dir, capture, posts)
         capture_raw = dw.canonical(capture)
         capture_hash = dw._hash(capture_raw)
         process_receipt = {
