@@ -14,13 +14,13 @@ from uuid import uuid4
 
 from . import candidate_review, collaboration, delegate_workspace as dw, delivery_artifact, delivery_ledger
 from . import joint_report, joint_service, run_manager, safe_apply, shared_discussion, team_delivery
-from . import team_discussion, team_plan, team_posts, team_stage
+from . import team_discussion, team_handoff, team_plan, team_posts, team_stage
 from .db import connect_read_only, transaction
 from .delegate_card import delegate_card_text
 from .delegate_prepare import check_t5_cooldown, check_write_version, claude_write_adapter
 from .delivery_service import DeliveryService
 from .handoff_packet import identifier
-from .joint_handoff import _writer
+from .joint_handoff import _lease, _writer
 from .ledger import (DELEGATE_TEMPLATE, IDENTIFIER, LedgerError, _approved_scope, digest, dump,
                      path_identity, timestamp, valid_id)
 from .preflight import require_unsandboxed_dispatch
@@ -42,10 +42,11 @@ def _card_id(task_id, controller_id):
     return "team-" + digest(dump([task_id, controller_id]))[:48]
 
 
-def _find(manager, task_id, controller_id):
+def _find(manager, task_id, controller_id, *, lease=None, read=False):
     """Resolve case aliases and reject foreign joint tasks before touching storage."""
     with closing(connect_read_only(manager.database)) as db:
         db.execute("BEGIN")
+        head, packet, origin = team_handoff.identity(db, task_id, controller_id, lease, read=read)
         found = None
         for row in db.execute("SELECT * FROM cards WHERE task_key=? COLLATE NOCASE", (task_id,)):
             card = json.loads(row["content_json"])
@@ -56,7 +57,7 @@ def _find(manager, task_id, controller_id):
                      "任務代號已由其他任務使用，單一 Worker 任務請用 mah joint")
             if team.get("kind") != "team":
                 continue
-            _require(found is None and row["card_id"] == card["card_id"] == _card_id(task_id, controller_id)
+            _require(found is None and row["card_id"] == card["card_id"] == _card_id(task_id, origin)
                      and digest(row["content_json"]) == row["content_sha256"],
                      "團隊卡或主控代號不符，請核對原始提案")
             grant = db.execute("SELECT grant_id FROM grants WHERE card_id=?", (row["card_id"],)).fetchone()
@@ -65,14 +66,21 @@ def _find(manager, task_id, controller_id):
             else:
                 _require(row["status"] != "APPROVED", "團隊卡缺少授權紀錄，請檢查帳本")
                 found = dict(card=card, card_id=row["card_id"], team=team, sha=row["content_sha256"], grant_id=None)
-            found["card_status"] = row["status"]
+            found.update(card_status=row["status"], origin=origin, head=head, packet=packet)
+        if head:
+            _require(found and found["grant_id"] and found["sha"] == packet["card_sha256"]
+                     and team_handoff.grant_digest(found) == packet["grant_sha256"],
+                     "交接紀錄與原團隊卡或授權不符，請檢查帳本")
+            _check_controller(db, task_id, origin)
         return found
 
 
-def _parent(manager, task_id, controller_id):
-    parent = _find(manager, task_id, controller_id)
+def _parent(manager, task_id, controller_id, *, lease=None, action=None, decision=None):
+    parent = _find(manager, task_id, controller_id, lease=lease)
     _require(parent and parent["grant_id"], "請先用 mah team prepare 建立團隊卡，再由作者核准")
     _controller(manager.ledger, parent, controller_id)
+    if parent["head"] and action != "handoff":
+        team_handoff.guard(manager, parent, action, decision)
     return parent
 
 
@@ -163,14 +171,15 @@ def _prepare_workers(manager, repo, task, workers, config, existing):
 
 
 def prepare(manager, repo, *, task_id, controller_id, task, controller_files, shared, workers, plan,
-            ttl_minutes, config):
+            ttl_minutes, config, lease=None):
     with _writer(manager, task_id):
         ledger = manager.ledger
         _validate_controller(task_id, controller_id)
         _require(1 <= ttl_minutes <= ledger.limits.ttl_minutes, "請核對有效期間", 2)
+        existing = _find(manager, task_id, controller_id, lease=lease)
+        _require(not existing or not existing["head"], "已交接的任務只能接續原卡，請用 mah team takeover")
         root = _root(manager, task_id)
         repo = dw._directory(repo)
-        existing = _find(manager, task_id, controller_id)
         _require(isinstance(plan, list) and plan, "--plan-file 應為至少一項測試的陣列", 2)
         for i, test in enumerate(plan):
             try:
@@ -231,13 +240,15 @@ def progress(manager, task_id, controller_id):
     """Return the same instructions for an action, its retry and a read-only query."""
     current = status(manager, task_id, controller_id)
     return {key: current[key] for key in ("stage", "next_step", "message", "grant_id", "report_sha256", "expires_at",
-                                         "blockers", "stop_reason") if key in current}
+                                         "blockers", "stop_reason", "decision_steps", "next") if key in current}
 
 
-def status(manager, task_id, controller_id):
-    parent = _find(manager, task_id, controller_id)
+def status(manager, task_id, controller_id, *, lease=None):
+    parent = _find(manager, task_id, controller_id, lease=lease, read=True)
     _require(parent, "找不到團隊卡，請先執行 mah team prepare", 2)
     discussion = _discussion_status(manager.ledger, parent)
+    if parent["head"]:
+        discussion.update(controller_id=controller_id, handoff_epoch=parent["head"].handoff_epoch)
     if not parent["grant_id"]:
         return _proposal(manager, parent) | dict(discussion=discussion)
     state = team_plan.team_status(manager.ledger, parent["grant_id"])
@@ -250,24 +261,56 @@ def status(manager, task_id, controller_id):
                          run_id=scope["snapshot"]["run_id"], card_id=child["card"]["card_id"],
                          state=run["state"] if run else "unreserved", grant_status=child["grant_status"], gate=child["gate"],
                          reason=run["state_reason"] if run else None))
-    flags = f" --task-id {task_id} --controller-id {controller_id}"
-    if state["integration_run_id"]:
-        state.update(_delivery_progress(manager, parent, state, discussion, flags))
-    if discussion["open_disputes"]:
-        state.setdefault("blockers", [m["ref"] for m in discussion["open_disputes"]])
     for spec in parent["team"]["workers"]:
         worker = state["workers"][spec["participant"]]
         worker["depends"] = spec["depends"]
         worker["message"] = team_plan.REASONS.get(worker["reason"])
-    if "next_step" not in state:
-        state.update(_next(state, runs, discussion, parent["team"], flags))
+    state.update(_guidance(manager, parent, controller_id, state, runs, discussion))
+    if discussion["open_disputes"]:
+        state.setdefault("blockers", [m["ref"] for m in discussion["open_disputes"]])
     integrated = any(r["run_id"] == state["integration_run_id"] and r["gate"] for r in runs)
     return _proposal(manager, parent, integrated=integrated) | state | dict(runs=runs, discussion=discussion)
 
 
-def _next(state, runs, discussion, team, flags):
-    def step(text, stage="developing"):
-        return dict(stage=stage, next_step=text)
+def _flags(task_id, controller_id, head):
+    flags = f" --task-id {task_id} --controller-id {controller_id}"
+    return flags + (f" --lease {_lease(head)}" if head else "")
+
+
+def _guidance(manager, parent, controller_id, state, runs, discussion, *, review=None):
+    """One command projection for status, takeover, and all command receipts."""
+    head = parent["head"]
+    flags = _flags(parent["team"]["task_id"], controller_id, head)
+    result = _delivery_progress(manager, parent, state, discussion, flags) if state["integration_run_id"] else {}
+    if not result:
+        result = _next(state, runs, discussion, parent["team"], flags, leased=bool(head))
+    if not head:
+        return result
+    command = result["next_step"]
+    if not command.startswith("mah team "):
+        # At a stop or a terminal outcome the only safe command is a read.
+        result.update(message=command, next_step="mah team status" + flags)
+    action = result["next_step"].split()[2]
+    if action == "integrate":
+        if review is None:
+            with team_handoff._checked():
+                _, review = team_handoff._checkpoint(manager, parent)
+        if review:
+            result.update(next="review_controller_changes",
+                          next_step=command + " --confirm-controller-sha256 <已檢閱的完整雜湊>",
+                          message="請逐檔檢閱差異，確認後才可填入 controller_review_sha256 整合", **review)
+            return result
+    labels = {"status": "inspect", "accept-worker": "accept_worker", "decide": "await_user_decision",
+              "post": "resolve_dispute", "recover": "recover_apply"}
+    outcomes = {"awaiting_decision": "await_user_decision", "completed": "done", "write_expired": "expired_unapplied",
+                "rolled_back": "writeback_stopped", "rejected": "rejected"}
+    result.setdefault("next", outcomes.get(result["stage"], labels.get(action, action)))
+    return result
+
+
+def _next(state, runs, discussion, team, flags, *, leased):
+    def step(text, stage="developing", **extra):
+        return dict(stage=stage, next_step=text, **extra)
 
     if state["stopped"]:
         why = team_plan.REASONS[state["stop_reason"]]
@@ -276,10 +319,19 @@ def _next(state, runs, discussion, team, flags):
         return step(why, "stopped")
     for run in runs:
         if run["state"] in ("RUNNING", "LAUNCHING", "SUBMISSION_UNKNOWN"):
+            if leased:
+                return step("mah team status" + flags, next="observe", message="等待原 Run，勿重派")
             return step("等待原 Run，勿重派。用 mah team status" + flags + " 查詢")
         if run["state"] in ("RESERVED", "PREPARED", "COLLECTING", "unreserved") and run["grant_status"] != "CLOSED":
             if run["kind"] == "integration":
                 return step("mah team integrate" + flags)
+            if leased:
+                if run["state"] == "COLLECTING":
+                    return step(f"mah team accept-worker{flags} --run-id {run['run_id']}")
+                spec = next(w for w in team["workers"] if w["participant"] == run["participant"])
+                edits = " --edits-file <修改檔.json>" if spec["adapter"] == "fake" else ""
+                return step(f"mah team dispatch{flags} --worker {run['participant']} --round {run['round']}{edits}",
+                            message="請沿用原指示和輸入檔")
             return step(f"以原指示及輸入檔接續 mah team dispatch{flags} --worker {run['participant']} --round {run['round']}")
     pending = discussion["unprocessed"]
     review = discussion["needs_review"]
@@ -293,12 +345,17 @@ def _next(state, runs, discussion, team, flags):
                 worker.update(can_dispatch=False, reason="unprocessed", message=action)
         return step(action)
     if review:
-        return step(f"檢查留言後執行 mah team accept-worker{flags} --run-id {review[0]} --close-reason <公開理由>")
+        command = f"mah team accept-worker{flags} --run-id {review[0]} --close-reason <公開理由>"
+        return step(command, message="請先檢查留言") if leased else step("檢查留言後執行 " + command)
     if issues:
         issue = issues[0]
-        action = ("先詢問作者，再用 mah team decide" + flags + " --decision-ref <作者答覆代號>"
-                  if issue["status"] == "pending_user" else "主控裁決用 mah team post" + flags + " --request-id <發言代號>")
-        return step(f"{action} --body-file <JSON檔> 處理 {issue['ref']}")
+        if issue["status"] == "pending_user":
+            prompt, action = "先詢問作者，再用 ", f"mah team decide{flags} --decision-ref <作者答覆代號>"
+        else:
+            prompt, action = "主控裁決用 ", f"mah team post{flags} --request-id <發言代號>"
+        command = action + " --body-file <JSON檔>"
+        message = f"{prompt}{command} 處理 {issue['ref']}"
+        return step(command, message=message) if leased else step(message)
     if state["can_integrate"]:
         return step("mah team integrate" + flags)
     for spec in team["workers"]:
@@ -312,6 +369,11 @@ def _next(state, runs, discussion, team, flags):
             if (worker["stale"] or not worker["latest"]) and worker["reason"] in ("exhausted", "insufficient_time"):
                 return step(f"{role} {team_plan.REASONS[worker['reason']]}。請作者重新出卡")
     return step(team_plan.REASONS[state["integration_reason"]])
+
+
+def _failed_acceptance(events):
+    return any(e["kind"] in ("discarded", "invalidated") and e["payload"]["reason"] == "verification_failed"
+               for e in events)
 
 
 def _delivery_progress(manager, parent, state, discussion, flags):
@@ -342,8 +404,7 @@ def _delivery_progress(manager, parent, state, discussion, flags):
             _require(phase in ("aborted", "rolled_back"), "寫回狀態不明，請保留帳本與備份並停止操作", 20)
             outcome = "寫回已撤回" if phase == "rolled_back" else "寫回已中止，未寫入"
             return dict(stage="rolled_back", writeback=write, next_step=f"{outcome}。請核對專案，需繼續時重新出卡")
-        if any(e["kind"] in ("discarded", "invalidated") and e["payload"]["reason"] == "verification_failed"
-               for e in events):
+        if _failed_acceptance(events):
             return dict(stage="acceptance_failed", next_step="mah team accept" + flags,
                         message="獨立驗收未通過。此指令只顯示原測試紀錄，請告知作者並重新出卡")
         if view["gate"] == "pending":
@@ -358,6 +419,10 @@ def _delivery_progress(manager, parent, state, discussion, flags):
             team_plan.verify_run(db, manager._run(db, run_id), events[0]["payload"], now, completed_integration=True)
             state.update(team_plan._project(db, parent, now, completed_integration=True))
         if state["stopped"]:
+            if state["stop_reason"] == "expired" and not view["verified"] and view["validity"] == "valid":
+                reason = "團隊授權已過期，無法首次驗收。請重新提案並核准，或由作者拒絕這份整合"
+                reject = f"mah team reject{flags} --decision-ref final:<決定代號> --reason <作者理由>"
+                return dict(stage="stopped", message=reason, next_step=reject if parent["head"] else f"{reason}。{reject}")
             return {}
         if not view["verified"]:
             return dict(stage="pending_acceptance", next_step="mah team accept" + flags)
@@ -373,6 +438,13 @@ def _delivery_progress(manager, parent, state, discussion, flags):
         document = team_delivery._document(DeliveryService(manager).journal, run_id, sha)
         blockers = document["receipt"]["blockers"]
         args = f"{flags} --report-sha256 {sha} --decision-ref final:<決定代號> --reason <作者理由>"
+        if parent["head"]:
+            commands = dict(reject="mah team reject" + args)
+            if not blockers:
+                commands["apply"] = "mah team apply" + args
+            return dict(stage="awaiting_decision", report_sha256=sha, expires_at=expires, blockers=blockers,
+                        next_step="mah team report" + flags, decision_steps=commands,
+                        message="請作者審閱原報告。只有作者明確決定後，才可填入該次決定代號和理由。")
         choices = ("仍有未解決項目，不能採納。" if blockers else f"作者明確採納並套用才執行 mah team apply{args}。")
         return dict(stage="awaiting_decision", report_sha256=sha, expires_at=expires, blockers=blockers,
                     next_step=f"請作者審閱完整報告（可用 mah team report{flags} 取回）。{choices}若作者拒絕，執行 mah team reject{args}")
@@ -464,9 +536,9 @@ def _round_card(manager, parent, spec, state, number, instructions):
     return child, issued["task"]
 
 
-def dispatch(manager, task_id, controller_id, *, worker, number, instructions, edits, config, posts=None):
-    with _writer(manager, task_id):
-        parent = _parent(manager, task_id, controller_id)
+def dispatch(manager, task_id, controller_id, *, worker, number, instructions, edits, config, posts=None, lease=None):
+    with team_handoff.DispatchLock(manager, task_id, controller_id, lease) as lock:
+        parent = _parent(manager, task_id, controller_id, lease=lease, action="dispatch")
         state = _state(manager, parent)["workers"][worker]
         spec = next(w for w in parent["team"]["workers"] if w["participant"] == worker)
         if spec["adapter"] == "fake":
@@ -490,14 +562,16 @@ def dispatch(manager, task_id, controller_id, *, worker, number, instructions, e
                      "任務或疊加來源與輪次卡不符，請檢查快照和目前已驗收的交付")
             for source in _overlays(manager, inputs):
                 delivery_artifact.verify_delivery(source.delivery)
+            launch = lock.launch
             if spec["adapter"] == "fake":
-                _run_fake(manager, child, task, edits, posts=posts)
+                _run_fake(launch, child, task, edits, posts=posts)
             else:
-                adapter = claude_write_adapter(config, spec["model"], spec["effort"], manager=manager)
-                manager.dispatch(adapter, grant_id=child["grant_id"], run_id=snapshot.run_id, repo_root=snapshot.repo,
-                                 template=DELEGATE_TEMPLATE, model=spec["model"], effort=spec["effort"], task=task,
-                                 workspace=snapshot.workspace, worktree_root=manager.database.parent / "team",
-                                 timeout_s=spec["timeout_seconds"])
+                adapter = claude_write_adapter(config, spec["model"], spec["effort"], manager=launch)
+                launch.dispatch(adapter, grant_id=child["grant_id"], run_id=snapshot.run_id, repo_root=snapshot.repo,
+                                template=DELEGATE_TEMPLATE, model=spec["model"], effort=spec["effort"], task=task,
+                                workspace=snapshot.workspace, worktree_root=manager.database.parent / "team",
+                                timeout_s=spec["timeout_seconds"])
+        lock.resume()
         result = _collect(manager, snapshot.run_id)
         _check_worker(manager, result)
         return dict(run_id=snapshot.run_id, state=result["state"], reason=result["state_reason"],
@@ -555,9 +629,9 @@ def _round_evidence(manager, result, sealed, receipt):
     return delivery_artifact._json(raw), delivery_artifact._json(capture)
 
 
-def accept_worker(manager, task_id, controller_id, *, run_id, close_reason=None):
+def accept_worker(manager, task_id, controller_id, *, run_id, close_reason=None, lease=None):
     with _writer(manager, task_id):
-        parent = _parent(manager, task_id, controller_id)
+        parent = _parent(manager, task_id, controller_id, lease=lease, action="accept-worker")
         _state(manager, parent)
         child = next((c for c in _children(manager, parent) if c["run"] and c["run"]["run_id"] == run_id
                       and c["card"]["delivery_scope"]["joint_task"]["kind"] == "round"), None)
@@ -579,14 +653,15 @@ def _board_writer(manager, task_id):
     return _writer(manager, "posts-" + digest(task_id)[:48])
 
 
-def integrate(manager, task_id, controller_id):
+def integrate(manager, task_id, controller_id, *, lease=None, confirmation=None):
     with _writer(manager, task_id), _board_writer(manager, task_id):
-        parent = _parent(manager, task_id, controller_id)
+        parent = _parent(manager, task_id, controller_id, lease=lease, action="integrate")
         state = _state(manager, parent)
         discussion = _discussion_status(manager.ledger, parent)
         _require(not discussion["unprocessed"], "尚有留言未處理，請先執行 mah team accept-worker")
         _require(not discussion["needs_review"], "請檢查不合格留言並以 --close-reason 結案")
         _require(not discussion["open_disputes"], "尚有技術異議或需求歧義，請由主控裁決或記錄作者決定")
+        team_handoff.confirm_integration(manager, parent, state, confirmation)
         return _integrate(manager, parent, state) | progress(manager, task_id, controller_id)
 
 
@@ -625,13 +700,14 @@ def _test_logs(manager, task_id, run_id, tests):
     return tests
 
 
-def accept(manager, task_id, controller_id):
+def accept(manager, task_id, controller_id, *, lease=None):
     with _writer(manager, task_id):
-        parent = _parent(manager, task_id, controller_id)
+        parent = _parent(manager, task_id, controller_id, lease=lease, action="accept")
         run_id = team_delivery._run_id(manager, parent["grant_id"])
         current = progress(manager, task_id, controller_id)
         tests = None
         if current["stage"] != "acceptance_failed":
+            _require(not parent.get("failure_only"), "失敗驗收紀錄已變更，請核對帳本", 20)
             tests = team_delivery.accept(manager, _root(manager, task_id), parent["grant_id"])
             current = progress(manager, task_id, controller_id)
         tests = _test_logs(manager, task_id, run_id, tests)
@@ -684,14 +760,17 @@ def _existing_report(manager, grant_id, run_id, self_tests):
     return document
 
 
-def report(manager, task_id, controller_id, *, self_tests=None):
+def report(manager, task_id, controller_id, *, self_tests=None, lease=None):
     with _writer(manager, task_id):
-        parent = _parent(manager, task_id, controller_id)
+        parent = _parent(manager, task_id, controller_id, lease=lease, action="show-report")
         _check_self_tests(self_tests)
         grant_id = parent["grant_id"]
         run_id = team_delivery._run_id(manager, grant_id)
         document = _existing_report(manager, grant_id, run_id, self_tests)
-        if document is None:
+        if parent.get("pinned_report"):
+            _require(document and document["report_sha256"] == parent["pinned_report"],
+                     "交接後只能取回作者看過的原報告，不可更換自測內容。請省略 --self-tests-file")
+        elif document is None:
             document = team_delivery.report(manager, _root(manager, task_id), grant_id, self_tests=self_tests)
         patch = manager._directory(run_id) / "delivery" / run_id / "artifact.patch"
         return progress(manager, task_id, controller_id) | dict(
@@ -699,10 +778,16 @@ def report(manager, task_id, controller_id, *, self_tests=None):
             blockers=document["receipt"]["blockers"])
 
 
-def _finish(manager, task_id, controller_id, operation, **kwargs):
+def _finish(manager, task_id, controller_id, action, *, lease=None, **kwargs):
     with _writer(manager, task_id):
-        parent = _parent(manager, task_id, controller_id)
-        result = operation(manager, _root(manager, task_id), parent["grant_id"], **kwargs)
+        parent = _parent(manager, task_id, controller_id, lease=lease, action=action, decision=kwargs)
+        replay = parent.get("decision_replay")
+        if replay:
+            service = DeliveryService(manager)
+            result = safe_apply.status(service, replay) if action == "apply" else service.result(replay)
+        else:
+            operation = {"apply": team_delivery.apply, "reject": team_delivery.reject, "recover": team_delivery.recover}
+            result = operation[action](manager, _root(manager, task_id), parent["grant_id"], **kwargs)
         output = (result or {}) | progress(manager, task_id, controller_id)
         if output.get("phase") == "recovery_required":
             output["error"] = output.get("message", "寫回尚未復原，請核對衝突與備份")
@@ -710,15 +795,15 @@ def _finish(manager, task_id, controller_id, operation, **kwargs):
 
 
 def apply(manager, task_id, controller_id, **decision):
-    return _finish(manager, task_id, controller_id, team_delivery.apply, **decision)
+    return _finish(manager, task_id, controller_id, "apply", **decision)
 
 
 def reject(manager, task_id, controller_id, **decision):
-    return _finish(manager, task_id, controller_id, team_delivery.reject, **decision)
+    return _finish(manager, task_id, controller_id, "reject", **decision)
 
 
-def recover(manager, task_id, controller_id):
-    return _finish(manager, task_id, controller_id, team_delivery.recover)
+def recover(manager, task_id, controller_id, *, lease=None):
+    return _finish(manager, task_id, controller_id, "recover", lease=lease)
 
 
 def _check_body(body, decision):
@@ -744,9 +829,9 @@ def _check_body(body, decision):
         _require(isinstance(body.get(key), str) and body[key].strip(), f"body.{key} 應為非空白文字", 2)
 
 
-def post(manager, task_id, controller_id, *, request_id, body, decision=False, manual=False, confirm=None):
-    with _board_writer(manager, task_id):
-        parent = _parent(manager, task_id, controller_id)
+def post(manager, task_id, controller_id, *, request_id, body, decision=False, manual=False, confirm=None, lease=None):
+    with team_handoff.publication_lock(manager, task_id, lease):
+        parent = _parent(manager, task_id, controller_id, lease=lease, action="decide" if decision else "post")
         state = _state(manager, parent)
         _require(not state["integration_run_id"], "整合已開始，請查看整合 Run")
         if decision:
@@ -798,7 +883,10 @@ def _discussion_init(ledger, task_id, card_sha256, controller_id):
         _check_controller(db, task_id, controller_id)
 
 
-def _check_controller(db, task_id, controller_id):
+def _check_controller(db, task_id, controller_id, parent=None):
+    if parent:
+        team_handoff.recheck(db, parent, controller_id)
+        controller_id = parent["origin"]
     row = db.execute("SELECT controller_id FROM team_controllers WHERE task_id=?", (task_id,)).fetchone()
     if not row or row[0] != controller_id:
         raise LedgerError(10, "主控代號與團隊紀錄不符，請使用出卡時的代號")
@@ -806,7 +894,8 @@ def _check_controller(db, task_id, controller_id):
 
 def _controller(ledger, parent, controller_id):
     with closing(connect_read_only(ledger.database)) as db:
-        _check_controller(db, parent["team"]["task_id"], controller_id)
+        db.execute("BEGIN")
+        _check_controller(db, parent["team"]["task_id"], controller_id, parent)
 
 
 def _board(ledger, parent, db=None):
@@ -889,7 +978,7 @@ def _publish(ledger, parent, controller_id, body, *, request_id, decision=False)
     key = (task, actor, request_id)
     request_sha = digest(dump(body))
     with transaction(ledger.database) as db:
-        _check_controller(db, task, controller_id)
+        _check_controller(db, task, controller_id, parent)
         store, snapshot = _board(ledger, parent, db)
         saved = db.execute("""SELECT request_sha256, ref FROM team_publications
                               WHERE task_id=? AND actor=? AND request_id=?""", key).fetchone()
@@ -907,7 +996,8 @@ def _publish(ledger, parent, controller_id, body, *, request_id, decision=False)
         if decision:
             receipt = store.post_user_decision(body, expected=snapshot.head, db=db)
         else:
-            receipt = store.post_controller(controller_id, 0, [body], expected=snapshot.head, db=db)
+            epoch = parent["head"].handoff_epoch if parent["head"] else 0
+            receipt = store.post_controller(controller_id, epoch, [body], expected=snapshot.head, db=db)
         ref, = receipt.refs
         db.execute("INSERT INTO team_publications VALUES (?,?,?,?,?)", (*key, request_sha, ref))
         return dict(request_id=request_id, ref=ref)
@@ -1012,7 +1102,7 @@ def _close_review(ledger, parent, controller_id, run_id, reason):
     if not reason.replace("[REDACTED]", "").strip():
         raise LedgerError(2, "請附上可公開的結案理由")
     with transaction(ledger.database) as db:
-        _check_controller(db, task, controller_id)
+        _check_controller(db, task, controller_id, parent)
         saved = _saved_posts(db, task, run_id)
         if saved and saved.get("reason") == reason:
             return saved
@@ -1146,6 +1236,7 @@ def _integrate(manager, parent, status):
     if not child:
         sealed = _seal_integration(manager, parent, status, controller, root / "reviews" / uuid4().hex)
         review = _check_integration(sealed, team, inputs, confirmations)
+    team_handoff.check_seal(parent, review)
     writes = sorted(set(team_plan._all_paths(team)) - set(team["shared"]))
     edits = joint_service._changed(sealed.path / "candidate", sealed.path / "base", writes)
     changes = review["candidate"]["changes"]

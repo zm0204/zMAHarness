@@ -2,7 +2,11 @@
 
 只有作者明確要求時才開團隊。主控和兩位 Worker 各自修改不同的檔案，共用一張團隊卡，最後由作者對整份報告做一次決定。預設用離線替身 `fake`。只有一位 Worker 時請用 [共同開發](joint.md)。
 
-以下是一個離線範例。從能執行 `python -B -m mah` 的目錄操作，把範例檔以 UTF-8 存在該目錄。`source` 是本機 Git 專案，已提交 `main.txt`、`one.txt`、`two.txt`，原文各為一行 `base`。每次新任務換一個 `--task-id`，同一任務沿用原來的任務和主控代號。尖括號要連同內容替換為實際輸出。執行程式或寫回時遵守沙盒檢查。
+以下是一個離線範例。從能執行 `python -B -m mah` 的目錄操作，把範例檔以 UTF-8 存在該目錄。`source` 是本機 Git 專案，已提交 `main.txt`、`one.txt`、`two.txt`，原文各為一行 `base`。每次新任務換一個 `--task-id`，同一任務沿用原代號，交接後換用新主控代號。尖括號要連同內容替換為實際輸出。執行程式或寫回時遵守沙盒檢查。
+
+## 額度快用完時怎麼交接
+
+先存檔、停用延後寫入，查 `status` 核對進度，再用 `handoff` 指定新主控。交接成功就停止操作。接手者在同一台電腦用 `takeover` 取得租約，依 `next_step` 接續，每個推進指令都要帶現任 `--controller-id` 和 `--lease`。交接不重置輪數或延長期限，詳見[團隊任務的主控交接](handoff.md#團隊任務的主控交接)。
 
 ## 1. 出卡，等作者核准
 
@@ -158,7 +162,7 @@ python -B -m mah team integrate --task-id sample --controller-id lead
 python -B -m mah team accept --task-id sample --controller-id lead
 ```
 
-`report` 的 `--self-tests-file` 可省略。只填實際開發自測，依角色列出 `test_id`、`status`，狀態可為 `passed`、`failed`、`skipped`、`error`、`timed_out` 或 `unknown`。自測不計入獨立驗收。驗收和討論未變時，省略自測或重送相同內容會取回同一份報告。更改自測會產生新版，須重新交給作者看。
+`report` 的 `--self-tests-file` 可省略。只填實際開發自測，依角色列出 `test_id`、`status`，狀態可為 `passed`、`failed`、`skipped`、`error`、`timed_out` 或 `unknown`。自測不計入獨立驗收。驗收和討論未變時，省略自測或重送相同內容會取回同一份報告。未交接的任務更改自測會產生新版，須重新交給作者看。交接後等待作者決定時只能取回原報告，不得用其他自測替換。
 
 `self-tests.json`
 
@@ -197,7 +201,7 @@ python -B -m mah team status --task-id sample --controller-id lead
 | `discussion.needs_review` | 檢查 `posts.issues` 後以原 `accept-worker` 加 `--close-reason <公開理由>` 結案，不代發留言 |
 | `pending_controller`、`pending_user` | 前者用 `post` 裁決，後者先問作者再用 `decide` |
 | `can_integrate` | 確認主控已實作，再用 `integrate` |
-| `stopped` | 查 `stop_reason`、`failed_runs`。失敗或狀態不明先查紀錄，過期、關閉或遭取代先核對授權。告知作者，若要重開須重新出卡核准 |
+| `stopped` | 查 `stop_reason`、`failed_runs`。失敗或狀態不明先查紀錄，過期、關閉或遭取代先核對授權。若團隊授權過期時整合已過閘門但尚未驗收，作者仍可拒絕。若要重開須重新出卡核准 |
 | `pending_acceptance` | 待驗收，執行 `accept` |
 | `acceptance_failed` | 驗收未過，重送 `accept` 只取回失敗紀錄，不會重跑測試。請作者決定是否重新出卡 |
 | `acceptance_expired` | 重驗同一候選，依序 `accept`、`report`、請作者重看 |
