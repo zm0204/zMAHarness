@@ -392,9 +392,10 @@ def verify_delivery(sealed):
 
 
 @_receipt_errors
-def collect_candidate(run, snapshot, execution_evidence):
+def collect_candidate(run, snapshot, execution_evidence, *, allow_no_change=False):
     """Seal one candidate per Run, or verify/reuse a previously published seal.
 
+    An opted-in team round may return None for a verified empty change set.
     Caller retains SealedDelivery.receipt_sha256 in trusted control state. C4/C5
     will persist it and publish events; this primitive never changes Run state.
     """
@@ -454,10 +455,12 @@ def collect_candidate(run, snapshot, execution_evidence):
                          "after_sha256": None if after is None else after["sha256"],
                          "before_bytes": 0 if before is None else before["bytes"],
                          "after_bytes": 0 if after is None else after["bytes"]}
-    if not changes:
+    if not changes and not allow_no_change:
         _fail("no_change")
     if set(declared) != changes.keys():
         _fail("changed_files differs from full inventory")
+    if not changes:
+        return None
     if (len(changes) > limits.max_changed_paths
             or any(c["after_bytes"] > limits.max_after_file_bytes for c in changes.values())
             or sum(c["after_bytes"] for c in changes.values()) > limits.max_after_total_bytes):

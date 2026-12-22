@@ -330,3 +330,8 @@
 !/mah/team_discussion.py
 !/tests/v2/test_team_discussion.py
 !/tests/v2/test_team_discussion_process.py
+!/mah/team_plan.py
+!/tests/v2/test_team_plan.py
+!/tests/v2/test_team_plan_collection.py
+!/tests/v2/test_team_plan_display.py
+!/tests/v2/test_team_plan_flow.py

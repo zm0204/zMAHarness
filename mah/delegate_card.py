@@ -11,12 +11,65 @@ LIMITS = {
 }
 
 
+def _acceptance_commands(plan):
+    return "；".join(f"{t['test_id']}（工作目錄 {t['cwd_relative']}）{json.dumps(t['argv'], ensure_ascii=False)}"
+                    for t in plan)
+
+
+def _team_card_text(card, joint, limits, analysis):
+    if joint["kind"] != "team":
+        action = (f"{joint['participant']} 第 {joint['round']} 輪" if joint["kind"] == "round"
+                  else "本機整合")
+        return "\n".join([
+            f"【zMAHarness 團隊衍生卡】{joint['task_id']} · {action}",
+            f"【授權來源】沿用團隊卡 {joint['joint_card_id']} 的授權 {joint['joint_grant_id']}，無需再次核准",
+        ])
+
+    workers = joint["workers"]
+    controller = joint["controller"]["write_scope"]
+    paths = set(controller).union(joint["shared"], *(w["write_scope"] for w in workers))
+    rounds = sum(w["max_rounds"] for w in workers)
+    seconds = sum(w["max_rounds"] * w["timeout_seconds"] for w in workers)
+    integration = joint["integration_timeout_seconds"]
+    cost = "事前未知，依 CLI 回報。"
+    if workers[0]["adapter"] == workers[1]["adapter"]:
+        cost += "兩位 Worker 使用同一家服務時，額度可能共用。"
+    lines = [
+        "【zMAHarness 共同開發團隊卡】",
+        f"【專案】{card['repo_root']}",
+        f"【任務】{joint['task_id']} · {joint['task']}",
+        f"【有效期限】核准後有效 {card['ttl_minutes']} 分鐘",
+        f"【主控負責】{'、'.join(controller)}",
+    ]
+    for worker in workers:
+        depends = "、".join(worker["depends"])
+        wait = f"須等 {depends} 的成果通過驗收" if depends else "不必等其他人"
+        readonly = sorted(paths.difference(worker["write_scope"]))
+        lines.extend([
+            f"【{worker['participant']}】{worker['adapter']} · 模型 {worker['model']} · 思考程度 {worker['effort']}"
+            f" · CLI 版本 {worker.get('cli_version', '不適用（離線替身）')}",
+            f"負責修改　{'、'.join(worker['write_scope'])}",
+            f"可讀不可改　{'、'.join(readonly)}",
+            f"{wait}，最多 {worker['max_rounds']} 輪，單輪逾時 {worker['timeout_seconds']} 秒",
+        ])
+    return "\n".join(lines + [
+        f"【派工上限】依序派工，合計最多 {rounds} 次。Worker 最長共 {seconds} 秒，含本機整合最長 {seconds + integration} 秒",
+        f"【費用】{cost}",
+        "【權限】Worker 只能修改自己負責的既有檔案，不能新增或刪除檔案、執行指令或連網",
+        f"【規模上限】{limits}",
+        f"【檢查政策】核心檢查。{analysis}",
+        "【核准後】每一輪派工和整合都不再詢問。一輪失敗，整個團隊就停下，不會自動重試",
+        "【仍由你決定】釐清有歧義的需求、變更範圍、最後是否採納並套用。未經你同意不會寫回專案",
+        f"【整合】由 mah 在本機執行一次，最長 {integration} 秒，不送任何模型",
+        f"【整合後獨立驗收】{_acceptance_commands(joint['integration_acceptance_plan'])}",
+    ])
+
+
 def _joint_card_text(card, scope, target, limits, analysis):
     joint = scope["joint_task"]
     integrated = joint.get("integrated") is True
     plan = scope["acceptance_plan"] if integrated else joint.get("integration_acceptance_plan", ())
-    tests = "；".join(f"{t['test_id']}（工作目錄 {t['cwd_relative']}）{json.dumps(t['argv'], ensure_ascii=False)}"
-                     for t in plan)
+    tests = _acceptance_commands(plan)
     lines = [
         "【zMAHarness 共同開發整合卡】" if integrated else "【zMAHarness 共同開發】",
         f"【專案】{card['repo_root']}",
@@ -48,12 +101,14 @@ def _joint_card_text(card, scope, target, limits, analysis):
 
 def delegate_card_text(card):
     scope = card["delivery_scope"]
-    target = card["allowed_targets"][0]
-    files = "、".join(f"{ACTIONS[action]} {path}" for path, action in sorted(scope["write_scope"].items()))
-    context = "、".join(sorted(set(scope["read_scope"]) - scope["write_scope"].keys()))
     limits = "、".join(f"{scope['limits'][key]:,} {label}" for key, label in LIMITS.items())
     modules = "、".join(module["name"] for module in scope["policy"]["modules"])
     analysis = f"外掛程式分析（{modules}）" if modules else "未做外掛程式分析"
+    if scope.get("joint_task", {}).get("version") == 2:
+        return _team_card_text(card, scope["joint_task"], limits, analysis)
+    target = card["allowed_targets"][0]
+    files = "、".join(f"{ACTIONS[action]} {path}" for path, action in sorted(scope["write_scope"].items()))
+    context = "、".join(sorted(set(scope["read_scope"]) - scope["write_scope"].keys()))
     if "joint_task" in scope:
         return _joint_card_text(card, scope, target, limits, analysis)
     model = f"【模型】{target['model']}"
