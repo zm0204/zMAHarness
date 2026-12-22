@@ -29,6 +29,8 @@ from .team_discussion import TASK_POST
 ACTIONS = {"accept_and_apply": "採納並套用", "request_changes": "要求修改", "reject": "拒絕"}
 _RESULTS = {"passed": "通過", "failed": "失敗", "skipped": "略過", "error": "錯誤",
             "timed_out": "逾時", "unknown": "未知"}
+_DEV_RESULTS = {"passed": "通過", "failed": "失敗", "not_run": "沒有執行", "unknown": "結果未確認",
+                "incomplete": "未完整執行"}
 _CORE = {"integrity": "完整性", "paths": "路徑", "scope": "範圍", "size": "大小",
          "secret_patterns": "敏感字串"}
 _CATEGORIES = {None: "無", "finding_high": "高風險或嚴重發現", "core_failed": "核心檢查失敗",
@@ -247,7 +249,15 @@ def _team_participants(subject, summary):
             _require(_text(part["adapter"]) and type(rounds) is list and 1 <= len(rounds) <= 3, "無效的輪次紀錄")
             latest = None
             for number, row in enumerate(rounds, start=1):
-                _fields(row, "run_id", "round", "changed", *_METRICS)
+                _fields(row, "run_id", "round", "changed", *_METRICS, optional=("dev_tests",))
+                if "dev_tests" in row:
+                    tests = row["dev_tests"]
+                    _require(row["changed"] and type(tests) is list and 1 <= len(tests) <= 5, "無效的隔離自測")
+                    for test in tests:
+                        _fields(test, "test_id", "path", "status", "reason")
+                        _require(_identifier(test["test_id"]) and _text(test["path"])
+                                 and test["status"] in tuple(_DEV_RESULTS)
+                                 and (test["reason"] is None or _text(test["reason"])), "隔離自測紀錄無效")
                 _require(_identifier(row["run_id"]) and row["run_id"] not in runs and type(row["changed"]) is bool
                          and type(row["round"]) is int and row["round"] == number, "輪次不連續或 Run 重複")
                 _metrics(row)
@@ -516,6 +526,8 @@ def _render_team(r):
                   "基準清單 " + s["base_manifest_sha256"], "候選收據 " + s["candidate_sha256"],
                   "整合修補檔 " + s["candidate_patch_sha256"]])
     workers = summary["workers"]
+    isolated = any("dev_tests" in row for worker in workers.values() for row in worker["rounds"])
+    source = "主控自述（不算驗收）" if isolated else "開發自測（不列入驗收）"
     for role in ("controller", *_WORKERS):
         if role == "controller":
             part, label, changes, patch = summary[role], "主控", s["controller_changes"], s["controller_patch_sha256"]
@@ -530,10 +542,16 @@ def _render_team(r):
                 edits.append(f"檔案模式 {diff['before_mode']} → {diff['after_mode']}")
             lines.append(f"  • {path}　" + "、".join(edits))
         lines.extend(["修補檔 " + patch,
-                      "開發自測（不列入驗收）　" + ("、".join(tests) or "無紀錄")])
+                      source + "　" + ("、".join(tests) or "無紀錄")])
         for row in part.get("rounds", ()):
             change = "有改檔" if row["changed"] else "未改檔（確認輪）"
             lines.append(f"  第 {row['round']} 輪　{change}　{_usage(row)}")
+            if row.get("dev_tests"):
+                lines.append("    mah 在隔離容器執行（不算驗收）")
+                for test in row["dev_tests"]:
+                    note = "（測試檔由這位 Worker 修改）" if test["path"] in part["write_scope"] else ""
+                    reason = "　" + test["reason"] if test["reason"] else ""
+                    lines.append(f"    • {test['test_id']}　{test['path']}{note}　{_DEV_RESULTS[test['status']]}{reason}")
     lines.extend(["", "每輪用時從啟動算到該輪結束，包含等待收件與檢查的時間。"])
     if len({w["adapter"] for w in workers.values()}) == 1:
         lines.append("兩位 Worker 使用同一家服務，額度可能共用。")

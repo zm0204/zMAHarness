@@ -1,5 +1,7 @@
 *
 !/mah/team_service.py
+!/mah/team_dev_tests.py
+!/tests/v2/test_team_dev_tests.py
 !/tests/v2/test_team_author.py
 !/tests/v2/test_team_commands.py
 !/tests/v2/test_team_examples.py

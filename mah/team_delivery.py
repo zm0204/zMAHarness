@@ -14,7 +14,7 @@ import re
 from uuid import uuid4
 
 from . import delegate_workspace as dw, delivery_artifact as artifact, joint_report, joint_service
-from . import joint_recovery, safe_apply, team_discussion, team_plan, team_stage
+from . import joint_recovery, safe_apply, team_dev_tests, team_discussion, team_plan, team_stage
 from .db import connect_read_only
 from .delivery_ledger import (CLOCK_ERROR, ENDED, TEAM_ONLY, TERMINAL_EVIDENCE, JointConfirmation,
                               _decision_grant, _events, _latest_joint_report, _require_joint_approval,
@@ -292,6 +292,9 @@ def _rounds(db, journal, parent, head):
             run_id=row["run_id"], round=joint["round"], changed=changed,
             duration_seconds=joint_service._elapsed(row["launched_at"], row["finished_at"]),
             total_tokens=capture.get("total_tokens"), cost_usd=capture.get("cost_usd")))
+        spec = next(w for w in parent["team"]["workers"] if w["participant"] == joint["participant"])
+        if changed and spec.get("dev_tests"):
+            rounds[joint["participant"]][-1]["dev_tests"] = team_dev_tests.results(db, spec, row, complete=True)
     return rounds
 
 

@@ -150,6 +150,8 @@ T4 與 T5 可用 `mah route --task delegate_implement --mode worktree` 檢查具
 主控與一位 Worker 分工時用 `mah joint`。只有作者明確要求主控和兩位 Worker 組隊開發時，才依 [團隊開發](references/team.md) 用 `mah team` 管理輪次、討論、整合與寫回。
 
 實測每派一輪連收件約多 1 分鐘、約 0.08 美元，兩位 Worker 目前輪流執行。主控幾分鐘內能做完的工作就不派。分工清楚、各自有足夠工作量且能獨立驗收時才值得派。每輪收件後，主控先開啟 `patch_path` 看差異、在隔離副本自己跑測試，再看 `worker_statement` 的風險與未解問題，決定是否需要下一輪。
+可在每位 Worker 的 `dev_tests` 列出最多五個既有的 Python 測試檔。先核對[隔離自測的設定與限制](references/team.md#選用隔離自測)。未設定時不需要 Docker。收件可能超過五分鐘，請查看進度或用原 Run 接續中斷的收件。自測不算驗收，主控看完結果再決定是否開下一輪。
+
 核准後首次發言或派工自動建立可引用的任務需求。規格不明時主控和 Worker 都可提出 ambiguity，由作者回答後用 decide 記錄。
 
 以下沿用[團隊範例](references/team.md#2-主控發言派工與收件)的留言編號。各列只列必填欄位，實作請替換成當前可見的 `parent` 與作者實際決定的代號。
