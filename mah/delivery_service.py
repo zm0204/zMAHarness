@@ -424,7 +424,10 @@ class DeliveryService:
                     if current['state'] == 'COLLECTING':
                         self.manager._change(db, current, 'FAILED', reason='delivery_collection_failed',
                                              evidence={'diagnostic_sha256': digest(str(exc))})
-                raise LedgerError(30, '交付收集失敗，診斷證據已保留') from exc
+                reason = '交付收集失敗，診斷證據已保留'
+                if isinstance(exc, LedgerError) and str(exc).startswith('Delivery: ' + artifact.PATCH_TOO_LARGE):
+                    reason = artifact.PATCH_TOO_LARGE + '，' + reason
+                raise LedgerError(30, reason) from exc
             owner_path.unlink(missing_ok=True)
             if sealed is None:
                 with transaction(self.manager.database) as db:

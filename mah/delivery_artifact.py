@@ -4,7 +4,9 @@ ExecutionBinding hashes come from the controller, never from Worker JSON. The
 controller must observe a contained process tree; C5 owns that launcher/wiring.
 Adversarial handle replacement remains deferred by spec §9.
 """
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from time import sleep
 from datetime import datetime, timezone
 from hashlib import sha256
 from functools import wraps
@@ -53,6 +55,61 @@ class SealedDelivery:
     run_id: str
     path: Path
     receipt_sha256: str
+
+
+INTEGRATION_ID = "integrated-" + "0" * 32
+PATCH_TOO_LARGE = "補丁大小超過上限"
+
+
+def _windows_units(path):
+    return len(str(path).encode("utf-16-le")) // 2
+
+
+def _long_paths_enabled():
+    import ctypes
+    return bool(getattr(ctypes.windll.ntdll, "RtlAreLongPathsEnabled", lambda: False)())
+
+
+def _state_limit(run_id, paths, *, modules=False, long_paths=False, team=None, joint=None):
+    # Git for Windows can still be limited even if Python supports long paths.
+    root = Path("runs") / run_id
+    stores = [root / "collector" / "c2-xxxxxxxx" / "roundtrip" / "objects.git"]
+    if team:
+        review = Path("team") / ("task-" + team) / "reviews" / ("0" * 32) / ".pending-xxxxxxxx"
+        stores.append(review / "tmpxxxxxxxx" / "controller" / "objects.git")
+    if joint:
+        review = Path("joint") / ("pair-" + joint) / "review-archive" / ("0" * 32)
+        stores.append(review / "tmpxxxxxxxx" / "controller" / "objects.git")
+    # Even with extended file paths, keep Git's working and init directories
+    # within the legacy directory budget. Account for the state separator too.
+    longest = max(map(_windows_units, stores))
+    if long_paths:
+        return 247 - 1 - longest
+    pack = "pack-" + "0" * 40 + ".pack"
+    suffix = longest + 1 + _windows_units(Path("objects") / "pack" / pack)
+    pending = root / ".pending" / ("delivery-" + run_id)
+    targets = [pending / "evidence" / "process.receipt.json", pending / "delivery.receipt.json",
+               root / "verification" / ("0" * 64) / "verification.receipt.json"]
+    targets.extend(pending / "candidate" / p for p in paths if isinstance(p, str))
+    if team or joint:
+        archive = review / "archive" if team else review / (".pending-" + joint)
+        worker = archive / ("worker-1" if team else "worker")
+        targets.append(worker / "evidence" / "process.receipt.json")
+        targets.extend(worker / "candidate" / p for p in paths if isinstance(p, str))
+    if modules:
+        targets.append(root / "checks" / ("0" * 32 + ".pending") / "reports" / ("0" * 64 + ".sarif"))
+    suffix = max(suffix, max(map(_windows_units, targets)) + len(".0123456789abcdef.tmp"))
+    return 259 - 1 - suffix  # MAX_PATH minus NUL and the separator after state_dir
+
+
+def check_state_path(state, paths=(), *, run_id=INTEGRATION_ID, modules=False, team=None, joint=None):
+    if os.name != "nt":
+        return
+    limit = _state_limit(run_id, paths, modules=modules, long_paths=_long_paths_enabled(), team=team, joint=joint)
+    size = _windows_units(os.path.abspath(state))
+    if size > limit:
+        raise dw.LedgerError(2, f"Windows 狀態資料夾路徑目前長度 {size}，上限 {limit}（UTF-16 單位）。"
+                               "請將設定檔 [paths] 的 state_dir 改到較短的本機路徑，或縮短專案內的相對路徑。")
 
 
 def _fail(reason):
@@ -213,8 +270,12 @@ class _Git:
                      "-c", "core.quotePath=true", "-c", "core.fsmonitor=false", "-c", "diff.relative=false",
                      "-c", "diff.noprefix=false", "-c", "commit.gpgSign=false", "-c", "core.hooksPath=" + str(self.empty),
                      "-c", "core.attributesFile=" + str(self.config), "-c", "fastimport.unpackLimit=1"]
-        self.run("init", "--bare", "--object-format=sha1", "--template=" + str(self.empty), str(self.store))
-        self.argv += ["--git-dir=" + str(self.store)]
+        # Every invocation runs inside the private root. Git for Windows also
+        # caps the length of GIT_DIR independently of long file support.
+        if os.name == "nt" and _long_paths_enabled():
+            self.argv += ["-c", "core.longpaths=true"]
+        self.run("init", "--bare", "--object-format=sha1", "--template=" + str(self.empty), self.store.name)
+        self.argv += ["--git-dir=" + self.store.name]
         self.env["GIT_ATTR_SOURCE"] = self.run("mktree").decode().strip()
 
     def run(self, *args, data=(), maximum=32 * MIB, index=None):
@@ -233,6 +294,8 @@ class _Git:
                 if reader.is_alive():
                     _fail("private Git timed out")
                 if len(output[0]) > maximum:
+                    if args[:2] == ("diff", "--patch"):
+                        _fail(PATCH_TOO_LARGE + "；artifact not truncated")
                     _fail("Git output exceeds budget; artifact not truncated")
                 if process.wait(timeout=30) != 0:
                     _fail("private Git command failed: " + args[0])
@@ -412,6 +475,26 @@ def verify_delivery(sealed):
     return receipt
 
 
+@contextmanager
+def _scratch(collector):
+    # Leave persistent locks to normal Run cleanup. Never seal after a cleanup failure.
+    temporary = TemporaryDirectory(dir=collector, prefix="c2-")
+    try:
+        yield temporary.name
+    except BaseException:
+        for delay in (0, 0.05, 0.2):
+            if delay:
+                sleep(delay)
+            try:
+                temporary.cleanup()
+                break
+            except OSError:
+                pass
+        raise
+    else:
+        temporary.cleanup()
+
+
 @_receipt_errors
 def collect_candidate(run, snapshot, execution_evidence, *, allow_no_change=False):
     """Seal one candidate per Run, or verify/reuse a previously published seal.
@@ -506,7 +589,7 @@ def collect_candidate(run, snapshot, execution_evidence, *, allow_no_change=Fals
         dw._directory(collector)
     else:
         collector.mkdir()
-    with TemporaryDirectory(dir=collector, prefix="c2-") as temporary:
+    with _scratch(collector) as temporary:
         store = _Git(Path(temporary) / "build")
         base_tree, _ = store.tree(pending / "base", base, receipt["modes"], "base")
         candidate_tree, _ = store.tree(pending / "candidate", candidate, candidate_modes, "candidate")

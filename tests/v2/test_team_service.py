@@ -59,9 +59,9 @@ class TeamCase(unittest.TestCase):
             prefix = f"python -B -m mah --config {path} "
             self.assertEqual(shlex.split(prefix), ["python", "-B", "-m", "mah", "--config", str(self.config)])
             for row in (result, result.get("decision_steps", {}), *result.get("workers", {}).values()):
-                for key in ("next_step", "message", "show_card", "apply", "reject"):
+                for key in ("next_step", "message", "show_card", "apply", "reject", "error"):
                     if isinstance(row.get(key), str):
-                        self.assertNotRegex(row[key], r"mah (team|card|grant|audit) ")
+                        self.assertNotRegex(row[key], r"mah (team|joint|card|grant|audit) ")
                         row[key] = row[key].replace(prefix, "mah ")
             return result
         return out.getvalue()

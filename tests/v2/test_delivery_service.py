@@ -109,7 +109,7 @@ class DeliveryServiceTests(unittest.TestCase):
         self.mode['mode'] = mode
         (self.deployed / 'mode.json').write_bytes(dw.canonical(self.mode))
 
-    def prepare(self, *, modules=False, run_id=None, extra_reads=()):
+    def prepare(self, *, modules=False, run_id=None, extra_reads=(), limits=None):
         self.run_id = run_id or 'run-' + uuid4().hex
         self.snapshot = dw.prepare_snapshot(self.repo, self.run_id, ['answer.txt', 'obsolete.txt', *extra_reads],
             [dict(path=p, action=a) for p, a in
@@ -120,9 +120,9 @@ class DeliveryServiceTests(unittest.TestCase):
         config = [dict(argv=[sys.executable, '-I', '-B', str(self.script)], name='fixture-checker',
                        version='1.2', ruleset_sha256='a' * 64)] if modules else []
         self.policy = dict(kind='diff', modules=config, module_roots=[str(self.deployed)],
-                           core_version='directory-v1', limits=vars(artifact.DeliveryLimits()))
+                           core_version='directory-v1', limits=vars(limits or artifact.DeliveryLimits()))
         self.plan = [dict(test_id='answer', argv=TOY_TEST, cwd_relative='.', environment_policy_sha256=digest({}))]
-        scope = snapshot_scope(self.snapshot, self.policy, self.plan)
+        scope = snapshot_scope(self.snapshot, self.policy, self.plan, limits=limits)
         card_id = 'card-' + uuid4().hex
         card = self.ledger.create_card(card_id, repo_root=self.repo, task_key='toy-' + uuid4().hex,
             trigger_ids=['T5'], prepare_mode='explicit', allowed_templates=['delegate-implement'],
@@ -275,6 +275,32 @@ print(json.dumps(report))
     def decide(self, accepted=True, **changes):
         document = self.decision_document(accepted) | changes
         return self.service.decide(self.run_id, self.write('decision.json', document), accepted=accepted)
+
+    def test_patch_over_limit_survives_locked_scratch_and_later_cleanup(self):
+        self.prepare(limits=artifact.DeliveryLimits(max_patch_bytes=1))
+        cleanup_now = TemporaryDirectory.cleanup
+        attempts = []
+        held = []
+
+        def busy(folder):
+            path = Path(folder.name)
+            if path.parent.name == 'collector':
+                attempts.append(path)
+                held.append(folder)
+                raise PermissionError('in use')
+            cleanup_now(folder)
+
+        with patch.object(TemporaryDirectory, 'cleanup', busy), self.assertRaisesRegex(LedgerError, '補丁大小超過上限') as caught:
+            FakeAdapter(payload={}).dispatch_delivery(self.manager, self.grant, self.run_id, edit_plan='toy-update')
+        self.assertEqual(caught.exception.code, 30)
+        self.assertGreater(len(attempts), 1)
+        self.assertEqual(self.ledger.get_run(self.run_id)['state'], 'FAILED')
+        self.assertFalse(self.service._find(self.run_id))
+        self.assertFalse(list(self.snapshot.control.parent.rglob('SEALED')))
+        self.now += timedelta(days=3)
+        self.assertEqual(cleanup(self.manager, self.config, apply=True)['runs'][0]['action'], 'deleted')
+        self.assertFalse(attempts[0].exists())
+        held[0].cleanup()
 
     def test_e1_core_export_verify_accept_idempotent_and_busy(self):
         result = self.dispatch()

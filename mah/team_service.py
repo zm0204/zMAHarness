@@ -10,6 +10,7 @@ from dataclasses import asdict
 from datetime import datetime
 import json
 from pathlib import Path
+from subprocess import TimeoutExpired
 from time import monotonic
 from uuid import uuid4
 
@@ -206,6 +207,7 @@ def prepare(manager, repo, *, task_id, controller_id, task, controller_files, sh
             _require(dump(requested) == dump(card), "同一任務的提案內容不同，請核對原卡或改用新任務代號")
         else:
             paths = [*controller_files, *shared, *(p for w in specs for p in w["write_scope"])]
+            delivery_artifact.check_state_path(manager.database.parent, paths, team=task_id)
             _require(len(dw._paths(paths)) == len(paths), "團隊檔案範圍重複，請重新分配", 2)
             snapshot = dw.prepare_snapshot(
                 repo, "controller-" + uuid4().hex, sorted(set(paths) - set(controller_files)),
@@ -432,6 +434,20 @@ def _failed_acceptance(events):
                for e in events)
 
 
+def _source_warning(journal, row):
+    try:
+        journal._source_binding(journal._seal(row))
+    except FileNotFoundError:
+        return "找不到專案目錄或核對所需檔案，無法確認專案內容，不能採納。請檢查路徑或拒絕。"
+    except delivery_ledger.SourceChanged:
+        return "專案已變動，這份報告不能採納；可以拒絕，或把專案還原到出卡時的內容。"
+    except LedgerError:
+        return "無法核對專案檔案、HEAD 或 index，不能採納。可拒絕，或檢查 Git 狀態並還原出卡時的內容。"
+    except (OSError, TimeoutExpired, ValueError, TypeError, KeyError):
+        return "無法核對專案內容，不能採納。請檢查路徑、讀取權限與 Git 狀態，或拒絕。"
+    return ""
+
+
 def _delivery_progress(manager, parent, state, discussion, flags, *, db, now):
     """Decisions and interrupted writes outlive both the grant and the acceptance window."""
     run_id = state["integration_run_id"]
@@ -492,19 +508,21 @@ def _delivery_progress(manager, parent, state, discussion, flags, *, db, now):
             or pin["discussion_head"] != discussion["head"]):
         return dict(stage="pending_report", expires_at=expires, next_step="mah team report" + flags)
     sha = pin["report_sha256"]
-    document = team_delivery._document(DeliveryService(manager).journal, run_id, sha)
+    journal = DeliveryService(manager).journal
+    document = team_delivery._document(journal, run_id, sha)
     if now < document["receipt"]["reported_at"]:
         return dict(stage="clock_error", next_step=delivery_ledger.CLOCK_ERROR)
     blockers = document["receipt"]["blockers"]
+    warning = _source_warning(journal, row)
     args = f"{flags} --report-sha256 {sha} --decision-ref final:<決定代號> --reason <作者理由>"
     if parent["head"]:
         commands = dict(reject="mah team reject" + args)
-        if not blockers:
+        if not blockers and not warning:
             commands["apply"] = "mah team apply" + args
         return dict(stage="awaiting_decision", report_sha256=sha, expires_at=expires, blockers=blockers,
                     next_step="mah team report" + flags, decision_steps=commands,
-                    message="請作者審閱原報告。只有作者明確決定後，才可填入該次決定代號和理由。")
-    choices = ("仍有未解決項目，不能採納。" if blockers else f"作者明確採納並套用才執行 mah team apply{args}。")
+                    message=warning + "請作者審閱原報告。只有作者明確決定後，才可填入該次決定代號和理由。")
+    choices = warning or ("仍有未解決項目，不能採納。" if blockers else f"作者明確採納並套用才執行 mah team apply{args}。")
     return dict(stage="awaiting_decision", report_sha256=sha, expires_at=expires, blockers=blockers,
                 next_step=f"請作者審閱完整報告（可用 mah team report{flags} 取回）。{choices}若作者拒絕，執行 mah team reject{args}")
 

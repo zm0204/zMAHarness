@@ -29,7 +29,7 @@ from .atomic_io import atomic_write
 from .delegate_card import delegate_card_text
 from .delegate_prepare import check_t5_cooldown, check_write_version, claude_write_adapter
 from .db import connect_read_only
-from .delivery_artifact import DeliveryLimits, _modes, _authorization as artifact_authorization
+from .delivery_artifact import DeliveryLimits, check_state_path, _modes, _authorization as artifact_authorization
 from .delivery_ledger import (CLOCK_ERROR, ENDED, bind_joint_verification, current_report, joint_expiry,
                               previous_decision)
 from .delivery_service import DeliveryService, digest as service_digest, snapshot_scope
@@ -113,6 +113,8 @@ def prepare(manager, storage, repo, *, task_id, task, controller_files, worker_f
             acceptance_plan, ttl_minutes=120, timeout_seconds=None, worker_adapter="fake", worker_model=None,
             worker_effort=None, config=None):
     """Reserve the pair, then create (but never approve) the joint card."""
+    controller_files, worker_files, shared = list(controller_files), list(worker_files), list(shared)
+    check_state_path(manager.database.parent, [*controller_files, *worker_files, *shared], joint=task_id)
     plan = normalize_plan(acceptance_plan)
     if timeout_seconds is None:
         timeout_seconds = 180 if worker_adapter == "claude-print" else 60
@@ -135,8 +137,8 @@ def prepare(manager, storage, repo, *, task_id, task, controller_files, worker_f
         _require(worker_adapter == "fake" and worker_model is None and worker_effort is None,
                  "只有明確指定 claude-print 才能選擇 Worker 模型與思考程度", 2)
     pair = collaboration.prepare_pair(
-        repo, storage, task_id=task_id, controller_files=list(controller_files),
-        worker_files=list(worker_files), shared=list(shared),
+        repo, storage, task_id=task_id, controller_files=controller_files,
+        worker_files=worker_files, shared=shared,
         worker_runs_root=manager.root, shared_visibility=True,
     )
     proposal = collaboration.propose_joint_task(

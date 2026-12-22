@@ -221,6 +221,13 @@ class AuthorCommands(unittest.TestCase):
                             git("-c", "user.name=Fixture", "-c", "user.email=test@example.com", "-c",
                                 "commit.gpgSign=false", "-c", "core.hooksPath=disabled", "commit", "--allow-empty", "-qm", "head")
                         before = source.read_bytes(), git("ls-files", "--stage"), git("rev-parse", "HEAD")
+                        status = self.read_only_status()
+                        for result in ([status, self.c.call("takeover")] if leased else [status]):
+                            self.assertIn("專案已變動，這份報告不能採納；可以拒絕，或把專案還原到出卡時的內容",
+                                          result.get("message", result["next_step"]))
+                            choices = result["decision_steps"] if leased else result["next_step"]
+                            self.assertNotIn("apply", choices)
+                            self.assertIn("reject", choices)
                         error = self.decide("apply", 20)["error"]
                         self.assertIn("已變動", error)
                         self.assertIn("拒絕", error)
@@ -248,6 +255,23 @@ class AuthorCommands(unittest.TestCase):
                 self.assertFalse(self.decisions())
                 self.assertEqual(self.c.call("reject", *DECIDE)["stage"], "rejected")
                 self.assertNotIn("report_sha256", self.decisions()[0])
+
+    def test_ended_before_integration_needs_no_rejection(self):
+        for reason in ("closed", "superseded"):
+            self.reset(self.rounds)
+            if reason == "closed":
+                self.c.cli("grant", "close", self.grant)
+            else:
+                original = self.c.common
+                self.c.common = ["--task-id", "early-replacement", "--controller-id", "lead"]
+                card = self.c.prepare()
+                self.c.cli("grant", "approve", card["card_id"], "--sha", card["card_sha256"], "--via", "codex_prompt")
+                self.c.common = original
+            before = self.db.read_bytes()
+            result = self.c.call("reject", *DECIDE, code=12)
+            self.assertEqual(result["stop_reason"], reason)
+            self.assertEqual(result["error"], "任務已結束，專案沒有改變，不需要再拒絕")
+            self.assertEqual(before, self.db.read_bytes())
 
     def test_finished_tasks_never_record_rejection(self):
         for leased in (False, True):
@@ -433,7 +457,14 @@ class AuthorCommands(unittest.TestCase):
                   patch("mah.cleanup.utc_now", return_value=now)):
                 self.joint.mah("joint", "accept", *args)
                 self.assertEqual(self.joint.mah("joint", "status", *args)["next"], "report")
-                self.joint.mah("joint", "reject", *args, *DECIDE, "--report-sha256", self.jsha, expect=10)
+                with redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()):
+                    code = cli.main(["--config", str(self.c.config), "joint", "reject", *args, *DECIDE,
+                                     "--report-sha256", self.jsha])
+                self.assertEqual(code, 10)
+                command = shlex.split(err.getvalue().split("。", 1)[1])
+                self.assertEqual(command, ["python", "-B", "-m", "mah", "--config", str(self.c.config),
+                                           "joint", "reject", *args, "--decision-ref", "final:<決定代號>",
+                                           "--reason", "<作者理由>"])
                 self.assertFalse(self.decisions())
                 self.joint.mah("joint", "reject", *args, *DECIDE)
                 self.assertNotIn("report_sha256", self.decisions()[0])

@@ -350,13 +350,17 @@ def check_seal(parent, review):
         joint_checkpoint.verify_seal(review, parent.get("expected_changes"))
 
 
+class StatusHint(str):
+    """Distinguish a generated fallback from a participant's own summary."""
+
+
 def _summary(value):
     return value if packet._summary(value) else None
 
 
 def _discussion(board):
     issues = [dict(ref=item["ref"], kind=item["kind"], actor=item["actor"], status=item["status"],
-                   summary=_summary(item["summary"]) or "請在本機用 mah team status 查看這則討論")
+                   summary=_summary(item["summary"]) or StatusHint("請在本機用 mah team status 查看這則討論"))
               for item in board["open_disputes"]]
     return dict(unprocessed=board["unprocessed"], needs_review=board["needs_review"], open_disputes=issues)
 
@@ -394,10 +398,10 @@ def _observe(manager, db, parent, *, transferring):
         if current["stage"] == "stopped":
             guidance["stop_reason"] = state["stop_reason"]
         if (current["next"] in ("review_controller_changes", "reject", "observe", "controller_edit")
-                or current["stage"] in ("stopped", "clock_error")):
+                or current["stage"] in ("stopped", "clock_error", "awaiting_decision")):
             guidance["message"] = current["message"]
     title = _summary(team["task"].strip().partition("\n")[0].strip())
-    return pins, dict(task=title or "請在本機用 mah team status 核對原卡", task_sha256=digest(team["task"]),
+    return pins, dict(task=title or StatusHint("請在本機用 mah team status 核對原卡"), task_sha256=digest(team["task"]),
                       card_sha256=parent["sha"], expires_at=parent["expires_at"],
                       controller_scope=team["controller"]["write_scope"], shared=team["shared"],
                       workers=workers, stale=state["stale"], runs=rows, discussion=discussion,

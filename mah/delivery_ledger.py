@@ -409,6 +409,10 @@ def require_run_evidence(db, run, state, evidence):
                  'A failure must bind an invalidation, discard or rejection')
 
 
+class SourceChanged(LedgerError):
+    """A completed comparison found a different source."""
+
+
 class DeliveryLedger:
     def __init__(self, ledger, runs_root):
         self.ledger, self.database = ledger, ledger.database
@@ -472,10 +476,12 @@ class DeliveryLedger:
         snapshot = validator.decode_json(dw._read(sealed.path, 'snapshot.receipt.json', 32 * 1024 * 1024, check_streams=True))
         source = validator.decode_json(dw._read(sealed.path, 'source.manifest.json', 32 * 1024 * 1024, check_streams=True))
         repo = Path(snapshot['repo_path'])
-        _require(dw._identity(dw._directory(repo)) == snapshot['repo_identity'], 'Source identity changed; invalidate')
+        if dw._identity(dw._directory(repo)) != snapshot['repo_identity']:
+            raise SourceChanged(20, 'Source identity changed; invalidate')
         observed = dw._source(repo, snapshot['read_scope'], snapshot['write_scope'],
                               dw._limits(snapshot['limits']), source['excluded'])[0]
-        _require(observed == source, 'Selected source or HEAD/index changed; invalidate')
+        if observed != source:
+            raise SourceChanged(20, 'Selected source or HEAD/index changed; invalidate')
 
     def show(self, delivery_id):
         with closing(connect(self.database)) as db:

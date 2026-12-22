@@ -69,7 +69,10 @@ def _checked(function):
 
 
 def _run_id(manager, team_grant_id):
-    run_id = team_plan.team_status(manager.ledger, team_grant_id)["integration_run_id"]
+    state = team_plan.team_status(manager.ledger, team_grant_id)
+    run_id = state["integration_run_id"]
+    if not run_id and state["stop_reason"] in ("closed", "superseded"):
+        raise LedgerError(12, ENDED)
     _require(run_id, "請先完成團隊整合與收集", 10)
     return run_id
 

@@ -2,13 +2,14 @@
 from argparse import Namespace
 from contextlib import closing
 from datetime import timedelta
+from itertools import count
 import json
 from pathlib import Path
 import unittest
 from unittest.mock import patch
 
 import test_joint_service
-from mah import joint_handoff as host, joint_service as joint, safe_apply
+from mah import collaboration, joint_handoff as host, joint_service as joint, safe_apply
 from mah.db import connect_read_only, transaction
 from mah.handoff_packet import HandoffError, METRICS
 from mah.ledger import LedgerError
@@ -56,7 +57,9 @@ class JointHandoffTests(unittest.TestCase):
                 self.blocked(action, lease)
             release(run_id, process)
 
-        with patch.object(manager, "mark_write_releasing", side_effect=while_waiting) as waiting:
+        # Charge one poll interval per clock read, independent of controller latency.
+        with (patch.object(collaboration, "_offline_clock", side_effect=count(0, 0.02)),
+              patch.object(manager, "mark_write_releasing", side_effect=while_waiting) as waiting):
             self.dispatch()
         waiting.assert_called_once()
         after = self.read()
