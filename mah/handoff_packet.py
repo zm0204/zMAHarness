@@ -225,9 +225,47 @@ def validate_worker(worker, *, live=False):
         require(metrics["cached_tokens"] <= metrics["input_tokens"], "Invalid measurement")
 
 
+def _team_packet(packet):
+    # Team grants authorize future rounds. Pin the parent and a growing
+    # prefix of charged Runs, never a fictitious Run for an idle Worker.
+    fields(packet, ("schema_version", "task_id", "operation_id", "handoff_epoch",
+                    "previous_packet_sha256", "from_controller", "to_controller", "created_at",
+                    "card_sha256", "grant_sha256", "runs", "discussion_seq", "discussion_sha256",
+                    "controller_files", "confirmation_sha256", "report_sha256", "verification_sha256"))
+    require(all(digest(packet[k]) for k in ("card_sha256", "grant_sha256", "discussion_sha256"))
+            and uint(packet["discussion_seq"]), "Invalid team binding")
+    for key in ("confirmation_sha256", "report_sha256", "verification_sha256"):
+        require(packet[key] is None or digest(packet[key]), "Invalid team evidence")
+    files = packet["controller_files"]
+    require(files is None or (type(files) is dict and 0 < len(files) <= MAX_ITEMS
+                              and all(_file(p) and digest(v) for p, v in files.items())),
+            "Invalid controller checkpoint")
+    require((packet["report_sha256"] is None or packet["verification_sha256"] is not None)
+            and (packet["verification_sha256"] is None or files is None), "Invalid team report binding")
+    sequence(packet["runs"])
+    require(files is not None or packet["runs"], "Missing team checkpoint")
+    seen = set()
+    for row in packet["runs"]:
+        fields(row, ("run_id", "card_sha256", "state", "receipt_sha256"))
+        require(identifier(row["run_id"]) and row["run_id"] not in seen and digest(row["card_sha256"])
+                and (row["receipt_sha256"] is None or digest(row["receipt_sha256"]))
+                and row["state"] in ("RUNNING", "COLLECTING", "DELIVERED", "SUCCEEDED", "FAILED"),
+                "Invalid team Run")
+        seen.add(row["run_id"])
+
+
 def _validate(packet):
     require(type(packet) is dict and type(packet.get("schema_version")) is int
-            and packet["schema_version"] in (1, 2), "Unsupported packet version")
+            and packet["schema_version"] in (1, 2, 3), "Unsupported packet version")
+    require(all(identifier(packet.get(k)) for k in ("task_id", "from_controller", "to_controller"))
+            and scoped_identifier(packet.get("operation_id"))
+            and packet["from_controller"] != packet["to_controller"], "Invalid handoff identity")
+    epoch, previous = packet.get("handoff_epoch"), packet.get("previous_packet_sha256")
+    require(uint(epoch) and epoch > 0 and (previous is None if epoch == 1 else digest(previous)),
+            "Invalid handoff predecessor")
+    require(uint(packet.get("created_at")), "Invalid handoff time")
+    if packet["schema_version"] == 3:
+        return _team_packet(packet)
     extra = ("worker_check_id", "controller_changes") if packet["schema_version"] == 2 else ()
     fields(packet, ("schema_version", "task_id", "operation_id", "handoff_epoch",
                     "previous_packet_sha256", "from_controller", "to_controller", "created_at",
@@ -241,13 +279,7 @@ def _validate(packet):
         require(changes is None or type(changes) is dict and len(changes) <= MAX_ITEMS
                 and all(_file(p) and digest(value) for p, value in changes.items()),
                 "Invalid controller file summary")
-    require(all(identifier(packet[k]) for k in ("task_id", "from_controller", "to_controller"))
-            and scoped_identifier(packet["operation_id"])
-            and packet["from_controller"] != packet["to_controller"], "Invalid handoff identity")
-    epoch, previous = packet["handoff_epoch"], packet["previous_packet_sha256"]
-    require(uint(epoch) and epoch > 0 and (previous is None if epoch == 1 else digest(previous)),
-            "Invalid handoff predecessor")
-    require(uint(packet["created_at"]) and digest(packet["baseline_sha256"]) and _summary(packet["goal"]),
+    require(digest(packet["baseline_sha256"]) and _summary(packet["goal"]),
             "Invalid task or baseline")
     for key in ("constraints", "acceptance", "next_steps"):
         _list(packet[key], _summary, nonempty=key != "constraints")

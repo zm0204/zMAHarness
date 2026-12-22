@@ -86,3 +86,51 @@ python -B -m mah joint reject --task-id <任務> --controller bravo --lease <當
 Worker Grant 過期時，尚未整合或從未通過驗收的任務必須停止。已整合、封存且曾通過獨立驗收的候選，只要租約有效、來源、候選雜湊與凍結計畫都沒變，仍可依 `next` 本機重驗、出報告並等作者做最終決定。重驗不呼叫模型、不新增 Run、不消耗 Grant。舊報告一律不能寫回。
 
 範圍不符或 `requires_user_approval` 為真時，停止並告知作者。重派、換模型、增加費用或擴權一律需要另外同意。可用 `takeover --intent retry` 查核限制，這不會執行重試或取得授權。
+
+## 團隊任務的主控交接
+
+`mah joint list` 中標為 `kind=team` 的任務使用 `mah team`。請在同一台電腦沿用同一份設定和本機帳本。任務代號沿用原大小寫，主控用公開代稱。交接不需另行核准，原卡的分工、輪次、期限和決定權不變。
+
+1. 原主控存檔、停用延後寫入，先用 `status` 核對進度。已核准的團隊卡可在第一輪之前或輪次之間換手。
+
+   ```text
+   python -B -m mah team status --task-id sample --controller-id alpha
+   python -B -m mah team handoff --task-id sample --controller-id alpha --to bravo --operation-id move-1
+   ```
+
+2. 成功後原主控停止操作。若回覆遺失，只能原樣重試最後一次交接，包含相同的代稱、租約、操作識別碼和差異確認。接手者查詢當前租約及下一步。
+
+   ```text
+   python -B -m mah team takeover --task-id sample --controller-id bravo
+   python -B -m mah team status --task-id sample --controller-id bravo --lease <租約>
+   ```
+
+3. 租約格式為 `世代.交接包的完整 SHA-256`，只適用於這個任務的現任主控。第一次交接後，所有推進指令都要帶 `--controller-id` 和當前 `--lease`。再次換手也一樣，即使沿用舊代稱也要換新租約。
+
+   ```text
+   python -B -m mah team handoff --task-id sample --controller-id bravo --lease <租約> --to charlie --operation-id move-2
+   ```
+
+### 從接手資訊繼續
+
+`packet` 保留交接當時的紀錄。依即時的 `workers`、`runs`、`discussion`、`integration` 和 `next_step` 操作，每步後重新查 `takeover`。任務標題或異議摘要無法安全顯示時，請在本機用 `status` 查看原卡、留言和工作副本。不要把私人路徑、原始對話或憑證放進摘要。
+
+| 情況 | 接手方式 |
+| --- | --- |
+| 任務忙碌、已出輪次卡但未保留、`RESERVED`、`PREPARED`、`LAUNCHING` | 暫緩交接，等原派工確認啟動。若程序中斷，先核對同一張卡與同一個 Run，不能另派一輪。 |
+| `observe` | 只能觀察。等現有 Worker 結束，依 `accept_worker` 指示用 `team accept-worker --run-id <原 Run>` 收集和驗收。 |
+| `discussion.unprocessed` 或 `needs_review` | 前者以原 Run 驗收並處理留言。後者先檢查，再於同一指令加 `--close-reason <理由>`。重試沿用原處理結果。 |
+| `discussion.open_disputes` | 用 `ref` 查明上下文。技術異議由主控用 `team post` 裁決。需求歧義須作者決定，才可用 `team decide` 記錄。 |
+| `dispatch` | 依 `used`、`remaining`、`latest`、`latest_run` 和 `stale` 核對可用輪次與過時成果，按 `next_step` 接續原卡。不可重設輪數。 |
+| `review_controller_changes` | 依下方步驟確認主控檔案。 |
+| `integrate` | 討論已處理且成果有效後，在本機執行 `team integrate`。已啟動的整合只能接續原 Run。 |
+| `accept`、`report` | 依序驗收同一份整合候選、產生報告。驗收過期時須重驗，交接不會延長期限。 |
+| `await_user_decision` 且有 `integration.report_sha256` | 請作者看雜湊相符的同一份完整報告。不可替換報告、重送決定或代為核准。 |
+| `recover_apply` | 已採納，只能復原既有寫回。不能再次套用、拒絕或派工。 |
+| 狀態不明、證據不符、交接紀錄損壞或缺漏 | 停止並檢查完整帳本與封存。不得重派、改世代、重建卡片或以再次交接解除。已完成、已拒絕或已關閉的任務不再交接。 |
+
+交接時會記下主控分工內各檔案的 SHA-256。檔案變動後，逐一核對 `controller_diff` 的路徑和前後雜湊，在本機查看實際差異。確認要保留的版本後，才可帶這次 `takeover` 的 `controller_review_sha256` 整合。若要先轉交下一位主控，在 `team handoff` 加同一參數。檔案或租約再變動就重新檢閱，勿自動帶入確認值。
+
+```text
+python -B -m mah team integrate --task-id sample --controller-id charlie --lease <租約> --confirm-controller-sha256 <已檢閱的完整雜湊>
+```

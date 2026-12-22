@@ -13,7 +13,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import candidate_review, collaboration, delegate_workspace as dw, delivery_artifact, delivery_ledger
-from . import joint_service, run_manager, shared_discussion, team_discussion, team_plan, team_posts, team_stage
+from . import joint_service, run_manager, shared_discussion, team_discussion, team_handoff, team_plan, team_posts, team_stage
 from .db import connect_read_only, transaction
 from .delegate_card import delegate_card_text
 from .delegate_prepare import check_t5_cooldown, check_write_version, claude_write_adapter
@@ -40,10 +40,11 @@ def _card_id(task_id, controller_id):
     return "team-" + digest(dump([task_id, controller_id]))[:48]
 
 
-def _find(manager, task_id, controller_id):
+def _find(manager, task_id, controller_id, *, lease=None, read=False):
     """Resolve case aliases and reject foreign joint tasks before touching storage."""
     with closing(connect_read_only(manager.database)) as db:
         db.execute("BEGIN")
+        head, packet, origin = team_handoff.identity(db, task_id, controller_id, lease, read=read)
         found = None
         for row in db.execute("SELECT * FROM cards WHERE task_key=? COLLATE NOCASE", (task_id,)):
             card = json.loads(row["content_json"])
@@ -54,7 +55,7 @@ def _find(manager, task_id, controller_id):
                      "任務代號已由其他任務使用，單一 Worker 任務請用 mah joint")
             if team.get("kind") != "team":
                 continue
-            _require(found is None and row["card_id"] == card["card_id"] == _card_id(task_id, controller_id)
+            _require(found is None and row["card_id"] == card["card_id"] == _card_id(task_id, origin)
                      and digest(row["content_json"]) == row["content_sha256"],
                      "團隊卡或主控代號不符，請核對原始提案")
             grant = db.execute("SELECT grant_id FROM grants WHERE card_id=?", (row["card_id"],)).fetchone()
@@ -63,14 +64,21 @@ def _find(manager, task_id, controller_id):
             else:
                 _require(row["status"] != "APPROVED", "團隊卡缺少授權紀錄，請檢查帳本")
                 found = dict(card=card, card_id=row["card_id"], team=team, sha=row["content_sha256"], grant_id=None)
-            found["card_status"] = row["status"]
+            found.update(card_status=row["status"], origin=origin, head=head, packet=packet)
+        if head:
+            _require(found and found["grant_id"] and found["sha"] == packet["card_sha256"]
+                     and team_handoff.grant_digest(found) == packet["grant_sha256"],
+                     "交接紀錄與原團隊卡或授權不符，請檢查帳本")
+            _check_controller(db, task_id, origin)
         return found
 
 
-def _parent(manager, task_id, controller_id):
-    parent = _find(manager, task_id, controller_id)
+def _parent(manager, task_id, controller_id, *, lease=None, action=None):
+    parent = _find(manager, task_id, controller_id, lease=lease)
     _require(parent and parent["grant_id"], "請先用 mah team prepare 建立團隊卡，再由作者核准")
     _controller(manager.ledger, parent, controller_id)
+    if parent["head"] and action != "handoff":
+        team_handoff.guard(manager, parent, action)
     return parent
 
 
@@ -149,14 +157,15 @@ def _prepare_workers(manager, repo, task, workers, config, existing):
 
 
 def prepare(manager, repo, *, task_id, controller_id, task, controller_files, shared, workers, plan,
-            ttl_minutes, config):
+            ttl_minutes, config, lease=None):
     with _writer(manager, task_id):
         ledger = manager.ledger
         _validate_controller(task_id, controller_id)
         _require(1 <= ttl_minutes <= ledger.limits.ttl_minutes, "請核對有效期間", 2)
+        existing = _find(manager, task_id, controller_id, lease=lease)
+        _require(not existing or not existing["head"], "已交接的任務只能接續原卡，請用 mah team takeover")
         root = _root(manager, task_id)
         repo = dw._directory(repo)
-        existing = _find(manager, task_id, controller_id)
         specs, limit = _prepare_workers(manager, repo, task, workers, config, existing)
         if existing:
             card = existing["card"]
@@ -201,12 +210,14 @@ def _state(manager, parent):
     return state
 
 
-def status(manager, task_id, controller_id):
-    parent = _find(manager, task_id, controller_id)
+def status(manager, task_id, controller_id, *, lease=None):
+    parent = _find(manager, task_id, controller_id, lease=lease, read=True)
     _require(parent, "找不到團隊卡，請先執行 mah team prepare", 2)
     result = _proposal(manager, parent)
     discussion = _discussion_status(manager.ledger, parent)
     result["discussion"] = discussion
+    if parent["head"]:
+        discussion.update(controller_id=controller_id, handoff_epoch=parent["head"].handoff_epoch)
     if not parent["grant_id"]:
         return result
     state = team_plan.team_status(manager.ledger, parent["grant_id"])
@@ -349,9 +360,9 @@ def _round_card(manager, parent, spec, state, number, instructions):
     return child, issued["task"]
 
 
-def dispatch(manager, task_id, controller_id, *, worker, number, instructions, edits, config, posts=None):
-    with _writer(manager, task_id):
-        parent = _parent(manager, task_id, controller_id)
+def dispatch(manager, task_id, controller_id, *, worker, number, instructions, edits, config, posts=None, lease=None):
+    with team_handoff.DispatchLock(manager, task_id, controller_id, lease) as lock:
+        parent = _parent(manager, task_id, controller_id, lease=lease, action="dispatch")
         state = _state(manager, parent)["workers"][worker]
         spec = next(w for w in parent["team"]["workers"] if w["participant"] == worker)
         if spec["adapter"] == "fake":
@@ -374,14 +385,16 @@ def dispatch(manager, task_id, controller_id, *, worker, number, instructions, e
                      "任務或疊加來源與輪次卡不符，請檢查快照和目前已驗收的交付")
             for source in _overlays(manager, inputs):
                 delivery_artifact.verify_delivery(source.delivery)
+            launch = lock.launch
             if spec["adapter"] == "fake":
-                _run_fake(manager, child, task, edits, posts=posts)
+                _run_fake(launch, child, task, edits, posts=posts)
             else:
-                adapter = claude_write_adapter(config, spec["model"], spec["effort"], manager=manager)
-                manager.dispatch(adapter, grant_id=child["grant_id"], run_id=snapshot.run_id, repo_root=snapshot.repo,
-                                 template=DELEGATE_TEMPLATE, model=spec["model"], effort=spec["effort"], task=task,
-                                 workspace=snapshot.workspace, worktree_root=manager.database.parent / "team",
-                                 timeout_s=spec["timeout_seconds"])
+                adapter = claude_write_adapter(config, spec["model"], spec["effort"], manager=launch)
+                launch.dispatch(adapter, grant_id=child["grant_id"], run_id=snapshot.run_id, repo_root=snapshot.repo,
+                                template=DELEGATE_TEMPLATE, model=spec["model"], effort=spec["effort"], task=task,
+                                workspace=snapshot.workspace, worktree_root=manager.database.parent / "team",
+                                timeout_s=spec["timeout_seconds"])
+        lock.resume()
         result = _collect(manager, snapshot.run_id)
         _check_worker(manager, result)
         return dict(run_id=snapshot.run_id, state=result["state"], reason=result["state_reason"],
@@ -405,9 +418,9 @@ def _check_worker(manager, result):
     return no_change
 
 
-def accept_worker(manager, task_id, controller_id, *, run_id, close_reason=None):
+def accept_worker(manager, task_id, controller_id, *, run_id, close_reason=None, lease=None):
     with _writer(manager, task_id):
-        parent = _parent(manager, task_id, controller_id)
+        parent = _parent(manager, task_id, controller_id, lease=lease, action="accept-worker")
         _state(manager, parent)
         child = next((c for c in _children(manager, parent) if c["run"] and c["run"]["run_id"] == run_id
                       and c["card"]["delivery_scope"]["joint_task"]["kind"] == "round"), None)
@@ -428,20 +441,21 @@ def _board_writer(manager, task_id):
     return _writer(manager, "posts-" + digest(task_id)[:48])
 
 
-def integrate(manager, task_id, controller_id):
+def integrate(manager, task_id, controller_id, *, lease=None, confirmation=None):
     with _writer(manager, task_id), _board_writer(manager, task_id):
-        parent = _parent(manager, task_id, controller_id)
+        parent = _parent(manager, task_id, controller_id, lease=lease, action="integrate")
         state = _state(manager, parent)
         discussion = _discussion_status(manager.ledger, parent)
         _require(not discussion["unprocessed"], "尚有留言未處理，請先執行 mah team accept-worker")
         _require(not discussion["needs_review"], "請檢查不合格留言並以 --close-reason 結案")
         _require(not discussion["open_disputes"], "尚有技術異議或需求歧義，請由主控裁決或記錄作者決定")
+        team_handoff.confirm_integration(manager, parent, state, confirmation)
         return _integrate(manager, parent, state)
 
 
-def post(manager, task_id, controller_id, *, request_id, body, decision=False, manual=False, confirm=None):
-    with _board_writer(manager, task_id):
-        parent = _parent(manager, task_id, controller_id)
+def post(manager, task_id, controller_id, *, request_id, body, decision=False, manual=False, confirm=None, lease=None):
+    with team_handoff.publication_lock(manager, task_id, lease):
+        parent = _parent(manager, task_id, controller_id, lease=lease, action="decide" if decision else "post")
         state = _state(manager, parent)
         _require(not state["integration_run_id"], "整合已開始，請查看整合 Run")
         if decision:
@@ -492,7 +506,10 @@ def _discussion_init(ledger, task_id, card_sha256, controller_id):
         _check_controller(db, task_id, controller_id)
 
 
-def _check_controller(db, task_id, controller_id):
+def _check_controller(db, task_id, controller_id, parent=None):
+    if parent:
+        team_handoff.recheck(db, parent, controller_id)
+        controller_id = parent["origin"]
     row = db.execute("SELECT controller_id FROM team_controllers WHERE task_id=?", (task_id,)).fetchone()
     if not row or row[0] != controller_id:
         raise LedgerError(10, "主控代號與團隊紀錄不符，請使用出卡時的代號")
@@ -500,7 +517,8 @@ def _check_controller(db, task_id, controller_id):
 
 def _controller(ledger, parent, controller_id):
     with closing(connect_read_only(ledger.database)) as db:
-        _check_controller(db, parent["team"]["task_id"], controller_id)
+        db.execute("BEGIN")
+        _check_controller(db, parent["team"]["task_id"], controller_id, parent)
 
 
 def _board(ledger, parent, db=None):
@@ -585,7 +603,7 @@ def _publish(ledger, parent, controller_id, body, *, request_id, decision=False)
     key = (task, actor, request_id)
     request_sha = digest(dump(body))
     with transaction(ledger.database) as db:
-        _check_controller(db, task, controller_id)
+        _check_controller(db, task, controller_id, parent)
         store, snapshot = _board(ledger, parent, db)
         saved = db.execute("""SELECT request_sha256, ref FROM team_publications
                               WHERE task_id=? AND actor=? AND request_id=?""", key).fetchone()
@@ -603,7 +621,8 @@ def _publish(ledger, parent, controller_id, body, *, request_id, decision=False)
         if decision:
             receipt = store.post_user_decision(body, expected=snapshot.head, db=db)
         else:
-            receipt = store.post_controller(controller_id, 0, [body], expected=snapshot.head, db=db)
+            epoch = parent["head"].handoff_epoch if parent["head"] else 0
+            receipt = store.post_controller(controller_id, epoch, [body], expected=snapshot.head, db=db)
         ref, = receipt.refs
         db.execute("INSERT INTO team_publications VALUES (?,?,?,?,?)", (*key, request_sha, ref))
         return dict(request_id=request_id, ref=ref)
@@ -707,7 +726,7 @@ def _close_review(ledger, parent, controller_id, run_id, reason):
     if not reason.replace("[REDACTED]", "").strip():
         raise LedgerError(2, "請附上可公開的結案理由")
     with transaction(ledger.database) as db:
-        _check_controller(db, task, controller_id)
+        _check_controller(db, task, controller_id, parent)
         saved = _saved_posts(db, task, run_id)
         if saved and saved.get("reason") == reason:
             return saved
@@ -841,6 +860,7 @@ def _integrate(manager, parent, status):
     if not child:
         sealed = _seal_integration(manager, parent, status, controller, root / "reviews" / uuid4().hex)
         review = _check_integration(sealed, team, inputs, confirmations)
+    team_handoff.check_seal(parent, review)
     writes = sorted(set(team_plan._all_paths(team)) - set(team["shared"]))
     edits = joint_service._changed(sealed.path / "candidate", sealed.path / "base", writes)
     changes = review["candidate"]["changes"]

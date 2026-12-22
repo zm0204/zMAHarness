@@ -1,5 +1,10 @@
 *
 !/mah/team_service.py
+!/mah/team_handoff.py
+!/tests/v2/test_team_handoff.py
+!/tests/v2/test_team_handoff_delivery.py
+!/tests/v2/test_team_handoff_running.py
+!/tests/v2/test_handoff_packet.py
 !/tests/v2/test_team_service.py
 !/tests/v2/test_team_capture.py
 !/tests/v2/test_team_messages.py
