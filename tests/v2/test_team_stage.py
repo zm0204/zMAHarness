@@ -150,7 +150,7 @@ class TeamStageTests(unittest.TestCase):
         self.rejected(self.first, self.worker(SECOND, name="a.txt"))
         self.rejected(self.first, self.worker(SECOND, name="context.txt"))
         self.rejected(self.first, self.worker(SECOND, sources=[self.first]))
-        self.rejected(self.first, self.worker(SECOND, 1, [self.second]))
+        self.rejected(self.first, self.worker(SECOND, 1, [self.second], raw=b"invalid round\n"))
         self.rejected(self.first, self.worker(SECOND, 2, [self.second], raw=b"old\r\n"))
 
     def test_controller_scope_original_and_source_checks(self):
@@ -264,7 +264,7 @@ class TeamStageTests(unittest.TestCase):
         link.hardlink_to(self.controller.workspace / "context.txt")
         self.rejected()
         link.unlink()
-        self.rejected(self.first, replace(self.second, delivery=replace(self.second.delivery, receipt_sha256="0"*64)))
+        self.rejected(self.first, replace(self.second, delivery=replace(self.second.delivery, receipt_sha256="0" * 64)))
 
     @unittest.skipIf(os.name == "nt", "POSIX executable mode")
     def test_executable_mode_union_and_tamper(self):

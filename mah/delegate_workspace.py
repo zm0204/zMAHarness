@@ -3,6 +3,7 @@
 Only selected source bytes and HEAD/index trees are bound. These checks do not
 provide OS sandboxing or protect against adversarial handle replacement.
 """
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -659,13 +660,17 @@ def _publish_snapshot(workspace, control, receipt, source, base, blobs, limits, 
         if not resume:
             for name, value in documents.items():
                 atomic_write(stage / name, canonical(value))
-        for name, value in documents.items():
-            if _read(stage, name, 32 * 1024 * 1024, check_streams=True) != canonical(value):
-                _fail("Pending snapshot differs from verified inputs")
-        if {p.name for p in stage.iterdir()} != {"base", *documents}:
-            _fail("Unexpected pending snapshot contents")
-        for root in (tree, stage / "base"):
-            _check_copy(root, limits, base, receipt["modes"])
+
+        def verify_copies(records_root, work_root):
+            for name, value in documents.items():
+                if _read(records_root, name, 32 * 1024 * 1024, check_streams=True) != canonical(value):
+                    _fail("Pending snapshot differs from verified inputs")
+            if {p.name for p in records_root.iterdir()} != {"base", *documents}:
+                _fail("Unexpected pending snapshot contents")
+            for root in (work_root, records_root / "base"):
+                _check_copy(root, limits, base, receipt["modes"])
+
+        verify_copies(stage, tree)
         check_inputs()
         digest = _digest(receipt)
         if not resume:
@@ -686,6 +691,7 @@ def _publish_snapshot(workspace, control, receipt, source, base, blobs, limits, 
                 check_inputs()
             if os.path.lexists(control) or _identity(_directory(workspace)) != receipt["workspace_identity"]:
                 _fail("Snapshot changed during publication")
+            verify_copies(staging, workspace)
             staging.rename(control)
         except BaseException:
             if (not os.path.lexists(control) and not os.path.lexists(parked)
@@ -703,6 +709,10 @@ def prepare_snapshot(repo, run_id, read_scope, write_scope, limits=None, *, work
     Worker's own previous round if any. The caller supplies the dependency
     closure. Only those participants' write scopes replace the original bytes.
     """
+    # Materialize independent reference values for mutable caller-owned scopes.
+    # Leave one-shot iterables untouched until their usual normalization below.
+    supplied = [(spec, deepcopy(spec)) for spec in (read_scope, write_scope, excluded, limits)
+                if isinstance(spec, (list, tuple, set, dict))]
     if not isinstance(overlays, (list, tuple)):
         _fail("Expected a list of overlay sources")
     pinned = tuple(overlays)
@@ -762,8 +772,8 @@ def prepare_snapshot(repo, run_id, read_scope, write_scope, limits=None, *, work
             from .delivery_artifact import verify_delivery
             for overlay in pinned:
                 verify_delivery(overlay.delivery)
-        if tuple(overlays) != pinned:
-            _fail("Overlay sources changed during snapshot creation")
+        if tuple(overlays) != pinned or any(spec != original for spec, original in supplied):
+            _fail("Snapshot inputs changed during preparation")
 
     worktree_root.mkdir(parents=True, exist_ok=True)
     control.parent.mkdir(parents=True, exist_ok=True)

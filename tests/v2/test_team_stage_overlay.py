@@ -172,6 +172,28 @@ class OverlayTests(unittest.TestCase):
         target.write_bytes(UPSTREAM)
         self.assertEqual(dw.check_snapshot(self.prepare(first, run=run))["overlay_sources"], [pin(first)])
 
+    def test_partial_publication_rechecks_workspace_and_input_scopes(self):
+        first = self.upstream()
+        rename = Path.rename
+        for change in ("workspace", "scope"):
+            run = run_id()
+            reads = list(FILES)
+            workspace = self.worktrees / run
+
+            def mutate(path, destination):
+                result = rename(path, destination)
+                if destination == workspace:
+                    if change == "workspace":
+                        (workspace / "a.txt").write_bytes(b"too late")
+                    else:
+                        reads.clear()
+                return result
+
+            with self.subTest(change=change), patch.object(Path, "rename", mutate), self.assertRaises(LedgerError):
+                self.prepare(first, run=run, reads=reads)
+            self.assertFalse(workspace.exists())
+            self.assertFalse((self.runs / run / "snapshot").exists())
+
     def test_interrupted_snapshot_publication_retries_same_run(self):
         first = self.upstream()
         rename = Path.rename
