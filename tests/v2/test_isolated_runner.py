@@ -1,17 +1,19 @@
 """Offline Docker transcript. Candidate bytes are inert and never imported."""
 from dataclasses import replace
 from hashlib import sha256
+from io import BytesIO
 import json
 import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+from time import monotonic
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
 from mah import delegate_workspace as dw
-from mah import isolated_runner as ir
+from mah import isolated_output, isolated_runner as ir
 
 
 IMAGE = "sha256:" + "a" * 64
@@ -49,6 +51,7 @@ class Engine:
                          work_mounts=["/work"], memory=268435456, swap=0, pids=64, cpu=["100000", "100000"])
         self.overrides = {}
         self.faults = {}
+        self.stdout = self.stderr = b""
 
     @property
     def steps(self):
@@ -60,6 +63,10 @@ class Engine:
         if step == "exec":
             step = "probe" if ir._PROBE in args else "test"
         self.calls.append((step, argv, kwargs))
+        if step == "test":
+            for data in (self.stdout, self.stderr):
+                if data:
+                    os.write(kwargs["stdout"], data)
         result = self.faults.get(step, 0)
         if isinstance(result, Exception):
             raise result
@@ -83,7 +90,7 @@ class Engine:
         elif step == "test":
             compile(args[-2], "<test driver>", "exec")
             raw = b""
-        elif step in ("start", "rm"):
+        elif step in ("start", "rm", "ps"):
             raw = b""
         else:
             raise AssertionError(f"Unexpected command {step}")
@@ -128,6 +135,8 @@ class IsolatedRunnerTests(unittest.TestCase):
         self.call.side_effect = self.engine
 
     def test_only_staged_copy_exact_flags_clean_process_and_no_acceptance(self):
+        self.engine.stdout = b"x" * (16 * 1024)
+        self.engine.stderr = b"end"
         (self.snapshot.workspace / "src.py").write_bytes(b"candidate")
         (self.snapshot.workspace / ".env").write_bytes(b"not-an-input")
         with patch.dict(os.environ, {"DOCKER_HOST": "tcp://invalid", "DOCKER_CONFIG": "private",
@@ -153,7 +162,9 @@ class IsolatedRunnerTests(unittest.TestCase):
             self.assertEqual(argv[1:5], ["--host", ir._ENDPOINT, "--config", str(kw["cwd"] / "config")])
             self.assertFalse(kw["shell"])
             self.assertEqual(kw["stdin"], subprocess.DEVNULL)
-            self.assertEqual(kw["stderr"], subprocess.DEVNULL)
+            self.assertEqual(kw["stderr"], subprocess.STDOUT if step == "test" else subprocess.DEVNULL)
+            if step != "test":
+                self.assertEqual(kw["stdout"], subprocess.PIPE)
             self.assertEqual(kw["timeout"], 60 if step == "test" else 10)
             self.assertEqual(set(kw["env"]), {"HOME", "USERPROFILE", "SystemRoot"} if os.name == "nt" else {"HOME"})
             self.assertNotIn("private-check", argv)
@@ -179,7 +190,10 @@ class IsolatedRunnerTests(unittest.TestCase):
         _, test, kw = self.engine.calls[-2]
         self.assertEqual(test[5:], ["exec", "--workdir=/work", CID, "/usr/local/bin/python3",
                                     "-I", "-S", "-B", "-c", ir._TEST, "/work/" + DEV.path])
-        self.assertEqual(kw["stdout"], subprocess.DEVNULL)
+        self.assertIs(type(kw["stdout"]), int)
+        self.assertGreaterEqual(kw["stdout"], 0)
+        self.assertEqual(report["output_tail"], "x" * (16 * 1024 - 3) + "end")
+        self.assertIs(report["output_truncated"], True)
         self.assertEqual(self.engine.calls[-1][1][5:], ["rm", "--force", "--volumes", CID])
         self.assertNotIn("private", json.dumps(report))
 
@@ -261,9 +275,207 @@ class IsolatedRunnerTests(unittest.TestCase):
         runner = self.runner()
         self.acceptance[0]["argv"].append("changed")
         self.blocked(runner.run("unit"), "acceptance_changed")
-        for path in ("SRC.py", "tests", "tests/TEST_DEV.py", "new.py"):
+        for path in ("SRC.py", "new.py"):
             self.blocked(self.runner(acceptance_paths=[path]).probe(), "acceptance_in_scope")
         self.call.assert_not_called()
+        for path in ("tests", "tests/TEST_DEV.py"):
+            self.reset_engine()
+            result = self.runner(acceptance_paths=[path]).probe()
+            self.assertIs(result["scope_safe"], True)
+            self.assertEqual(result["status"], "ready")
+
+    def test_acceptance_overlaps_write_scope_in_both_directions(self):
+        writes = [{"path": "src/\u1fb7.py", "action": "create"}]
+        source = ({"excluded": []}, self.blobs, {path: "100644" for path in self.blobs})
+        with patch.object(dw, "_git", return_value=str(self.repo).encode()), patch.object(dw, "_source", return_value=source):
+            self.snapshot = dw.prepare_snapshot(self.repo, "run-" + uuid4().hex, list(self.blobs), writes,
+                                                worktree_root=self.workers, runs_root=self.runs)
+        for path in ("src/\u1fb7.py", "SRC/\u1fb7.PY", "src/\u1fb6\u03b9.py", "src", "src/\u1fb7.py/child"):
+            with self.subTest(path=path):
+                self.blocked(self.runner(acceptance_paths=[path]).run("unit"), "acceptance_in_scope")
+        self.call.assert_not_called()
+
+    def test_readonly_acceptance_file_is_development_only_and_id_is_reserved(self):
+        self.acceptance[0]["argv"] = ["python", DEV.path]
+        for plan in (self.acceptance, {"independent": "e" * 64}):
+            self.reset_engine()
+            policy = dict(acceptance_plan=plan, acceptance_paths=[DEV.path])
+            same_id = replace(DEV, test_id="independent")
+            self.blocked(self.runner(**policy, tests=[same_id]).run("independent"), "invalid_test_policy")
+            self.assertEqual(self.engine.steps, [])
+            result = self.runner(**policy).run("unit")
+            self.assertEqual((result["purpose"], result["status"], result["acceptance"]),
+                             ("development", "passed", "not_run"))
+            self.assertEqual(self.engine.files[DEV.path], self.blobs[DEV.path])
+
+    def test_expected_hashes_bind_all_and_only_the_staged_files(self):
+        (self.snapshot.workspace / "src.py").write_bytes(b"candidate")
+        hashes = {"src.py": sha256(b"candidate").hexdigest(), DEV.path: sha256(self.blobs[DEV.path]).hexdigest()}
+        for expected in ({}, {"src.py": hashes["src.py"]}, hashes | {"other": "0" * 64},
+                         hashes | {"src.py": sha256(b"base").hexdigest()}, hashes | {DEV.path: "0" * 64}):
+            self.blocked(self.runner().run("unit", expected_hashes=expected), "input_hash_mismatch")
+        # Simulate corruption of the actual staging copy, not the Worker tree.
+        write = Path.write_bytes
+        with patch.object(Path, "write_bytes", lambda p, data: write(p, b"other")):
+            self.blocked(self.runner().probe(expected_hashes=hashes), "input_hash_mismatch")
+        self.call.assert_not_called()
+        result = self.runner().run("unit", expected_hashes=hashes)
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(result["evidence"]["runtime"]["inputs_sha256"], sha256(dw.canonical(hashes)).hexdigest())
+
+    def test_record_name_before_create_and_retry_only_that_removal(self):
+        saved = []
+
+        def record(name):
+            saved.append((name, self.engine.steps))
+
+        self.engine.faults.update(create=subprocess.TimeoutExpired("private", 10), rm=1)
+        result = self.runner().run("unit", before_create=record)
+        self.assertEqual(result["cleanup"], "unconfirmed")
+        name = self.engine.calls[1][1][7]
+        self.assertEqual(saved, [(name, ["version"])])
+        self.assertEqual(result["container_name"], name)
+        self.reset_engine()
+        self.assertEqual(self.runner().cleanup(name), dict(cleanup="removed", reason=None))
+        self.assertEqual(self.engine.steps, ["rm"])
+        self.assertEqual(self.engine.calls[0][1][5:], ["rm", "--force", "--volumes", name])
+
+    def test_failed_name_recording_prevents_create(self):
+        def fail(name):
+            raise OSError("private")
+
+        for recorder in (fail, lambda name: False):
+            self.reset_engine()
+            self.blocked(self.runner().probe(before_create=recorder), "name_not_recorded")
+            self.assertEqual(self.engine.steps, ["version"])
+
+    def test_cleanup_requires_generated_name_and_confirmed_absence(self):
+        name = "mah-test-" + uuid4().hex
+        for invalid in (name + "\n", name.upper(), "", None, CID, "mah-test-" + "a" * 32, "--force", name + "/x"):
+            self.assertEqual(self.runner().cleanup(invalid), dict(cleanup="rejected", reason="invalid_container_name"))
+        self.call.assert_not_called()
+        self.engine.faults["rm"] = 1
+        self.assertEqual(self.runner().cleanup(name), dict(cleanup="removed", reason=None))
+        self.assertEqual(self.engine.steps, ["rm", "ps"])
+        self.assertEqual(self.engine.calls[1][1][5:], ["ps", "--all", "--filter", "name=" + name, "--quiet"])
+        for step, fault in (("rm", FileNotFoundError()), ("rm", subprocess.TimeoutExpired("private", 10)),
+                            ("ps", 1), ("ps", subprocess.TimeoutExpired("private", 10)), ("ps", 0)):
+            self.reset_engine()
+            self.engine.faults["rm"] = 1
+            self.engine.faults[step] = fault
+            self.engine.overrides["ps"] = CID.encode()
+            result = self.runner().cleanup(name)
+            self.assertEqual(result["cleanup"], "unconfirmed")
+            self.assertTrue(result["reason"])
+
+    def test_failed_test_returns_combined_diagnostics(self):
+        self.engine.stdout = b"running unit\n"
+        self.engine.stderr = b"AssertionError: 3 != 4\n"
+        self.engine.faults["test"] = 10
+        result = self.runner().run("unit")
+        self.assertEqual((result["status"], result["exit_code"]), ("failed", 10))
+        self.assertEqual(result["output_tail"], "running unit\nAssertionError: 3 != 4\n")
+        self.assertFalse(result["output_truncated"] or result["output_sanitized"] or result["output_redacted"])
+
+    def test_output_exact_byte_boundary_and_long_line_suffix(self):
+        limit = 16 * 1024
+        for length in (limit, limit + 1, 128 * limit + 3):
+            self.reset_engine()
+            data = b"x" * (length - 3) + b"END"
+            self.engine.stdout, self.engine.stderr = data[:-3], data[-3:]
+            result = self.runner().run("unit")
+            self.assertEqual(result["output_tail"].encode(), data[-limit:])
+            self.assertEqual(result["output_truncated"], length > limit)
+        self.reset_engine()
+        self.engine.stdout, self.engine.stderr = b"\xff" * limit, b"END"
+        result = self.runner().run("unit")
+        self.assertTrue(result["output_sanitized"] and result["output_truncated"])
+        self.assertLessEqual(len(result["output_tail"].encode()), limit)
+        self.assertTrue(result["output_tail"].endswith("END"))
+
+    def test_safe_text_and_line_redaction_preserve_next_error(self):
+        self.engine.stdout = (b"before\n\xff\x00\x1b\x7f" + (
+            "ok\u034f\u200b\u202e\u2066\ufeff\n"
+            "token=synthetic\n"
+            "to\u200bken\uff1dhidden\n"
+            "Bearer\rsynthetic\n"
+            "--token\u2028synthetic\n"
+            "to\rken=synthetic\n"
+            "assistant: synthetic\n"
+            "mail demo@example.invalid\n"
+            "AssertionError: visible\n").encode())
+        result = self.runner().run("unit")
+        self.assertEqual(result["output_tail"], "before\n\ufffdok\n" + "[REDACTED]\n" * 7 + "AssertionError: visible\n")
+        self.assertTrue(result["output_sanitized"] and result["output_redacted"])
+        self.assertFalse(result["output_truncated"])
+
+    def test_mask_spans_fragments_and_multiline_private_keys(self):
+        limit = 16 * 1024
+        for raw in (b"token=" + b"x" * (3 * limit) + b"synthetic\n",
+                    b"token" + b" " * (2 * limit) + b"=synthetic\n",
+                    b"x" * (limit - 2) + b"token=synthetic\n",
+                    b"-----BEGIN RSA PRIVATE KEY-----\n" + b"x" * (3 * limit)
+                    + b"\nsynthetic\n-----END RSA PRIVATE KEY-----\n"):
+            self.reset_engine()
+            self.engine.stdout = raw + b"AssertionError: visible"
+            result = self.runner().run("unit")
+            self.assertTrue(result["output_redacted"] and result["output_truncated"])
+            self.assertEqual(set(result["output_tail"].splitlines()), {"[REDACTED]", "AssertionError: visible"})
+
+    def test_utf8_boundary_and_unclosed_key(self):
+        raw = b"x" * (16 * 1024 - 1) + "界\n".encode()
+        result = isolated_output.read_tail(BytesIO(raw))
+        self.assertEqual(result["output_tail"].encode(), raw[-16 * 1024:])
+        self.assertFalse(result["output_sanitized"])
+        raw = b"start\n-----BEGIN PRIVATE KEY-----\nsynthetic\n"
+        result = isolated_output.read_tail(BytesIO(raw))
+        self.assertEqual(result["output_tail"], "start\n[REDACTED]\n[REDACTED]\n")
+        self.assertTrue(result["output_redacted"])
+
+    def test_leaked_pipe_writer_cannot_block_cleanup_or_claim_success(self):
+        engine = self.engine
+
+        def leak(argv, **kwargs):
+            if ir._TEST in argv:
+                self.addCleanup(os.close, os.dup(kwargs["stdout"]))
+            return engine(argv, **kwargs)
+
+        self.call.side_effect = leak
+        start = monotonic()
+        result = self.runner().run("unit")
+        self.assertLess(monotonic() - start, 5)
+        self.assertEqual((result["reason"], result["status"], result["cleanup"]),
+                         ("output_capture_failed", "unknown", "removed"))
+
+    def test_continuous_output_has_bounded_reads_timeout_and_cleanup(self):
+        class CheckedStream(BytesIO):
+            def readline(self, limit=-1):
+                if not 0 < limit <= 16 * 1024:
+                    raise AssertionError("unbounded read")
+                return super().readline(limit)
+
+        output = isolated_output.read_tail(CheckedStream(b"x" * (128 * 1024)))
+        self.assertEqual(len(output["output_tail"]), 16 * 1024)
+        engine = self.engine
+
+        def flood(argv, **kwargs):
+            result = engine(argv, **kwargs)
+            if ir._TEST in argv:
+                end = monotonic() + kwargs["timeout"]
+                while monotonic() < end:
+                    os.write(kwargs["stdout"], b"." * 4096)
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            return result
+
+        self.call.side_effect = flood
+        start = monotonic()
+        with patch.object(ir, "_TIMEOUT", 0.25):
+            report = self.runner().run("unit")
+        self.assertLess(monotonic() - start, 5)
+        self.assertEqual((report["status"], report["reason"], report["cleanup"]), ("unknown", "test_timeout", "removed"))
+        self.assertEqual(report["output_tail"], "." * (16 * 1024))
+        self.assertTrue(report["output_truncated"])
+        self.assertEqual(self.engine.steps[-2:], ["test", "rm"])
 
     def test_snapshot_receipt_drift_blocks_before_docker(self):
         runner = self.runner()

@@ -1,7 +1,7 @@
 """Controller-only development tests for a directory-v1 snapshot.
 
 Construct IsolatedRunner before dispatch from the approved SnapshotBinding,
-acceptance_plan, all independent spec paths (kept outside the snapshot), and
+acceptance_plan, all independent spec paths (read-only or out of scope), and
 explicit development inputs. Call probe() before dispatch. If scope_safe is
 false, exclude the conflicting paths before allowing even restricted edits.
 Expose only run(id) for an isolated session, never Docker or an acceptance API.
@@ -26,6 +26,7 @@ from uuid import uuid4
 
 from . import delegate_workspace as dw
 from .delivery_protocol.validator import decode_json
+from .isolated_output import capture_output
 
 
 RESTRICTED = "僅受限實作與討論"
@@ -74,11 +75,11 @@ def _scope(snapshot, protected):
     allowed = set(receipt["read_scope"]) | receipt["write_scope"].keys()
     for path in protected:
         dw._path(path)
-        _require(not any(_overlap(path, name) for name in allowed), "acceptance_in_scope")
+        _require(not any(_overlap(path, name) for name in receipt["write_scope"]), "acceptance_in_scope")
     return receipt, base, allowed
 
 
-def _stage(snapshot, receipt, base, inputs, work):
+def _stage(snapshot, receipt, base, inputs, work, expected):
     # Materialize regular files afresh. Never bind a mutable Worker directory,
     # its parents, unlisted siblings or metadata (including named streams).
     limits = dw._limits(receipt["limits"])
@@ -101,7 +102,23 @@ def _stage(snapshot, receipt, base, inputs, work):
         target.write_bytes(raw)
         target.chmod(0o644)
         hashes[path] = sha256(raw).hexdigest()
+    if expected is not None:
+        _require(type(expected) is dict and hashes == expected, "input_hash_mismatch")
+        staged = dw.inventory(work, limits, check_streams=True)["files"]
+        _require({path: item["sha256"] for path, item in staged.items()} == hashes, "input_hash_mismatch")
     return _digest(hashes)
+
+
+def _staging_parent(snapshot, staging_root):
+    parent = Path(staging_root) if staging_root is not None else snapshot.runs_root / ".isolated-staging"
+    parent = dw._outside(parent)
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    parent = dw._directory(parent)
+    run_dir = snapshot.control.parent
+    _require(not parent.is_relative_to(run_dir) and not run_dir.is_relative_to(parent)
+             and not parent.is_relative_to(snapshot.repo) and not parent.is_relative_to(snapshot.workspace),
+             "unsafe_staging_root")
+    return parent
 
 
 def _create(name, work, image):
@@ -223,12 +240,13 @@ class _Docker:
         if os.name == "nt":
             self.env.update(SystemRoot=os.environ["SystemRoot"], USERPROFILE=str(root))
 
-    def call(self, args, *, test=False):
+    def call(self, args, *, output=None):
+        test = output is not None
         try:
             result = subprocess.run(
                 self.prefix + args, cwd=self.root, env=self.env, shell=False,
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL if test else subprocess.PIPE,
-                stderr=subprocess.DEVNULL, timeout=_TIMEOUT if test else 10,
+                stdin=subprocess.DEVNULL, stdout=output if test else subprocess.PIPE,
+                stderr=subprocess.STDOUT if test else subprocess.DEVNULL, timeout=_TIMEOUT if test else 10,
             )
         except FileNotFoundError:
             raise _Blocked("backend_missing") from None
@@ -243,11 +261,18 @@ class _Docker:
         _require(len(result.stdout) <= 128 * 1024, "oversize_evidence")
         return result.stdout
 
-    def execute(self, image, inputs, test, report):
+    def execute(self, image, inputs, test, report, before_create):
         _require(self.call(["version", "--format", "{{.Server.Os}}"]).strip() == b"linux", "backend_platform")
         work = self.root / "work"
         name = "mah-test-" + uuid4().hex
         create = _create(name, work, image)
+        report["container_name"] = name
+        if before_create is not None:
+            try:
+                recorded = before_create(name)
+            except Exception:
+                raise _Blocked("name_not_recorded") from None
+            _require(recorded is not False, "name_not_recorded")
         container = None
         try:
             identity = self.call(create).strip().decode("ascii")
@@ -272,7 +297,9 @@ class _Docker:
                     "-c", _TEST, "/work/" + test.path]
             report["evidence"]["test_argv_sha256"] = _digest(args)
             report["status"] = "unknown"
-            code = self.call(args, test=True)
+            with capture_output(report) as output:
+                code = self.call(args, output=output)
+            _require(report["output_tail"] is not None, "output_capture_failed")
             _require(code in (0, 10, 5), "test_execution_unknown")
             report.update(status={0: "passed", 10: "failed", 5: "incomplete"}[code],
                           exit_code=code, platform="linux")
@@ -289,9 +316,14 @@ class _Docker:
 class IsolatedRunner:
     """Controller-held policy. Pass shared dependencies in inputs.
 
-    Keep all independent specifications out of read/write scope. Supply their
+    Keep all independent specifications out of write scope. Supply their
     repo-relative paths in acceptance_paths, including any planned creations.
     Only the selected development test is staged alongside its dependencies.
+
+    expected_hashes pins the exact staged set (all Linux tests for a probe).
+    before_create(name) must durably record the name or raise/return False.
+    After interruption, reconstruct this controller and call cleanup(name).
+    Never expose either option, or cleanup, to the Worker.
     """
 
     def __init__(self, snapshot, *, acceptance_plan, acceptance_paths, inputs, tests,
@@ -307,17 +339,41 @@ class IsolatedRunner:
         self._acceptance = acceptance_plan
         self._frozen = _digest(acceptance_plan)
 
-    def probe(self):
-        return self._attempt(None)
+    def probe(self, *, expected_hashes=None, before_create=None):
+        return self._attempt(None, expected_hashes, before_create)
 
-    def run(self, test_id):
-        return self._attempt(test_id, requested=True)
+    def run(self, test_id, *, expected_hashes=None, before_create=None):
+        return self._attempt(test_id, expected_hashes, before_create, requested=True)
 
-    def _attempt(self, test_id, requested=False):
+    def cleanup(self, name):
+        """Retry just the recorded removal, even if the snapshot no longer exists."""
+        if type(name) is not str or not re.fullmatch(r"mah-test-[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}", name):
+            return dict(cleanup="rejected", reason="invalid_container_name")
+        try:
+            parent = _staging_parent(self._snapshot, self._staging_root)
+            with TemporaryDirectory(dir=parent) as root:
+                docker = _Docker(dw._directory(root), self._snapshot)
+                try:
+                    docker.call(["rm", "--force", "--volumes", name])
+                except _Blocked as exc:
+                    if str(exc) != "rm_failed":
+                        raise
+                    # An error alone cannot tell a missing container from a
+                    # daemon failure. Require a successful, empty listing.
+                    matches = docker.call(["ps", "--all", "--filter", "name=" + name, "--quiet"])
+                    _require(matches == b"", "cleanup_unconfirmed")
+            return dict(cleanup="removed", reason=None)
+        except _Blocked as exc:
+            return dict(cleanup="unconfirmed", reason=str(exc))
+        except (OSError, ValueError, RuntimeError):
+            return dict(cleanup="unconfirmed", reason="cleanup_unconfirmed")
+
+    def _attempt(self, test_id, expected_hashes, before_create, requested=False):
         report = dict(purpose="development", mode=RESTRICTED, status="not_run", reason=None, scope_safe=False,
                       acceptance="not_run", acceptance_plan_sha256=self._frozen,
                       platform=None, uncovered_platforms=["linux", "windows"],
-                      cleanup="not_needed", evidence=None)
+                      cleanup="not_needed", evidence=None, container_name=None,
+                      output_tail=None, output_truncated=False, output_redacted=False, output_sanitized=False)
         try:
             _require(_digest(self._acceptance) == self._frozen, "acceptance_changed")
             if type(self._acceptance) is dict:
@@ -361,25 +417,13 @@ class IsolatedRunner:
             _require(selected, "unsupported_platform")
             paths = dw._paths(self._inputs + selected)
             _require(set(paths) <= allowed, "input_outside_scope")
-            staging_parent = (
-                Path(self._staging_root) if self._staging_root is not None
-                else self._snapshot.runs_root / ".isolated-staging"
-            )
-            staging_parent = dw._outside(staging_parent)
-            staging_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            staging_parent = dw._directory(staging_parent)
-            run_dir = self._snapshot.control.parent
-            _require(not staging_parent.is_relative_to(run_dir)
-                     and not run_dir.is_relative_to(staging_parent)
-                     and not staging_parent.is_relative_to(self._snapshot.repo)
-                     and not staging_parent.is_relative_to(self._snapshot.workspace),
-                     "unsafe_staging_root")
+            staging_parent = _staging_parent(self._snapshot, self._staging_root)
             tmp = TemporaryDirectory(dir=staging_parent)
             cleanup_error = None
             try:
                 root = dw._directory(tmp.name)
-                inputs = _stage(self._snapshot, receipt, base, paths, root / "work")
-                _Docker(root, self._snapshot).execute(self._image, inputs, test, report)
+                inputs = _stage(self._snapshot, receipt, base, paths, root / "work", expected_hashes)
+                _Docker(root, self._snapshot).execute(self._image, inputs, test, report, before_create)
                 _require(report["cleanup"] == "removed", "cleanup_unconfirmed")
             finally:
                 try:
