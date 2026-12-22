@@ -330,3 +330,6 @@
 !/mah/team_discussion.py
 !/tests/v2/test_team_discussion.py
 !/tests/v2/test_team_discussion_process.py
+!/mah/team_stage.py
+!/tests/v2/test_team_stage.py
+!/tests/v2/test_team_stage_overlay.py

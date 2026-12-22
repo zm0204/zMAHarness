@@ -12,13 +12,18 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
 import unicodedata
 
 from .atomic_io import atomic_write
 from .context_bundle import PRIVATE_NAMES, PRIVATE_NAME, PRIVATE_SUFFIXES, SECRET_TEXT, WORKER_CONFIG_NAMES
 from .executable_path import which
-from .ledger import RUN_ID, LedgerError, valid_id
+from .ledger import RUN_ID, SHA256, LedgerError, valid_id
 from .windows_streams import has_named_data_stream
+
+if TYPE_CHECKING:
+    from .delivery_artifact import SealedDelivery
 
 TRUSTED_GIT = which("git")
 
@@ -28,6 +33,14 @@ class SnapshotLimits:
     max_files: int = 10_000
     max_bytes: int = 100 * 1024 * 1024
     max_file_bytes: int = 1024 * 1024
+
+
+@dataclass(frozen=True)
+class OverlaySource:
+    """A controller-pinned accepted delivery. Acceptance is the caller's decision."""
+    participant: str
+    round: int
+    delivery: "SealedDelivery"
 
 
 @dataclass(frozen=True)
@@ -456,8 +469,243 @@ def _outside(path):
     return path.resolve()
 
 
-def prepare_snapshot(repo, run_id, read_scope, write_scope, limits=None, *, worktree_root, runs_root, excluded=()):
-    """write_scope is a list of {path, action}; roots are explicit trusted storage."""
+def _validate_pins(pins, run_id):
+    roles, runs = [], {run_id}
+    for pin in pins:
+        if (not isinstance(pin, dict) or pin.keys() != {"participant", "round", "run_id", "receipt_sha256"}
+                or pin["participant"] not in ("worker-1", "worker-2") or pin["participant"] in roles
+                or type(pin["round"]) is not int or pin["round"] < 1
+                or not valid_id(RUN_ID, pin["run_id"]) or pin["run_id"] in runs
+                or not valid_id(SHA256, pin["receipt_sha256"])):
+            _fail("Invalid or duplicate overlay source")
+        roles.append(pin["participant"])
+        runs.add(pin["run_id"])
+    if roles != sorted(roles):
+        _fail("Unsorted overlay sources")
+    return set(roles)
+
+
+def _check_budget(files, limits):
+    if (len(files) > limits.max_files or sum(e["bytes"] for e in files.values()) > limits.max_bytes
+            or any(e["bytes"] > limits.max_file_bytes for e in files.values())):
+        _fail("Team snapshot budget exceeded")
+
+
+def _validate_overlay(snapshot, source, base):
+    """Check the complete team base projection, without opening any live paths."""
+    reads, writes, modes = snapshot["read_scope"], snapshot["write_scope"], snapshot["modes"]
+    paths = base["files"].keys()
+    if (not valid_id(RUN_ID, snapshot["run_id"]) or snapshot["workspace_format"] != "directory-v1"
+            or snapshot["source_manifest_sha256"] != _digest(source)
+            or snapshot["base_manifest_sha256"] != _digest(base)
+            or snapshot["read_scope_sha256"] != _digest(reads) or snapshot["write_scope_sha256"] != _digest(writes)
+            or snapshot["limits_sha256"] != _digest(snapshot["limits"])
+            or snapshot["exclusion_rules_sha256"] != _digest(RULES)
+            or not writes or set(writes.values()) != {"modify"} or reads != _paths(reads)
+            or paths != set(reads).union(writes) or paths != source["files"].keys() or paths != modes.keys()):
+        _fail("Team snapshot requires a common scope of existing files")
+    _check_budget(base["files"], _limits(snapshot["limits"]))
+
+    pins, replacements = snapshot.get("overlay_sources", []), snapshot.get("overlay_files", {})
+    if ("overlay_sources" in snapshot or "overlay_files" in snapshot) and (
+            not isinstance(pins, list) or not pins or not isinstance(replacements, dict)
+            or not replacements or not replacements.keys() <= paths):
+        _fail("Incomplete overlay metadata")
+    roles = _validate_pins(pins, snapshot["run_id"])
+    owned = {role: set() for role in roles}
+    for path in _paths(paths):
+        original, entry = source["files"][path]["worktree"], base["files"][path]
+        if (_denied(path) or not original or original["mode"] not in ("100644", "100755")
+                or modes[path] not in ("100644", "100755")):
+            _fail("Invalid team snapshot path or mode")
+        if path in replacements:
+            pin = replacements[path]
+            role = pin.get("participant")
+            if (role not in roles or not valid_id(SHA256, entry["sha256"])
+                    or pin != {"participant": role, "sha256": entry["sha256"], "mode": modes[path]}):
+                _fail("Overlay file does not match pinned content")
+            owned[role].add(path)
+        elif original != entry | {"mode": modes[path]}:
+            _fail("Unpinned team snapshot change")
+    for files in owned.values():
+        if not files or (files.intersection(writes) and files != writes.keys()):
+            _fail("Empty or partially overlapping overlay scope")
+
+
+def _validate_delivery_changes(snapshot, delivery, base, candidate):
+    """A sealed round must actually change only its own existing files."""
+    from . import delivery_artifact as da
+
+    before, after = base["files"], candidate["files"]
+    old_modes, new_modes = delivery["base_modes"], delivery["candidate_modes"]
+    if (old_modes != snapshot["modes"] or after.keys() != before.keys() or new_modes.keys() != before.keys()
+            or not set(new_modes.values()) <= {"100644", "100755"}
+            or _digest(candidate) != delivery["candidate_manifest_sha256"]):
+        _fail("Invalid team delivery files or modes")
+    _check_budget(after, _limits(snapshot["limits"]))
+    changes = {p for p in before if before[p] != after[p] or old_modes[p] != new_modes[p]}
+    if not changes or not changes <= snapshot["write_scope"].keys():
+        _fail("Empty or out-of-scope team delivery")
+    declared = {c["path"]: c for c in delivery["changes"]}
+    if len(delivery["changes"]) != len(changes) or declared.keys() != changes:
+        _fail("Team delivery change list mismatch")
+    for p in changes:
+        expected = {"action": "modify", "before_mode": old_modes[p], "after_mode": new_modes[p],
+                    "before_sha256": before[p]["sha256"], "after_sha256": after[p]["sha256"],
+                    "before_bytes": before[p]["bytes"], "after_bytes": after[p]["bytes"]}
+        if any(declared[p].get(k) != v for k, v in expected.items()):
+            _fail("Team delivery change details mismatch")
+    limits = da._limits(delivery["limits"])
+    lines = [change[key] for change in declared.values() for key in ("added_lines", "deleted_lines")]
+    if (len(changes) > limits.max_changed_paths or any(after[p]["bytes"] > limits.max_after_file_bytes for p in changes)
+            or sum(after[p]["bytes"] for p in changes) > limits.max_after_total_bytes
+            or any(type(n) is not int or n < 0 for n in lines) or sum(lines) > limits.max_changed_lines
+            or not 0 < delivery["files"]["artifact.patch"]["bytes"] == delivery["patch_bytes"] <= limits.max_patch_bytes):
+        _fail("Team delivery budget exceeded")
+
+
+def _apply_overlays(overlays, run_id, repo, repo_identity, source, blobs, modes, limits, workspace, control):
+    # Local import: the collector itself uses the directory snapshot primitives.
+    from . import delivery_artifact as da
+
+    if any(not isinstance(o, OverlaySource) or not isinstance(o.delivery, da.SealedDelivery)
+           or not isinstance(o.delivery.path, Path) or not isinstance(o.participant, str) for o in overlays):
+        _fail("Expected pinned overlay deliveries")
+    ordered = sorted(overlays, key=lambda o: o.participant)
+    pins = [{"participant": o.participant, "round": o.round, "run_id": o.delivery.run_id,
+             "receipt_sha256": o.delivery.receipt_sha256} for o in ordered]
+    _validate_pins(pins, run_id)
+    replacements = {}
+    for overlay in ordered:
+        sealed = overlay.delivery
+        root = _outside(sealed.path)
+        if any(root.is_relative_to(p) or p.is_relative_to(root) for p in (workspace.parent, control.parent)):
+            _fail("Overlay delivery must be separate from the new snapshot")
+        receipt = da.verify_delivery(sealed)
+        raw = _read(root, "snapshot.receipt.json", 32 * da.MIB, check_streams=True)
+        if raw is None or _hash(raw) != receipt["snapshot_receipt_sha256"]:
+            _fail("Overlay snapshot changed during preparation")
+        prior = da._json(raw, canonical=True)
+        old_workspace = Path(prior["workspace_path"])
+        if (prior["repo_path"] != str(repo) or prior["repo_identity"] != repo_identity
+                or prior["run_id"] != sealed.run_id or receipt["source_head"] != source["source_head"]
+                or receipt["source_manifest_sha256"] != _digest(source)
+                or any(p.is_relative_to(old_workspace) or old_workspace.is_relative_to(p)
+                       for p in (root, workspace, control))):
+            _fail("Different overlay source or invalid workspace")
+        base = {"files": {p.removeprefix("base/"): e for p, e in receipt["files"].items() if p.startswith("base/")}}
+        candidate = {"files": {p.removeprefix("candidate/"): e for p, e in receipt["files"].items()
+                               if p.startswith("candidate/")}}
+        _validate_overlay(prior, source, base)
+        _validate_delivery_changes(prior, receipt, base, candidate)
+        scope = prior["write_scope"]
+        if replacements.keys() & scope.keys():
+            _fail("Overlapping or inconsistent overlay scope")
+        for path in scope:
+            raw = _read(root / "candidate", path, limits.max_file_bytes, check_streams=True)
+            if raw is None or _entry(raw) != receipt["files"]["candidate/" + path]:
+                _fail("Overlay file changed during preparation")
+            blobs[path], modes[path] = raw, receipt["candidate_modes"][path]
+            replacements[path] = {"participant": overlay.participant, "sha256": _hash(raw), "mode": modes[path]}
+    return {"overlay_sources": pins, "overlay_files": replacements}
+
+
+def _check_copy(root, limits, base, modes):
+    if inventory(root, limits, check_streams=True) != base:
+        _fail("Snapshot bytes differ from base manifest")
+    if os.name != "nt" and any(("100755" if (root / p).stat().st_mode & 0o111 else "100644") != mode
+                               for p, mode in modes.items()):
+        _fail("Snapshot modes differ from receipt")
+
+
+def _publish_snapshot(workspace, control, receipt, source, base, blobs, limits, check_inputs):
+    """Publish across disjoint roots. A pending receipt is never a trust anchor."""
+    staging = control.with_name("snapshot.pending")
+    resume = os.path.lexists(staging)
+    with TemporaryDirectory(dir=workspace.parent) as work, TemporaryDirectory(dir=control.parent) as records:
+        if resume:
+            # Only the timestamp is reused. Rebuild everything else from the
+            # requested scopes, the original project and pinned deliveries.
+            stage = _directory(staging)
+            raw = _read(stage, "snapshot.receipt.json", 32 * 1024 * 1024, check_streams=True)
+            if raw is None:
+                _fail("Incomplete pending snapshot")
+            try:
+                created = json.loads(raw)["created_at"]
+                stamp = datetime.fromisoformat(created)
+            except (KeyError, TypeError, ValueError, OverflowError, RecursionError) as exc:
+                raise LedgerError(20, "Invalid pending snapshot receipt") from exc
+            if stamp.tzinfo != timezone.utc or stamp.isoformat() != created:
+                _fail("Invalid pending snapshot time")
+            parked = workspace.parent / (".pending-" + _hash(raw))
+            tree = workspace if os.path.lexists(workspace) else parked
+            if tree == workspace and os.path.lexists(parked):
+                _fail("Ambiguous pending workspace")
+        else:
+            stage, tree = Path(records) / "records", Path(work) / "tree"
+            stage.mkdir()
+            for destination in (tree, stage / "base"):
+                destination.mkdir()
+                for path, raw in blobs.items():
+                    target = destination / path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    atomic_write(target, raw)
+                    if os.name != "nt":
+                        target.chmod(0o755 if receipt["modes"][path] == "100755" else 0o644)
+            created = datetime.now(timezone.utc).isoformat()
+
+        receipt = receipt | {"workspace_identity": _identity(_directory(tree)), "created_at": created}
+        documents = {"snapshot.receipt.json": receipt, "base.manifest.json": base, "source.manifest.json": source}
+        if not resume:
+            for name, value in documents.items():
+                atomic_write(stage / name, canonical(value))
+        for name, value in documents.items():
+            if _read(stage, name, 32 * 1024 * 1024, check_streams=True) != canonical(value):
+                _fail("Pending snapshot differs from verified inputs")
+        if {p.name for p in stage.iterdir()} != {"base", *documents}:
+            _fail("Unexpected pending snapshot contents")
+        for root in (tree, stage / "base"):
+            _check_copy(root, limits, base, receipt["modes"])
+        check_inputs()
+        digest = _digest(receipt)
+        if not resume:
+            # If interrupted before staging is visible the private parked
+            # directory cannot be mistaken for a completed Run.
+            parked = workspace.parent / (".pending-" + digest)
+            if any(os.path.lexists(p) for p in (workspace, parked, control, staging)):
+                _fail("Snapshot appeared during preparation")
+            tree.rename(parked)
+            stage.rename(staging)
+            tree = parked
+        if tree != workspace:
+            if os.path.lexists(workspace):
+                _fail("Workspace appeared during preparation")
+            tree.rename(workspace)
+        try:
+            if "overlay_sources" in receipt:
+                check_inputs()
+            if os.path.lexists(control) or _identity(_directory(workspace)) != receipt["workspace_identity"]:
+                _fail("Snapshot changed during publication")
+            staging.rename(control)
+        except BaseException:
+            if (not os.path.lexists(control) and not os.path.lexists(parked)
+                    and _identity(_directory(workspace)) == receipt["workspace_identity"]):
+                workspace.rename(parked)
+            raise
+        return digest
+
+
+def prepare_snapshot(repo, run_id, read_scope, write_scope, limits=None, *, worktree_root, runs_root, excluded=(),
+                     overlays=()):
+    """write_scope is a list of {path, action}; roots are explicit trusted storage.
+
+    For a team Worker, pass one OverlaySource per accepted upstream and the
+    Worker's own previous round if any. The caller supplies the dependency
+    closure. Only those participants' write scopes replace the original bytes.
+    """
+    if not isinstance(overlays, (list, tuple)):
+        _fail("Expected a list of overlay sources")
+    pinned = tuple(overlays)
     limits = _limits(limits)
     if not valid_id(RUN_ID, run_id):
         _fail("Invalid snapshot run ID")
@@ -483,38 +731,44 @@ def prepare_snapshot(repo, run_id, read_scope, write_scope, limits=None, *, work
         _fail("Worker and control storage must be disjoint")
     workspace, control = worktree_root / run_id, runs_root / run_id / "snapshot"
     _outside(control.parent)  # A pre-existing Run directory must not redirect control writes.
-    pending, staging = workspace.with_name(run_id + ".pending"), control.with_name("snapshot.pending")
-    if any(os.path.lexists(p) for p in (workspace, control, pending, staging)):
+    if (os.path.lexists(control) or os.path.lexists(workspace.with_name(run_id + ".pending"))
+            or os.path.lexists(workspace) and not os.path.lexists(control.with_name("snapshot.pending"))):
         _fail("Snapshot already exists; refusing overwrite")
+    repo_identity = _identity(repo)
     source, blobs, modes = _source(repo, reads, writes, limits, excluded)
+    extra = {}
+    if pinned:
+        try:
+            extra = _apply_overlays(pinned, run_id, repo, repo_identity, source, blobs, modes, limits, workspace, control)
+        except LedgerError:
+            raise
+        except (KeyError, TypeError, AttributeError, ValueError, OverflowError, RecursionError) as exc:
+            raise LedgerError(20, "Malformed overlay delivery") from exc
     base = {"files": {p: _entry(b) for p, b in blobs.items()}}
-    worktree_root.mkdir(parents=True, exist_ok=True)
-    staging.mkdir(parents=True)
-    pending.mkdir()
-    for destination in (pending, staging / "base"):
-        destination.mkdir(exist_ok=True)
-        for path, raw in blobs.items():
-            target = destination / path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write(target, raw)
-            if os.name != "nt":
-                target.chmod(0o755 if modes[path] == "100755" else 0o644)
-        if inventory(destination, limits) != base:
-            _fail("Snapshot copy verification failed")
-    if _source(repo, reads, writes, limits, excluded)[0] != source:
-        _fail("Selected source changed during snapshot creation")
-    pending.rename(workspace)
     receipt = {"schema_version": "1.0", "run_id": run_id, "workspace_kind": "disposable_worktree",
                "workspace_format": "directory-v1", "workspace_path": str(workspace),
-               "workspace_identity": _identity(workspace), "repo_path": str(repo), "repo_identity": _identity(repo),
+               "repo_path": str(repo), "repo_identity": repo_identity,
                "source_manifest_sha256": _digest(source), "base_manifest_sha256": _digest(base), "modes": modes,
                "read_scope": reads, "write_scope": writes, "read_scope_sha256": _digest(reads),
                "write_scope_sha256": _digest(writes), "limits": asdict(limits), "limits_sha256": _digest(asdict(limits)),
-               "exclusion_rules_sha256": _digest(RULES), "created_at": datetime.now(timezone.utc).isoformat()}
-    for name, value in (("source.manifest.json", source), ("base.manifest.json", base), ("snapshot.receipt.json", receipt)):
-        atomic_write(staging / name, canonical(value))
-    staging.rename(control)
-    return SnapshotBinding(repo, worktree_root, runs_root, run_id, _digest(receipt))
+               "exclusion_rules_sha256": _digest(RULES), **extra}
+    if pinned:
+        _validate_overlay(receipt, source, base)
+
+    def check_inputs():
+        if (_identity(_directory(repo)) != repo_identity or _source(repo, reads, writes, limits, excluded)[0] != source):
+            _fail("Selected source changed during snapshot creation")
+        if pinned:
+            from .delivery_artifact import verify_delivery
+            for overlay in pinned:
+                verify_delivery(overlay.delivery)
+        if tuple(overlays) != pinned:
+            _fail("Overlay sources changed during snapshot creation")
+
+    worktree_root.mkdir(parents=True, exist_ok=True)
+    control.parent.mkdir(parents=True, exist_ok=True)
+    digest = _publish_snapshot(workspace, control, receipt, source, base, blobs, limits, check_inputs)
+    return SnapshotBinding(repo, worktree_root, runs_root, run_id, digest)
 
 
 def _load(binding, *, allow_missing=False):
@@ -549,6 +803,8 @@ def _load(binding, *, allow_missing=False):
     if (not (allow_missing and not os.path.lexists(binding.workspace))
             and receipt["workspace_identity"] != _identity(_directory(binding.workspace))):
         _fail("Snapshot workspace identity changed")
+    if "overlay_sources" in receipt or "overlay_files" in receipt:
+        _validate_overlay(receipt, source, base)
     return receipt, source, base
 
 
@@ -558,11 +814,7 @@ def check_snapshot(binding):
     check_source(binding)
     limits = _limits(receipt["limits"])
     for root in (binding.workspace, binding.control / "base"):
-        if inventory(root, limits) != base:
-            _fail("Snapshot bytes differ from base manifest")
-        if os.name != "nt" and any(("100755" if (root / p).stat().st_mode & 0o111 else "100644") != mode
-                                   for p, mode in receipt["modes"].items()):
-            _fail("Snapshot modes differ from receipt")
+        _check_copy(root, limits, base, receipt["modes"])
     return receipt
 
 
