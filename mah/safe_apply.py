@@ -653,9 +653,9 @@ def _parents(plan, repo, path, *, install_from=None):
 def _guard(plan, source, count):
     """Compare the evolving worktree with the original source plus exactly our writes."""
     repo = _target(plan)
-    trees, _, _ = dw._trees(repo)
+    trees, _, _, rules = dw._trees(repo)
     _require(all(source[k] == v for k, v in trees.items())
-             and dw._ignore_fingerprint(repo, source['files']) == source['ignore_rules_sha256'],
+             and dw._ignore_fingerprint(repo, source['files'], rules) == source['ignore_rules_sha256'],
              'HEAD, index or ignore rules changed')
     changed = {item['path']: item['after' if i < count else 'before']
                for i, item in enumerate(plan['files'])}

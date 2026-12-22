@@ -597,13 +597,16 @@ class DeliveryLedgerTests(unittest.TestCase):
             with storage.transaction(self.ledger.database):
                 pass
             return original(sealed)
-        git = journal.dw._git
-        def git_outside(*args, **kwargs):
-            with storage.transaction(self.ledger.database):
-                pass
-            return git(*args, **kwargs)
+        def outside(git):
+            def checked(*args, **kwargs):
+                with storage.transaction(self.ledger.database):
+                    pass
+                return git(*args, **kwargs)
+            return checked
+        blobs = journal.dw._Blobs
         with patch.object(journal, 'verify_delivery', side_effect=outside_lock), \
-             patch.object(journal.dw, '_git', side_effect=git_outside), \
+             patch.object(journal.dw, '_git', side_effect=outside(journal.dw._git)), \
+             patch.object(blobs, 'read', outside(blobs.read)), \
              patch.object(runner, '_invoke', side_effect=AssertionError('no scanner launcher in C4')):
             self.seal()
             self.start()

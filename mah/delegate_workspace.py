@@ -10,10 +10,12 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+from queue import Empty, SimpleQueue
 import re
 import stat
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Thread
 from typing import TYPE_CHECKING
 import unicodedata
 
@@ -27,6 +29,7 @@ if TYPE_CHECKING:
     from .delivery_artifact import SealedDelivery
 
 TRUSTED_GIT = which("git")
+GIT_TIMEOUT = 30
 
 
 @dataclass(frozen=True)
@@ -332,23 +335,109 @@ def _limits(value):
     return value
 
 
-def _git(repo, *args, data=None):
+def _git_command(repo, *args):
     executable = TRUSTED_GIT
     if not executable or Path(executable).resolve().is_relative_to(repo):
         _fail("Trusted Git executable required")
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", GIT_TERMINAL_PROMPT="0")
-    result = subprocess.run([executable, "--no-optional-locks", *(["--literal-pathspecs"] if args[0] in {"ls-tree", "ls-files"} else []), "-c", "core.fsmonitor=false",
-                             "-c", "core.hooksPath=" + os.devnull, "-C", str(repo), *args],
-                            input=data, capture_output=True, env=env, shell=False, timeout=30)
+    return [executable, "--no-optional-locks", *(["--literal-pathspecs"] if args[0] in {"ls-tree", "ls-files"} else []),
+            "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.devnull, "-C", str(repo), *args], env
+
+
+def _git(repo, *args, data=None):
+    argv, env = _git_command(repo, *args)
+    result = subprocess.run(argv, input=data, capture_output=True, env=env, shell=False, timeout=GIT_TIMEOUT)
     if result.returncode not in (0, 1) or (result.returncode and args[0] not in ("check-ignore", "config")):
         _fail("Read-only source Git query failed")
     return result.stdout
 
 
+class _Blobs:
+    """Read blobs one at a time through a single `git cat-file --batch`.
+
+    Belongs to one check: start a new one to look again. Git only gets the next
+    object ID after the previous blob was consumed, and a blob over the limit is
+    refused from its header, so at most one allowed blob is held in memory.
+    Every blob has the same time limit as a separate Git command.
+    """
+    def __init__(self, argv, env, cwd=None):
+        self.argv, self.env, self.cwd, self.process = argv, env, cwd, None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, exc, trace):
+        if self.process is None:
+            return
+        try:
+            self.requests.put(None)
+            if kind is None:
+                self.process.stdin.close()
+                if self.process.wait(timeout=GIT_TIMEOUT) != 0:
+                    _fail("Read-only source Git query failed")
+        finally:
+            if self.process.poll() is None:
+                self.process.kill()
+            self.process.stdin.close()
+            self.process.wait()
+            # A stuck grandchild may keep the pipe open; never wait for it.
+            self.reader.join(1)
+            if not self.reader.is_alive():
+                self.process.stdout.close()
+
+    def read(self, oid, limit):
+        if self.process is None:
+            # Unbuffered: bytes after a refused header are never read.
+            self.process = subprocess.Popen(self.argv, cwd=self.cwd, env=self.env, stdin=subprocess.PIPE, bufsize=0,
+                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, shell=False)
+            self.requests, self.replies = SimpleQueue(), SimpleQueue()
+            self.reader = Thread(target=self._serve, daemon=True)
+            self.reader.start()
+        self.requests.put((oid, limit))
+        try:
+            reply = self.replies.get(timeout=GIT_TIMEOUT)
+        except Empty:
+            raise subprocess.TimeoutExpired(self.argv, GIT_TIMEOUT) from None
+        if isinstance(reply, LedgerError):
+            raise reply
+        return reply
+
+    def _serve(self):
+        for oid, limit in iter(self.requests.get, None):
+            try:
+                reply = self._fetch(oid.encode("ascii"), limit)
+            except LedgerError as exc:
+                reply = exc
+            except (OSError, ValueError):
+                reply = LedgerError(20, "Read-only source Git query failed")
+            self.replies.put(reply)
+
+    def _fetch(self, oid, limit):
+        self.process.stdin.write(oid + b"\n")
+        # A missing object is only reported here; the exit code stays 0.
+        header = re.fullmatch(rb"([0-9a-f]+) blob ([0-9]+)\n", self.process.stdout.readline(256))
+        if header is None or header[1] != oid:
+            _fail("Read-only source Git query failed")
+        size = int(header[2])
+        if size > limit:
+            _fail("Git blob exceeds snapshot file budget")
+        raw = bytearray()
+        while len(raw) <= size:
+            chunk = self.process.stdout.read(min(65536, size + 1 - len(raw)))
+            if not chunk:
+                _fail("Read-only source Git query failed")
+            raw += chunk
+        if raw.pop() != 10:
+            _fail("Read-only source Git query failed")
+        return bytes(raw)
+
+
 def _trees(repo):
-    head = _git(repo, "rev-parse", "--verify", "HEAD").decode().strip()
-    head_tree = _git(repo, "rev-parse", "HEAD^{tree}").decode().strip()
+    """HEAD/index state, plus where this repository keeps its ignore rules."""
+    object_format, head, head_tree, local = _git(
+        repo, "rev-parse", "--show-object-format", "HEAD", "HEAD^{tree}",
+        "--path-format=absolute", "--git-path", "info/exclude").decode().split("\n", 3)
     head_files = {}
     for row in _git(repo, "ls-tree", "-rz", "--full-tree", "HEAD").split(b"\0")[:-1]:
         meta, name = row.split(b"\t", 1)
@@ -367,19 +456,24 @@ def _trees(repo):
         if tag != "H" or stage != "0" or flags & (0x20000000 | 0x40000000 | 0x8000):
             _fail("Snapshot requires full stage-0 index without intent-to-add or hidden entries")
         index[name.decode("utf-8")] = {"mode": mode, "oid": oid}
-    if _git(repo, "config", "--bool", "--get", "core.sparseCheckout").strip() == b"true":
+    # Both settings are normally absent. Leave parsing of any present value to Git.
+    present = {row.partition(b"\n")[0] for row in _git(
+        repo, "config", "-z", "--get-regexp", r"^core\.(sparsecheckout|excludesfile)$").split(b"\0")}
+    if (b"core.sparsecheckout" in present
+            and _git(repo, "config", "--bool", "--get", "core.sparseCheckout").strip() == b"true"):
         _fail("Sparse checkout is unsupported")
+    configured = (_git(repo, "config", "--path", "--get", "core.excludesFile").decode().strip()
+                  if b"core.excludesfile" in present else "")
     return {"source_head": head, "head_tree": head_tree, "index_tree_sha256": _digest(index),
-            "git_object_format": _git(repo, "rev-parse", "--show-object-format").decode().strip()}, head_files, index
+            "git_object_format": object_format}, head_files, index, (Path(local.strip()), configured)
 
 
-def _ignore_fingerprint(repo, selected):
+def _ignore_fingerprint(repo, selected, rules):
     # Rules only, not a scan of ignored/unselected contents or the Git directory.
     paths = {repo / ".gitignore"}
     for name in selected:
         paths.update(repo / parent / ".gitignore" for parent in Path(name).parents if str(parent) != ".")
-    local = Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude").decode().strip())
-    configured = _git(repo, "config", "--path", "--get", "core.excludesFile").decode().strip()
+    local, configured = rules
     global_ignore = Path(configured) if configured else Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "git/ignore"
     paths.update((local, global_ignore if global_ignore.is_absolute() else repo / global_ignore))
     result = {}
@@ -394,11 +488,16 @@ def _ignore_fingerprint(repo, selected):
     return _digest(result)
 
 
+def _ignored(repo, paths):
+    return set(_git(repo, "check-ignore", "--no-index", "-z", "--stdin",
+                    data=b"".join(p.encode("utf-8") + b"\0" for p in paths)).decode("utf-8").split("\0"))
+
+
 def expand_read_scope(repo):
     """Expand whole-project selection from HEAD/index only; never add untracked files."""
     repo = _directory(repo)
-    _, heads, index = _trees(repo)
-    included, excluded = [], []
+    _, heads, index, _ = _trees(repo)
+    reasons, included, excluded = {}, [], []
     for path in sorted(heads.keys() | index.keys()):
         reason = _denied(path)
         try:
@@ -407,8 +506,10 @@ def expand_read_scope(repo):
             reason = "unsafe_path"
         if (index.get(path) or heads[path])["mode"] not in {"100644", "100755"}:
             reason = "git_link_or_submodule"
-        if not reason and _git(repo, "check-ignore", "--no-index", "-z", "--stdin", data=path.encode() + b"\0"):
-            reason = "ignored"
+        reasons[path] = reason
+    ignored = _ignored(repo, [path for path, reason in reasons.items() if not reason])
+    for path, reason in reasons.items():
+        reason = reason or ("ignored" if path in ignored else None)
         if reason:
             excluded.append({"path": path, "reason": reason})
         else:
@@ -417,44 +518,45 @@ def expand_read_scope(repo):
 
 
 def _source(repo, reads, writes, limits, excluded=()):
-    state, heads, index = _trees(repo)
+    state, heads, index, rules = _trees(repo)
     selected = _paths([*reads, *writes])
-    state["ignore_rules_sha256"] = _ignore_fingerprint(repo, selected)
+    state["ignore_rules_sha256"] = _ignore_fingerprint(repo, selected, rules)
     if len(selected) > limits.max_files:
         _fail("Snapshot file count budget exceeded")
-    ignored = set(_git(repo, "check-ignore", "--no-index", "-z", "--stdin",
-                       data=b"".join(p.encode("utf-8") + b"\0" for p in selected)).decode("utf-8").split("\0"))
+    ignored = _ignored(repo, selected)
     files, blobs, modes = {}, {}, {}
-    for path in selected:
-        if _denied(path) or path in ignored:
-            _fail("Explicit scope includes an excluded path")
-        raw = _read(repo, path, limits.max_file_bytes, check_streams=True)
-        mode = (index.get(path) or heads.get(path) or {"mode": "100644"})["mode"]
-        record = {"included": raw is not None, "reason": None if raw is not None else "absent", "worktree": None}
-        for label, table in (("head", heads), ("index", index)):
-            item = table.get(path)
-            if item is not None:
-                if item["mode"] not in {"100644", "100755"}:
-                    _fail("Git metadata, submodules and link modes are forbidden")
-                size = int(_git(repo, "cat-file", "-s", item["oid"]))
-                if size > limits.max_file_bytes:
-                    _fail("Git blob exceeds snapshot file budget")
-                blob = _git(repo, "cat-file", "blob", item["oid"])
-                item = item | {"sha256": _hash(blob), "bytes": len(blob)}
-            record[label] = item
-        if raw is not None:
-            if os.name != "nt" and (path in index or path in heads):
-                mode = "100755" if (repo / path).stat().st_mode & 0o111 else "100644"
-            blobs[path], modes[path] = raw, mode
-            record["worktree"] = _entry(raw) | {"mode": mode}
-        action = writes.get(path)
-        if action == "create" and (raw is not None or path in heads or path in index):
-            _fail("Create target already exists in source or baseline")
-        if action in {"modify", "delete"} and raw is None:
-            _fail("Modify/delete target is absent from baseline")
-        if raw is None and path not in heads and path not in index and action != "create":
-            _fail("Read scope must name an existing or tracked file")
-        files[path] = record
+    seen = {}
+    with _Blobs(*_git_command(repo, "cat-file", "--batch")) as objects:
+        for path in selected:
+            if _denied(path) or path in ignored:
+                _fail("Explicit scope includes an excluded path")
+            raw = _read(repo, path, limits.max_file_bytes, check_streams=True)
+            mode = (index.get(path) or heads.get(path) or {"mode": "100644"})["mode"]
+            record = {"included": raw is not None, "reason": None if raw is not None else "absent", "worktree": None}
+            for label, table in (("head", heads), ("index", index)):
+                item = table.get(path)
+                if item is not None:
+                    if item["mode"] not in {"100644", "100755"}:
+                        _fail("Git metadata, submodules and link modes are forbidden")
+                    oid = item["oid"]
+                    if oid not in seen:  # HEAD and index usually share one object.
+                        blob = objects.read(oid, limits.max_file_bytes)
+                        seen[oid] = {"sha256": _hash(blob), "bytes": len(blob)}
+                    item = item | seen[oid]
+                record[label] = item
+            if raw is not None:
+                if os.name != "nt" and (path in index or path in heads):
+                    mode = "100755" if (repo / path).stat().st_mode & 0o111 else "100644"
+                blobs[path], modes[path] = raw, mode
+                record["worktree"] = _entry(raw) | {"mode": mode}
+            action = writes.get(path)
+            if action == "create" and (raw is not None or path in heads or path in index):
+                _fail("Create target already exists in source or baseline")
+            if action in {"modify", "delete"} and raw is None:
+                _fail("Modify/delete target is absent from baseline")
+            if raw is None and path not in heads and path not in index and action != "create":
+                _fail("Read scope must name an existing or tracked file")
+            files[path] = record
     if sum(len(b) for b in blobs.values()) > limits.max_bytes:
         _fail("Snapshot total byte budget exceeded")
     return state | {"schema_version": "1.0", "files": files, "excluded": list(excluded)}, blobs, modes
