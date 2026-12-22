@@ -335,3 +335,5 @@
 !/tests/v2/test_team_plan_collection.py
 !/tests/v2/test_team_plan_display.py
 !/tests/v2/test_team_plan_flow.py
+!/tests/v2/test_team_plan_confirmations.py
+!/tests/v2/test_team_plan_tasks.py

@@ -10,7 +10,9 @@ import test_joint_service
 from mah import collaboration, delegate_workspace as dw, delivery_artifact, joint_service, team_plan
 from mah.delivery_ledger import bind_joint_verification, joint_expiry
 from mah.delivery_service import DeliveryService
-from mah.ledger import DELEGATE_TEMPLATE, LedgerError
+from mah.ledger import DELEGATE_TEMPLATE, LedgerError, bound_scope, digest, dump
+from mah.shared_discussion import Discussion
+from mah.team_posts import render_discussion
 
 
 FILES = {"controller": "src/api.py", "worker-1": "ui.py", "worker-2": "contract.txt"}
@@ -47,7 +49,7 @@ class TeamDeliveryTests(unittest.TestCase):
     def status(self):
         return team_plan.team_status(self.ledger, self.grant)
 
-    def launch(self, role, edits, *, scenario="success"):
+    def launch(self, role, edits, *, scenario="success", **round_options):
         self.f.tick()
         snapshot = self.snapshot(role)
         manager, run_id = self.f.manager, snapshot.run_id
@@ -60,8 +62,11 @@ class TeamDeliveryTests(unittest.TestCase):
             )
             task = joint_service._integration_task("team", REVIEW)
         else:
-            record = team_plan.derive_round(self.ledger, self.grant, participant=role, snapshot=snapshot)
-            task = TASK
+            record = team_plan.derive_round(self.ledger, self.grant, participant=role, snapshot=snapshot,
+                                            **round_options)
+            task = record["task"]
+            self.assertTrue(task.startswith(TASK))
+            self.assertIn(role.encode(), task)
 
         card = json.loads(self.ledger.get_card(record["card_id"])["content_json"])
         scope, target = card["delivery_scope"], card["allowed_targets"][0]
@@ -70,6 +75,7 @@ class TeamDeliveryTests(unittest.TestCase):
         self.assertEqual(joint["joint_card_id"], self.proposal["card_id"])
         self.assertEqual(joint["joint_card_sha256"], self.proposal["card_sha256"])
         self.assertEqual(target["adapter"], "fake")
+        self.assertEqual(card["task_sha256"], dw._hash(task))
         self.ledger.check_and_reserve(
             record["grant_id"], run_id, repo_root=self.f.repo, template=DELEGATE_TEMPLATE,
             adapter="fake", model=target["model"], effort=target["effort_max"],
@@ -183,6 +189,115 @@ class TeamDeliveryTests(unittest.TestCase):
             self.assertEqual(self.verify(integrated)[0]["status"], "passed")
             self.assertEqual(self.ledger.get_run(integrated)["state"], "SUCCEEDED")
             self.assert_no_author_decision(integrated)
+        self.f.assert_source_untouched()
+
+    def test_round_with_discussion_rechecks_card_and_run_hash_at_first_success(self):
+        board = Discussion("team", "controller", ("worker-1", "worker-2"))
+        instructions = "Update the UI."
+        budget = team_plan.discussion_budget(self.ledger, self.grant, participant="worker-1",
+                                             instructions=instructions)
+        section = render_discussion(board, "worker-1", record_count=0, max_bytes=budget)
+        run_id = self.launch("worker-1", {"ui.py": CHANGES["ui.py"]}, instructions=instructions,
+                             discussion=dict(record_count=0, max_bytes=budget, sha256=section.sha256),
+                             discussion_data=section.data)
+        self.assertEqual(self.service.collect(run_id)["gate"], "ready")
+        history = self.service.history(run_id)
+        grant = self.ledger.get_grant(self.ledger.get_run(run_id)["grant_id"])
+        card = json.loads(self.ledger.get_card(grant["card_id"])["content_json"])
+        card["delivery_scope"]["joint_task"]["instructions"] = "Changed after dispatch."
+        raw = dump(card)
+        transition = self.ledger._transition
+
+        def drift(db, run, state, **kwargs):
+            self.assertEqual((run["run_id"], state), (run_id, "SUCCEEDED"))
+            if field == "instructions":
+                db.execute("UPDATE cards SET content_json=?,content_sha256=? WHERE card_id=?",
+                           (raw, digest(raw), grant["card_id"]))
+            else:
+                db.execute("UPDATE runs SET task_sha256=? WHERE run_id=?", (digest("changed task"), run_id))
+                run = db.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            return transition(db, run, state, **kwargs)
+
+        for field in ("instructions", "task_sha256"):
+            with self.subTest(field=field):
+                with (patch.object(self.ledger, "_transition", side_effect=drift) as hook,
+                      self.assertRaises(LedgerError)):
+                    self.verify(run_id)
+                hook.assert_called_once()
+                self.assertEqual(self.service.history(run_id), history)
+                self.assertEqual(self.ledger.get_run(run_id)["state"], "DELIVERED")
+        self.verify(run_id)
+        self.assertEqual(self.ledger.get_run(run_id)["state"], "SUCCEEDED")
+        self.assertEqual(self.status()["workers"]["worker-1"]["latest"]["run_id"], run_id)
+
+    def test_no_change_confirms_updated_upstream_and_integration_rechecks_snapshot_at_first_success(self):
+        def accepted(role, text):
+            run_id = self.launch(role, {FILES[role]: text})
+            self.assertEqual(self.service.collect(run_id)["gate"], "ready")
+            self.verify(run_id)
+            return self.status()["workers"][role]["latest"]
+
+        accepted("worker-1", "ui = 3\n")
+        downstream = accepted("worker-2", CHANGES["contract.txt"])
+        upstream = accepted("worker-1", CHANGES["ui.py"])
+        self.assertEqual(self.status()["stale"], ["worker-2"])
+        self.assertFalse(self.status()["can_integrate"])
+
+        board = Discussion("team", "controller", ("worker-1", "worker-2"))
+        board = board.post("team", "controller", self.f.now,
+                           dict(kind="contract", summary="Keep the contract compatible.",
+                                detail="Use the same response format.", approval_ref="synthetic"))
+        section = render_discussion(board, "worker-2", record_count=1, max_bytes=4096)
+        instructions = "Check the updated UI against the contract."
+        confirmed = self.launch(
+            "worker-2", {}, scenario="no_change", instructions=instructions,
+            discussion=dict(record_count=section.record_count, max_bytes=len(section.data), sha256=section.sha256),
+            discussion_data=section.data,
+        )
+        task = (self.f.manager.root / confirmed / "task.md").read_bytes()
+        self.assertIn(instructions.encode(), task)
+        self.assertIn(section.data, task)
+        self.assertEqual(self.service.collect(confirmed)["state_reason"], "no_change")
+        run, scope, snapshot, _ = self.service.context(confirmed)
+        self.assertNotIn("Keep the contract compatible.", dump(scope))
+        self.assertEqual(scope["joint_task"]["inputs"], [upstream, downstream])
+        confirmation = dict(participant="worker-2", round=2, run_id=confirmed,
+                            snapshot_receipt_sha256=snapshot.receipt_sha256)
+        status = self.status()
+        self.assertEqual(status["confirmations"], [confirmation])
+        self.assertEqual(status["workers"]["worker-2"]["confirmation"], confirmation)
+        self.assertEqual(status["workers"]["worker-2"]["latest"], downstream)
+        self.assertEqual(status["stale"], [])
+        self.assertTrue(status["can_integrate"])
+        integrated = self.launch("integration", CHANGES)
+        self.assertEqual(self.service.collect(integrated)["gate"], "ready")
+        joint = self.service.context(integrated)[1]["joint_task"]
+        self.assertEqual(joint["inputs"], [upstream, downstream])
+        self.assertEqual(joint["confirmations"], [confirmation])
+
+        # Only the confirming snapshot changes. Both original deliveries remain valid.
+        supporting = self.ledger.get_grant(run["grant_id"])
+        card = json.loads(self.ledger.get_card(supporting["card_id"])["content_json"])
+        card["delivery_scope"]["snapshot"]["receipt_sha256"] = digest("different snapshot")
+        raw = dump(card)
+        transition = self.ledger._transition
+        history = self.service.history(integrated)
+
+        def drift(db, current, state, **kwargs):
+            self.assertEqual((current["run_id"], state), (integrated, "SUCCEEDED"))
+            db.execute("UPDATE cards SET content_json=?,content_sha256=? WHERE card_id=?",
+                       (raw, digest(raw), supporting["card_id"]))
+            db.execute("UPDATE grants SET dispatch_scope_json=? WHERE grant_id=?",
+                       (dump(bound_scope(card, digest(raw))), supporting["grant_id"]))
+            return transition(db, current, state, **kwargs)
+
+        with (patch.object(self.ledger, "_transition", side_effect=drift),
+              self.assertRaisesRegex(LedgerError, "confirmations")):
+            self.verify(integrated)
+        self.assertEqual(self.service.history(integrated), history)
+        self.assertEqual(self.ledger.get_run(integrated)["state"], "DELIVERED")
+        self.assertEqual(self.verify(integrated)[0]["status"], "passed")
+        self.assertEqual(self.ledger.get_run(integrated)["state"], "SUCCEEDED")
         self.f.assert_source_untouched()
 
     def assert_stopped(self, run_id):

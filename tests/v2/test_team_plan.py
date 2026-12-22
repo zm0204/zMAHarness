@@ -433,7 +433,7 @@ class TeamPlanTests(unittest.TestCase):
                     {"max_bytes": -1}, {"sha256": "invalid"}, {"extra": True}):
             with self.subTest(bad=bad), self.assertRaisesRegex(LedgerError, "討論"):
                 self.derive(discussion=valid | bad)
-        self.ledger.check_and_reserve(**self.derive(discussion=valid))
+        self.ledger.check_and_reserve(**self.derive(discussion=valid, discussion_data=b"synthetic section"))
         self.assertEqual(self.status()["workers"][FIRST]["used"], 1)
 
     def test_failed_run_cannot_vanish_by_losing_derived_marker(self):
