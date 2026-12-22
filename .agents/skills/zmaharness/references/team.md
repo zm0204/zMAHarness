@@ -217,14 +217,14 @@ python -B -m mah team status --task-id sample --controller-id lead
 
 ## 4. 整合、獨立驗收與報告
 
-主控完成自己的修改、所有討論結案且 `can_integrate` 為真，才整合三方成果。`integrate` 封存候選、預跑計畫並回傳整合 Run 與閘門。閘門通過才執行 `accept`，在新副本獨立驗收。檢查 `tests` 每項結果、`stdout_path`、`stderr_path` 和末幾行 `stdout_tail`、`stderr_tail`。失敗就停止並告知作者。
+若 `next=controller_edit`，請先在主控工作副本完成 `unchanged_controller_files` 所列分工，再查 `status`。所有討論結案且 `can_integrate` 為真，才整合三方成果。`integrate` 封存候選、預跑計畫並回傳整合 Run 與閘門。閘門通過才執行 `accept`，在新副本獨立驗收。檢查 `tests` 每項結果、`stdout_path`、`stderr_path` 和末幾行 `stdout_tail`、`stderr_tail`。失敗就停止並告知作者。
 
 ```text
 python -B -m mah team integrate --task-id sample --controller-id lead
 python -B -m mah team accept --task-id sample --controller-id lead
 ```
 
-`report` 的 `--self-tests-file` 可省略。只填實際開發自測，依角色列出 `test_id`、`status`，狀態可為 `passed`、`failed`、`skipped`、`error`、`timed_out` 或 `unknown`。自測不計入獨立驗收。驗收和討論未變時，省略自測或重送相同內容會取回同一份報告。未交接的任務更改自測會產生新版，須重新交給作者看。交接後等待作者決定時只能取回原報告，不得用其他自測替換。
+`report` 的 `--self-tests-file` 可省略。只填實際開發自測，依角色列出 `test_id`、`status`，狀態可為 `passed`、`failed`、`skipped`、`error`、`timed_out` 或 `unknown`。自測不計入獨立驗收。驗收仍有效且討論未變時，省略自測或重送相同內容會取回同一份報告，即使作者已編輯專案。新版取代過的雜湊永久失效。未交接的任務更改自測會產生新版，須重新交給作者看。交接後等待作者決定時只能取回原報告，不得用其他自測替換。
 
 `self-tests.json`
 
@@ -236,18 +236,18 @@ python -B -m mah team accept --task-id sample --controller-id lead
 python -B -m mah team report --task-id sample --controller-id lead --self-tests-file self-tests.json
 ```
 
-把完整 `text`、`report_sha256` 和可開啟的修補檔 `patch_path` 交給作者。若 `blockers` 有未解決項目，說明是哪一則，不能採納。**驗收通過後有效 30 分鐘**，出報告不延長效期。作者決定前過期就對同一候選重跑 `accept`、`report`，再讓作者完整看過新報告並重新決定。不得沿用舊雜湊或舊回覆。
+把完整 `text`、`report_sha256` 和可開啟的修補檔 `patch_path` 交給作者。若 `blockers` 有未解決項目，說明是哪一則，不能採納。**驗收通過後有效 30 分鐘**，出報告不延長效期。帳本只能證明報告已產生。若輸出中斷或不確定作者是否收到，請用 `report` 取回並交付完整內容，再等決定。驗收過期後如要採納，對同一候選重跑 `accept`、`report`，請作者重看並重新決定。拒絕不必重驗。不得沿用舊雜湊或舊回覆。
 
 ## 5. 等作者對最新報告做一次決定
 
-只有作者對這份報告明確說「採納並套用」才能執行 `apply`。用作者看過的完整 `report_sha256` 和全新的 `final:` 決定代號。原卡或目前設定為 `manual_cli` 時，採納與拒絕都要由作者在互動終端核對專案與報告、親手確認，主控不可代輸。沒有終端就停下。
+只有作者對這份報告明確說「採納並套用」才能執行 `apply`。採納時用作者看過的完整 `report_sha256`。採納與拒絕都要用同一本帳內全新的 `final:` 決定代號，包含無報告拒絕。`team` 和 `joint` 共用代號。原卡或目前設定為 `manual_cli` 時，採納與拒絕都要由作者在互動終端核對專案與報告、親手確認，主控不可代輸。沒有終端就停下。
 
 ```text
 python -B -m mah team apply --task-id sample --controller-id lead --report-sha256 <report_sha256> --decision-ref final:yes-1 --reason 作者確認索引順序並採納
 python -B -m mah team status --task-id sample --controller-id lead
 ```
 
-寫回完成後修改留在專案工作目錄，不會自動提交。若作者拒絕，改執行 `python -B -m mah team reject --task-id sample --controller-id lead --report-sha256 <report_sha256> --decision-ref final:no-1 --reason 作者拒絕此版`，專案保持原樣。尚未出報告時省略雜湊，依指令結果處理。目前沒有「要求修改」，作者想改就拒絕這一份，再換新任務代號出卡。
+寫回完成後修改留在專案工作目錄，不會自動提交。若作者拒絕，改執行 `python -B -m mah team reject --task-id sample --controller-id lead --report-sha256 <report_sha256> --decision-ref final:no-1 --reason 作者拒絕此版`，專案保持原樣。整合過閘門後即可拒絕。若目前驗收已有報告，帶最新完整雜湊，驗收過期也一樣。尚未驗收、未出報告或重驗後尚無新報告，省略 `--report-sha256` 及其值。作者改動檔案、index 或 HEAD 仍可拒絕，交接後要帶現任主控與租約。目前沒有「要求修改」，作者想改就拒絕這一份，再換新任務代號出卡。
 
 ## 狀態與下一步
 
@@ -262,13 +262,13 @@ python -B -m mah team status --task-id sample --controller-id lead
 | `discussion.unprocessed` | 每個 Run 用 `accept-worker` 收件 |
 | `discussion.needs_review` | 檢查 `posts.issues` 後以原 `accept-worker` 加 `--close-reason <公開理由>` 結案，不代發留言 |
 | `pending_controller`、`pending_user` | 前者用 `post` 裁決，後者先問作者再用 `decide` |
-| `can_integrate` | 確認主控已實作，再用 `integrate` |
-| `stopped` | 查 `stop_reason`、`failed_runs`。失敗或狀態不明先查紀錄，過期、關閉或遭取代先核對授權。若團隊授權過期時整合已過閘門但尚未驗收，作者仍可拒絕。若要重開須重新出卡核准 |
+| `can_integrate` | 主控檔案都沒改時，先依清單修改。再查 `status`，確認 `can_integrate` 後用 `integrate` |
+| `stopped` | 查 `stop_reason`、`failed_runs`。失敗或狀態不明先查紀錄。關閉或被取代後不必再拒絕，過了原期限仍保留原停止原因。若 `stage=clock_error`，先校正時間再查詢。若團隊授權過期時整合已過閘門但尚未驗收，作者仍可拒絕。若要重開須重新出卡核准 |
 | `pending_acceptance` | 待驗收，執行 `accept` |
-| `acceptance_failed` | 驗收未過，重送 `accept` 只取回失敗紀錄，不會重跑測試。請作者決定是否重新出卡 |
-| `acceptance_expired` | 重驗同一候選，依序 `accept`、`report`、請作者重看 |
-| `pending_report` | 驗收已過，執行 `report` |
-| `awaiting_decision` | 核對最新 `report_sha256` 與 `expires_at`，等作者明確決定再 `apply` 或 `reject` |
+| `acceptance_failed` | 驗收未過，任務已結束，專案沒有改變，不必拒絕。重送 `accept` 只取回失敗紀錄，不會重跑測試。請作者決定是否重新出卡 |
+| `acceptance_expired` | 要採納才需要依序重驗同一候選、出新報告並請作者重看。拒絕時沿用目前驗收對應的最新雜湊，沒有適用報告就省略 |
+| `pending_report` | 驗收通過，可用 `report` 出報告。若作者已決定拒絕，可省略雜湊直接拒絕 |
+| `awaiting_decision` | 核對最新 `report_sha256` 與 `expires_at`，確認已交付完整內容，等作者明確決定再 `apply` 或 `reject`。若確認期間重驗或換版，須重新確認 |
 | `write_pending` | 已採納但未完成，執行 `python -B -m mah team recover --task-id sample --controller-id lead`。尚未開始且有效時接續，部分寫入時撤回。若有 `conflicts`，先保留備份並請作者核對，再復原 |
 | `rolled_back`、`write_expired` | 寫回已撤回或首次寫入前到期。任務已結束，若要繼續請重新出卡 |
 | `completed`、`rejected` | 已完成寫回或已拒絕，停止 |
