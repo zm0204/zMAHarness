@@ -44,7 +44,7 @@ class JointDecisionPolicyTests(unittest.TestCase):
         for action in ("apply", "reject"):
             for terminal in (None, "deny"):
                 with self.subTest(action=action, terminal=terminal):
-                    c.decide(action, report if action == "apply" else None, terminal=terminal, expect=10)
+                    c.decide(action, report, terminal=terminal, expect=10)
                     self.assertEqual(c.history()[-1]["kind"], "verified")
                     self.f.assert_source_untouched()
         out = c.decide("apply", report, terminal="confirm")
@@ -58,12 +58,12 @@ class JointDecisionPolicyTests(unittest.TestCase):
         c = self.c
         report = self.manual_report(original="codex_prompt")
         c.decide("apply", report, expect=10)
-        c.decide("reject", expect=10)
+        c.decide("reject", report, expect=10)
         with self.assertRaises(LedgerError):
-            joint.reject(*c.args, decision_ref="final:reviewed", reason="offline", approved_via="manual_cli",
+            joint.reject(*c.args, report_sha256=report["report_sha256"], decision_ref="final:reviewed", reason="offline", approved_via="manual_cli",
                          confirm=lambda *args: None)
         self.assertEqual(c.history()[-1]["kind"], "verified")
-        self.assertIn(report["report_sha256"], c.decide("reject", terminal="confirm"))
+        self.assertIn(report["report_sha256"], c.decide("reject", report, terminal="confirm"))
         decision = c.history()[-2]["payload"]
         self.assertEqual(decision["approval_evidence"], "interactive_terminal_confirmation")
         self.assertEqual(decision["approved_via"], "manual_cli")
@@ -71,7 +71,7 @@ class JointDecisionPolicyTests(unittest.TestCase):
 
     def test_ledger_rechecks_original_grant_before_recording_decision(self):
         c = self.c
-        c.report()
+        report = c.report()
         original = joint._record(self.f.manager, joint._load(self.f.storage, "review"))
         decide = DeliveryService.decide
 
@@ -83,7 +83,7 @@ class JointDecisionPolicyTests(unittest.TestCase):
             return decide(service, *args, **kwargs)
 
         with patch.object(DeliveryService, "decide", tighten), self.assertRaisesRegex(LedgerError, "終端"):
-            joint.reject(*c.args, decision_ref="final:reviewed", reason="offline")
+            joint.reject(*c.args, report_sha256=report["report_sha256"], decision_ref="final:reviewed", reason="offline")
         self.assertEqual(c.history()[-1]["kind"], "verified")
         self.f.assert_source_untouched()
 
@@ -113,13 +113,15 @@ class JointDecisionPolicyTests(unittest.TestCase):
         first = c.report()
         old = joint._load(self.f.storage, "review")
         self.f.tick()
-        second = joint.report(*c.args)
+        summary = first["receipt"]["summary"]
+        second = joint.report(*c.args, summary=summary | {"goal": "修訂摘要"})
         current = joint._load(self.f.storage, "review")
         joint._save(self.f.storage, "review", old)
         with patch.object(cli, "_confirm_joint", side_effect=AssertionError("stale report presented")):
             with patch.object(cli, "_require_terminal"):
                 out, error = self.refused("joint", "reject", "--task-id", "review", "--decision-ref",
-                                          "final:reviewed", "--reason", "offline", mode="manual_cli")
+                                          "final:reviewed", "--reason", "offline", "--report-sha256",
+                                          first["report_sha256"], mode="manual_cli")
         self.assertIn("最新報告", error)
         self.assertNotIn(first["report_sha256"], out)
         joint._save(self.f.storage, "review", current)
@@ -128,15 +130,15 @@ class JointDecisionPolicyTests(unittest.TestCase):
         def publish(*args):
             result = confirm(*args)
             self.f.tick()
-            joint.report(*c.args)
+            joint.report(*c.args, summary=summary | {"goal": "再次修訂"})
             return result
 
         with patch.object(cli, "_confirm_joint", publish):
-            c.decide("reject", mode="manual_cli", terminal="confirm", expect=20)
+            c.decide("reject", second, mode="manual_cli", terminal="confirm", expect=20)
         self.assertEqual(c.history()[-1]["kind"], "verified")
         latest = c.service.journal.latest_joint_report(c.run_id)
         self.assertNotEqual(latest["report_sha256"], second["report_sha256"])
-        out = c.decide("reject", mode="manual_cli", terminal="confirm")
+        out = c.decide("reject", latest, mode="manual_cli", terminal="confirm")
         self.assertIn(latest["report_sha256"], out)
         decision = c.history()[-2]["payload"]
         for key in ("report_sha256", "acceptance_sha256"):

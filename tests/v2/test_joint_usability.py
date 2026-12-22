@@ -97,7 +97,7 @@ class WorkerSettingsTests(unittest.TestCase):
         self.plan.write_bytes(b"[]")
         now = datetime.fromisoformat(doc["receipt"]["acceptance"]["expires_at"]) + timedelta(hours=4)
         case.ledger.clock = lambda: now
-        with patch("mah.cli.GrantLedger", return_value=case.ledger):
+        with patch("mah.cli.GrantLedger", return_value=case.ledger), patch("mah.cleanup.utc_now", return_value=now):
             status = self.command("status")
             self.assertEqual(status["next"], "accept")
             self.assertIn("mah joint accept", status["next_instruction"])
@@ -205,7 +205,8 @@ class JointRenewalTests(unittest.TestCase):
         first = self.start()
         saved = joint._load(f.storage, "renew")
         f.tick()
-        second = joint.report(*self.args)
+        self.assertEqual(first, joint.report(*self.args))
+        second = joint.report(*self.args, summary=first["receipt"]["summary"] | {"goal": "更新目標"})
         self.assertNotEqual(first["report_sha256"], second["report_sha256"])
         joint._save(f.storage, "renew", saved)
         with self.assertRaises(LedgerError):

@@ -16,8 +16,9 @@ from uuid import uuid4
 from . import delegate_workspace as dw, delivery_artifact as artifact, joint_report, joint_service
 from . import joint_recovery, safe_apply, team_discussion, team_plan, team_stage
 from .db import connect_read_only
-from .delivery_ledger import (TEAM_ONLY, TERMINAL_EVIDENCE, JointConfirmation, _decision_grant, _events,
-                              _latest_joint_report, _require_joint_approval, joint_expiry, project)
+from .delivery_ledger import (CLOCK_ERROR, ENDED, TEAM_ONLY, TERMINAL_EVIDENCE, JointConfirmation,
+                              _decision_grant, _events, _latest_joint_report, _require_joint_approval,
+                              current_report, joint_expiry, previous_decision, project)
 from .delivery_service import DeliveryService, digest
 from .handoff_packet import HandoffError
 from .joint_service import _require
@@ -35,7 +36,6 @@ _EXPIRED = "團隊驗收已過期，請重新驗收同一份整合候選"
 class _Consent(JointConfirmation):
     team_grant_id: str
     decision_sha256: str
-    verification_sha256: str | None
 
 
 @dataclass(frozen=True)
@@ -112,18 +112,23 @@ def _match_candidate(team, scope, review, receipt):
         _require(side["changes"].keys() <= set(spec["write_scope"]), "團隊變更超出個別核准範圍")
 
 
-def _load(db, journal, run_id, team_grant_id, *, writing=False, source=True, rejecting=False):
+def _load(db, journal, run_id, team_grant_id, *, writing=False, source=True, rejecting=False, now=None):
     row = db.execute("SELECT * FROM deliveries WHERE run_id=?", (run_id,)).fetchone()
     _require(row, "請先收集團隊整合交付", 10)
     history = _events(db, row["delivery_id"])
     view = dict(row) | project(history)
     run = db.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    if rejecting and any(e["kind"] in ("discarded", "invalidated") and
+                         e["payload"]["reason"] == "verification_failed" for e in history):
+        raise LedgerError(10, ENDED)
+    if rejecting and team_plan._inactive(team_plan._parent(db, team_grant_id)) in ("closed", "superseded"):
+        raise LedgerError(12, ENDED)
     _require(view["validity"] == "valid" and view["gate"] == "ready" and view["override_seq"] is None
              and run["acceptance_status"] == ("ACCEPTED" if writing else "PENDING")
              and view["accepted"] == ("accepted" if writing else "pending"),
              "團隊交付未通過閘門、已失效或已有決定", 10)
     seal = history[0]["payload"]
-    parent, card = team_plan.verify_run(db, run, seal, timestamp(journal.ledger.clock()),
+    parent, card = team_plan.verify_run(db, run, seal, now or timestamp(journal.ledger.clock()),
                                         completed_integration=view["verified"], rejecting=rejecting)
     scope = card["delivery_scope"]
     _require(parent["grant_id"] == team_grant_id and scope["joint_task"]["kind"] == "integration"
@@ -343,11 +348,11 @@ def _rebuild(db, journal, state, document):
 
 
 @_checked
-def require_team_report(db, journal, view, report):
+def require_team_report(db, journal, view, report, *, reopening):
     """Recheck the publication under the writer lock that pins the report."""
     run_id = view["run_id"]
     _, joint = _decision_grant(db, run_id)
-    state = _load(db, journal, run_id, joint["joint_grant_id"])
+    state = _load(db, journal, run_id, joint["joint_grant_id"], source=not reopening)
     _require(state.view["delivery_id"] == view["delivery_id"] and state.view["seq"] == view["seq"]
              and _document(journal, run_id, report["report_sha256"]) == report, _LATEST)
     _rebuild(db, journal, state, report)
@@ -362,6 +367,7 @@ def report(manager, storage, team_grant_id, *, self_tests=None):
         db.execute("BEGIN")
         state = _load(db, journal, run_id, team_grant_id, source=False)
         now = timestamp(manager.ledger.clock())
+        _require(not state.verified or now >= state.verified["verified_at"], CLOCK_ERROR, 10)
         _require(state.verified and now < joint_expiry(state.verified["verified_at"]), _EXPIRED, 10)
         built = _build(db, journal, state, now, publishing=True, self_tests=self_tests)
     folder = manager._directory(run_id) / "joint"
@@ -381,21 +387,27 @@ def _check_ref(db, parent, ref):
              "團隊卡、衍生卡或授權不能當成作者決定", 10)
 
 
-def _latest(db, journal, state, action, report_sha, *, writing=False):
+def _latest(db, journal, state, action, report_sha, *, writing=False, now=None, flags=None):
     run_id = state.view["run_id"]
-    pin = _latest_joint_report(db, run_id)
+    pin = current_report(_latest_joint_report(db, run_id), state.verification_sha256)
     _require(action == "reject" or state.verified, "請先完成團隊獨立驗收", 10)
     if state.verified and not writing:
-        now = timestamp(journal.ledger.clock())
+        now = now or timestamp(journal.ledger.clock())
         verified_at = state.verified["verified_at"]
-        _require(verified_at <= now and (action == "reject" or now < joint_expiry(verified_at)), _EXPIRED, 10)
+        _require(verified_at <= now, CLOCK_ERROR, 10)
+        _require(action == "reject" or now < joint_expiry(verified_at), _EXPIRED, 10)
     if pin is None:
-        _require(action == "reject" and report_sha is None, _LATEST, 10)
+        _require(action == "reject", _LATEST, 10)
+        if report_sha is not None:
+            flags = flags or f" --task-id {state.parent['team']['task_id']} --controller-id <主控代號>"
+            raise LedgerError(10, f"目前驗收沒有適用的報告，請省略雜湊。mah team reject{flags}"
+                                  " --decision-ref final:<決定代號> --reason <作者理由>")
         _discussion(db, journal, state)
         return None
-    _require(state.verified and report_sha == pin["report_sha256"]
-             and state.verification_sha256 == pin["verification_receipt_sha256"], _LATEST, 10)
+    _require(state.verified and report_sha == pin["report_sha256"], _LATEST, 10)
     document = _document(journal, run_id, report_sha)
+    if not writing:
+        _require(now >= document["receipt"]["reported_at"], CLOCK_ERROR, 10)
     receipt = _rebuild(db, journal, state, document)
     _require(all(receipt[k] == pin[k] for k in ("subject_sha256", "plan_sha256", "gate_sha256", "acceptance_sha256"))
              and receipt["summary"]["discussion"]["head"] == pin["discussion_head"], _LATEST, 10)
@@ -408,7 +420,10 @@ def require_team_decision(db, journal, run, payload, consent):
     """Called by the delivery event writer after CAS and before inserting the final decision."""
     _require(isinstance(consent, _Consent) and consent.decision_sha256 == payload["decision_sha256"]
              and payload["decision"] in ("accept_and_apply", "reject"), TEAM_ONLY)
-    state = _load(db, journal, run["run_id"], consent.team_grant_id, rejecting=payload["decision"] == "reject")
+    rejecting = payload["decision"] == "reject"
+    state = _load(db, journal, run["run_id"], consent.team_grant_id, source=False, rejecting=rejecting)
+    if not rejecting:
+        journal.check_joint_source(journal._seal(state.view))
     # A first pass during manual confirmation changes the decision context just like a renewal.
     _require(state.verification_sha256 == consent.verification_sha256, "確認期間驗收已更新，請重新確認")
     _check_ref(db, state.parent, payload["decision_ref"])
@@ -447,7 +462,7 @@ def require_team_write(db, service, run_id, approval):
     return event["ts"]
 
 
-def _decide(manager, storage, team_grant_id, action, decision_ref, reason, report_sha256, approved_via, confirm):
+def _decide(manager, storage, team_grant_id, action, decision_ref, reason, report_sha256, approved_via, confirm, flags=None):
     run_id = _run_id(manager, team_grant_id)
     service = DeliveryService(manager)
     _require(approved_via in ("manual_cli", "codex_prompt"), "未知的團隊核准方式", 10)
@@ -455,16 +470,11 @@ def _decide(manager, storage, team_grant_id, action, decision_ref, reason, repor
     decision = "accept_and_apply" if accepted else "reject"
     with closing(connect_read_only(manager.database)) as db:
         db.execute("BEGIN")
-        previous = db.execute("""SELECT payload_json FROM deliveries JOIN delivery_events USING(delivery_id)
-                                 WHERE run_id=? AND kind='decision'""", (run_id,)).fetchone()
-        if previous:
-            saved = json.loads(previous[0])
-            _require((saved["decision"], saved["decision_ref"], saved["reason"], saved.get("report_sha256"))
-                     == (decision, decision_ref, reason, report_sha256), "團隊任務已有最終決定", 10)
-        else:
+        previous = previous_decision(db, run_id, decision, decision_ref, reason, report_sha256)
+        if not previous:
             _check_ref(db, team_plan._parent(db, team_grant_id), decision_ref)
             state = _load(db, service.journal, run_id, team_grant_id, source=False, rejecting=not accepted)
-            document = _latest(db, service.journal, state, action, report_sha256)
+            document = _latest(db, service.journal, state, action, report_sha256, flags=flags)
     if previous:
         return recover(manager, storage, team_grant_id) if accepted else service.result(run_id)
     task_id = state.parent["team"]["task_id"]
@@ -484,7 +494,7 @@ def _decide(manager, storage, team_grant_id, action, decision_ref, reason, repor
                     expires_at=joint_expiry(state.verified["verified_at"]), report_sha256=report_sha256,
                     acceptance_sha256=acceptance_sha)
     consent = _Consent(run_id, decision, approved_via, evidence, report_sha256, acceptance_sha,
-                       team_grant_id, digest(data), state.verification_sha256)
+                       team_grant_id, digest(data), verification_sha256=state.verification_sha256)
     result = service.decide(run_id, joint_service._decision_file(storage, task_id, data),
                             accepted=accepted, joint_confirmation=consent)
     if not accepted:
@@ -501,9 +511,9 @@ def apply(manager, storage, team_grant_id, *, decision_ref, reason, report_sha25
 
 @_checked
 def reject(manager, storage, team_grant_id, *, decision_ref, reason, report_sha256=None,
-           approved_via="codex_prompt", confirm=None):
-    """Reject without writing. Once published, the latest full report hash is mandatory."""
-    return _decide(manager, storage, team_grant_id, "reject", decision_ref, reason, report_sha256, approved_via, confirm)
+           approved_via="codex_prompt", confirm=None, flags=None):
+    """Reject without writing, bound to the current verification and its report, if any."""
+    return _decide(manager, storage, team_grant_id, "reject", decision_ref, reason, report_sha256, approved_via, confirm, flags)
 
 
 @_checked

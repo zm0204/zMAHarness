@@ -12,6 +12,8 @@ The Worker defaults to an offline double. Only explicit Claude cards use the man
 path. Integration always uses mah's deterministic writer.
 """
 
+from contextlib import closing
+from copy import copy
 from dataclasses import asdict
 from datetime import datetime
 from hashlib import sha256
@@ -27,7 +29,9 @@ from .atomic_io import atomic_write
 from .delegate_card import delegate_card_text
 from .delegate_prepare import check_t5_cooldown, check_write_version, claude_write_adapter
 from .delivery_artifact import DeliveryLimits, _authorization as artifact_authorization
-from .delivery_ledger import bind_joint_verification, joint_expiry
+from .db import connect_read_only
+from .delivery_ledger import (CLOCK_ERROR, ENDED, bind_joint_verification, current_report, joint_expiry,
+                              previous_decision)
 from .delivery_service import DeliveryService, digest as service_digest, snapshot_scope
 from .joint_integration_recovery import pending_proposal
 from .ledger import DELEGATE_TEMPLATE, IDENTIFIER, SHA256, TEMPLATE_TIMEOUTS, LedgerError, timestamp, valid_id
@@ -156,9 +160,56 @@ def _can_continue(record, now, *, verified=False):
             and record.grant_used_dispatches == record.grant_max_dispatches == 1)
 
 
+class _StatusLedger:
+    """Read a joint task without creating, migrating or expiring any ledger entries."""
+    def __init__(self, ledger):
+        self.database = ledger.database
+        self.instant = ledger.clock()
+
+    def clock(self):
+        return self.instant
+
+    def get_run(self, run_id):
+        with closing(connect_read_only(self.database)) as db:
+            return db.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+
+    def get_card(self, card_id):
+        with closing(connect_read_only(self.database)) as db:
+            return db.execute("SELECT * FROM cards WHERE card_id=?", (card_id,)).fetchone()
+
+
+def status_reader(manager):
+    """Freeze the clock for the whole query, including nested collaboration checks."""
+    if isinstance(manager.ledger, _StatusLedger):
+        return manager
+    reader = copy(manager)
+    reader.ledger = _StatusLedger(manager.ledger)
+    return reader
+
+
+def stable_read(manager, read):
+    # The single-worker projection has independent legacy readers. Compare
+    # data_version on one observer connection outside their transactions.
+    with closing(connect_read_only(manager.database)) as observer:
+        for _ in range(3):
+            version = observer.execute("PRAGMA data_version").fetchone()[0]
+            result = read()
+            if observer.execute("PRAGMA data_version").fetchone()[0] == version:
+                return result
+    raise LedgerError(30, "帳本持續更新，請稍後重新查詢狀態")
+
+
 def status(manager, storage, task_id, *, include_checkpoint=False):
+    if isinstance(manager.ledger, _StatusLedger):
+        return _status(manager, storage, task_id, include_checkpoint)
+    reader = status_reader(manager)
+    return stable_read(reader, lambda: _status(reader, storage, task_id, include_checkpoint))
+
+
+def _status(manager, storage, task_id, include_checkpoint):
     state = _load(storage, task_id)
     joint = collaboration.inspect_joint_task(manager, storage, card_id=state["card_id"])
+    now = timestamp(_now(manager))
     out = {"task_id": task_id, "card_id": state["card_id"], "joint": asdict(joint),
            "controller_workspace": None, "integration": None, "applied": None}
     try:
@@ -185,7 +236,7 @@ def status(manager, storage, task_id, *, include_checkpoint=False):
         result = service.result(run_id)
         view = result["delivery"]
         expiry = joint_expiry(view["verified_at"]) if view and view["verified"] else None
-        expired = bool(expiry and timestamp(_now(manager)) >= expiry)
+        expired = bool(expiry and now >= expiry)
         current = False
         tests = state.get("acceptance_tests")
         if view and view["verified"] and view["validity"] == "valid":
@@ -201,10 +252,15 @@ def status(manager, storage, task_id, *, include_checkpoint=False):
                               "acceptance_expires_at": expiry, "acceptance_expired": expired,
                               "acceptance_tests": tests}
         out["applied"] = safe_apply.status(service, run_id)
+    if (out["integration"] and view and view["accepted"] == "pending"
+            and view["verified"] and now < view["verified_at"]):
+        return out | dict(next="clock_error", next_instruction=CLOCK_ERROR)
     out["next"] = _next_step(out)
     if out["next"] in ("accept", "report", "await_user_decision") and not _can_continue(
-            _record(manager, state), timestamp(_now(manager)), verified=out["integration"]["verified"]):
+            _record(manager, state), now, verified=out["integration"]["verified"]):
         out["next"] = "blocked"
+    if out["next"] == "stop_and_inspect" and out["integration"] and joint.baseline_state != "fresh":
+        out["next_instruction"] = "請核對專案來源。作者可拒絕整合成果，保留專案現有編輯。"
     if out["next"] == "expired_unapplied":
         out["next_instruction"] = "首次寫回前驗收已過期。未寫回，任務已結束。如要繼續，請重新出卡。"
     if out["next"] == "writeback_stopped" and not out["applied"]:
@@ -683,7 +739,7 @@ def _measured_summary(manager, record, run, sealed, summary):
     }
 
 
-def _current_evidence(service, state, record, task_id):
+def _current_evidence(service, state, record, task_id, *, source=True):
     """Reconstruct the pins from live ledger entries and rechecked archives, independent of any report."""
     run_id = state.get("integration_run_id")
     _require(run_id, "Run accept first", 10)
@@ -693,7 +749,7 @@ def _current_evidence(service, state, record, task_id):
              "Integrated delivery is not pending and verified", 10)
     _require(_can_continue(record, timestamp(_now(service.manager)), verified=True),
              "Joint approval closed or superseded", 12)
-    view, delivery, receipt = service._observe(view["delivery_id"])
+    view, delivery, receipt = service._observe(view["delivery_id"], source=source)
     history = service.history(view["delivery_id"])
     _require(history[-1]["seq"] == view["seq"] and history[-1]["kind"] == "verified",
              "Verification changed while loading the delivery")
@@ -762,16 +818,27 @@ def report(manager, storage, task_id, *, summary=None):
     state = _load(storage, task_id)
     record = _record(manager, state)
     service = DeliveryService(manager)
-    view, sealed, evidence = _current_evidence(service, state, record, task_id)
+    view, sealed, evidence = _current_evidence(service, state, record, task_id, source=False)
     run_id = view["run_id"]
     run = manager.ledger.get_run(run_id)
     acceptance = evidence["acceptance"]
     now = timestamp(_now(manager))
+    _require(now >= acceptance["verified_at"], CLOCK_ERROR, 10)
     _require(now < acceptance["expires_at"], "獨立驗收已過期，請先執行 mah joint accept 重新驗收", 10)
+    pin = current_report(service.journal.latest_joint_report(run_id), acceptance["verification_receipt_sha256"])
+    previous = _report(manager, state | dict(report_sha256=pin["report_sha256"])) if pin else None
     if summary is None:
-        summary = _default_summary(record, _scope(manager, record.card_id)["joint_task"])
-    measured = _measured_summary(manager, record, run, sealed, summary)
-    built = joint_report.build_report(**evidence, summary=measured, reported_at=now)
+        summary = (previous["receipt"]["summary"] if previous else
+                   _default_summary(record, _scope(manager, record.card_id)["joint_task"]))
+    measured = joint_report.validate_summary(_measured_summary(manager, record, run, sealed, summary))
+    if previous and previous["receipt"]["summary"] == measured:
+        receipt = previous["receipt"]
+        _require(all(receipt[k] == pin[k] == v for k, v in _evidence_pins(evidence).items()),
+                 "報告與目前驗收證據不符")
+        built = previous
+    else:
+        service.journal._source_binding(service.journal._seal(view))
+        built = joint_report.build_report(**evidence, summary=measured, reported_at=now)
     joint_report.verify_report(built)
     folder = manager._directory(run_id) / "joint"
     folder.mkdir(parents=True, exist_ok=True)
@@ -815,7 +882,7 @@ def _decision_file(storage, task_id, payload):
     return path
 
 
-def _confirm_manual(service, state, approved_via, confirm, action, task_id, record, document):
+def _confirm_manual(service, state, approved_via, confirm, action, task_id, record, document, verification=None):
     from .delivery_ledger import JointConfirmation, TERMINAL_EVIDENCE
     from .ledger import DESKTOP_APPROVAL_EVIDENCE
 
@@ -830,24 +897,41 @@ def _confirm_manual(service, state, approved_via, confirm, action, task_id, reco
     return JointConfirmation(
         run["run_id"], "accept_and_apply" if action == "apply" else "reject", approved_via, evidence,
         document["report_sha256"] if document else None,
-        document["receipt"]["acceptance_sha256"] if document else None,
+        document["receipt"]["acceptance_sha256"] if document else None, verification_sha256=verification,
     )
+
+
+def _replay(service, state, task_id, action, ref, reason, sha):
+    run_id = state["integration_run_id"]
+    with closing(connect_read_only(service.manager.database)) as db:
+        if not previous_decision(db, run_id, action, ref, reason, sha, conflict_code=20 if action == "reject" else 10):
+            return None
+    _integrated_scope(service, state, _record(service.manager, state), task_id)
+    return service.result(run_id) if action == "reject" else safe_apply.status(service, run_id)
 
 
 def apply(manager, storage, task_id, *, decision_ref, reason, approved_via="codex_prompt", report_sha256=None,
           confirm=None):
     """Record the user's one final 'accept and apply' and write the integrated candidate back."""
     state = _load(storage, task_id)
+    service = DeliveryService(manager)
+    if state.get("integration_run_id"):
+        replay = _replay(service, state, task_id, "accept_and_apply", decision_ref, reason, report_sha256)
+        if replay is not None:
+            return replay
+        view = service.result(state["integration_run_id"])["delivery"]
+        if view and view["verified"]:
+            _require(timestamp(_now(manager)) >= view["verified_at"], CLOCK_ERROR, 10)
     _require(state.get("report_sha256"), "Build the report first", 10)
     run_id = state["integration_run_id"]
-    service = DeliveryService(manager)
     pin = service.journal.latest_joint_report(run_id)
     _require(pin and pin["report_sha256"] == state["report_sha256"] == report_sha256,
              "請用 --report-sha256 指定使用者已確認的最新報告", 10)
     report_doc = _report(manager, state)
     record = _record(manager, state)
     consent = _confirm_manual(service, state, approved_via, confirm, "apply", task_id, record, report_doc)
-    view, _, evidence = _current_evidence(service, state, record, task_id)
+    view, _, evidence = _current_evidence(service, state, record, task_id, source=False)
+    service.journal.check_joint_source(service.journal._seal(view))
     acceptance = evidence["acceptance"]
     now = timestamp(_now(manager))
     reply = {
@@ -874,7 +958,8 @@ def apply(manager, storage, task_id, *, decision_ref, reason, approved_via="code
     return _apply_recorded(service, view, report_sha256=validated["report_sha256"])
 
 
-def reject(manager, storage, task_id, *, decision_ref, reason, approved_via="codex_prompt", confirm=None):
+def reject(manager, storage, task_id, *, decision_ref, reason, approved_via="codex_prompt", confirm=None,
+           report_sha256=None, controller=None, lease=None):
     """Record the user's rejection. Nothing is written back."""
     state = _load(storage, task_id)
     run_id = state.get("integration_run_id")
@@ -882,21 +967,34 @@ def reject(manager, storage, task_id, *, decision_ref, reason, approved_via="cod
     service = DeliveryService(manager)
     view = service.result(run_id)["delivery"]
     _require(view is not None, "Integrated delivery not collected", 10)
+    replay = _replay(service, state, task_id, "reject", decision_ref, reason, report_sha256)
+    if replay is not None:
+        return replay
     record = _record(manager, state)
-    pin = service.journal.latest_joint_report(run_id)
-    message = "請重新查看最新報告，再確認拒絕"
-    _require((pin or {}).get("report_sha256") == state.get("report_sha256"), message, 10)
-    document = _report(manager, state) if pin else None
+    history = service.history(view["delivery_id"])
+    _require(record.grant_status not in ("CLOSED", "SUPERSEDED") and not any(
+        e["kind"] in ("discarded", "invalidated") and e["payload"]["reason"] == "verification_failed"
+        for e in history), ENDED, 10)
+    verified = next((e["payload"] for e in reversed(history) if e["kind"] == "verified"), None)
+    verification = verified and verified["verification_receipt_sha256"]
+    _require(not verified or timestamp(_now(manager)) >= verified["verified_at"], CLOCK_ERROR, 10)
+    pin = current_report(service.journal.latest_joint_report(run_id), verification)
+    message = "請用 --report-sha256 指定最新報告完整雜湊，再確認拒絕"
+    if not pin and report_sha256 is not None:
+        flags = f" --controller {controller} --lease {lease}" if lease else ""
+        raise LedgerError(10, f"目前驗收沒有適用的報告，請省略雜湊。mah joint reject --task-id {task_id}{flags}"
+                              " --decision-ref final:<決定代號> --reason <作者理由>")
+    document = None
     if pin:
+        _require(report_sha256 == pin["report_sha256"] == state.get("report_sha256"), message, 10)
+        document = _report(manager, state)
         receipt = document["receipt"]
-        verified = next((e["payload"] for e in reversed(service.history(view["delivery_id"]))
-                         if e["kind"] == "verified"), None)
         _require(verified and all(pin[k] == receipt[k] for k in
                                   ("acceptance_sha256", "subject_sha256", "plan_sha256", "gate_sha256"))
                  and pin["acceptance_sha256"] == state.get("report_acceptance_sha256")
                  and pin["verification_receipt_sha256"] == verified["verification_receipt_sha256"]
                  == receipt["acceptance"]["verification_receipt_sha256"], message, 10)
-    consent = _confirm_manual(service, state, approved_via, confirm, "reject", task_id, record, document)
+    consent = _confirm_manual(service, state, approved_via, confirm, "reject", task_id, record, document, verification)
     service.decide(run_id, _decision_file(storage, task_id, {
         "operation_id": "joint-reject-" + uuid4().hex[:16], "delivery_id": view["delivery_id"],
         "decision": "reject", "reason": reason, "approved_via": consent.approved_via, "decision_ref": decision_ref,

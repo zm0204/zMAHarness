@@ -144,9 +144,9 @@ class JointServiceTests(unittest.TestCase):
 
     def test_reject_writes_nothing(self):
         prepared = self.prepare()
-        self.run_to_report(prepared)
+        _, report = self.run_to_report(prepared)
         result = joint_service.reject(self.manager, self.storage, prepared["task_id"],
-                                      decision_ref="final:reject", reason="作者拒絕")
+                                      decision_ref="final:reject", reason="作者拒絕", report_sha256=report["report_sha256"])
         self.assertEqual(result["delivery"]["accepted"], "rejected")
         self.assertEqual(joint_service.status(self.manager, self.storage, prepared["task_id"])["next"], "rejected")
         self.assert_source_untouched()

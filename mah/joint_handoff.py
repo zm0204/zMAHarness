@@ -3,7 +3,7 @@
 The trusted boundary is the mah ledger on this machine. A lease fences stale
 writers, it does not authenticate a person with access to the same account.
 """
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict
 from hashlib import sha256
 import json
@@ -13,6 +13,7 @@ import sqlite3
 from . import joint_checkpoint
 from .controller_handoff import ControllerLease, project_handoffs, validate_controller_lease
 from .db import connect_read_only, transaction
+from .delivery_ledger import CLOCK_ERROR, SOURCE_CHANGED, previous_decision
 from .handoff_packet import HandoffError, build_handoff_packet, digest, identifier, require, verify_handoff_packet
 from .ledger import DELEGATE_TEMPLATE, IDENTIFIER, LedgerError, bound_scope, timestamp, valid_id
 
@@ -187,6 +188,12 @@ def _takeover(manager, storage, head, events, saved, controller, lease, intent=N
         packet = verify_handoff_packet(events[-1][0], expected_sha256=head.packet_sha256)
         return _result(head) | pending | dict(packet=packet)
     snapshot = observe(manager, storage, head.task_id, saved)
+    if snapshot.status["next"] == "clock_error":
+        # The live observation can predate the handoff packet itself. It
+        # cannot authorize any action until the clock has been corrected.
+        return _result(head) | dict(next="clock_error", next_instruction=CLOCK_ERROR, action=None,
+                                    reasons=["clock_error"], requires_user_approval=False,
+                                    redispatch_requires_user_approval=True)
     result = _result(head) | plan(manager, snapshot, events[-1][0], head, presented, intent)
     if restore:
         restore_report(storage, snapshot, result)
@@ -204,7 +211,10 @@ def _takeover(manager, storage, head, events, saved, controller, lease, intent=N
 
 def takeover(manager, storage, task_id, *, controller, lease=None, intent=None, display=False):
     """Unleased planner probes retain reconciliation diagnostics. CLI readers see the final outcome."""
+    from .joint_service import status_reader
+
     with _writer(manager, task_id), transaction(manager.database) as db:
+        manager = status_reader(manager)
         head, events, saved = _journal(db, task_id)
         # Discovery by the named successor is read-only. Every write must
         # supply the complete lease, even when a controller name is reused.
@@ -366,13 +376,36 @@ def _command(manager, storage, args, invoke):
                 return dict(task_id=tid, controller=head.controller_id, epoch=head.handoff_epoch,
                             next=_terminal(db, tid, saved) or "takeover")
         return invoke()
-    with _writer(manager, tid):
-        with transaction(manager.database) as db:
+    reading = action == "status"
+    with nullcontext() if reading else _writer(manager, tid):
+        with closing(connect_read_only(manager.database)) if reading else transaction(manager.database) as db:
+            if reading:
+                db.execute("BEGIN")
             head, events, saved = _journal(db, tid)
             if head:
                 _present(head, args.controller, args.lease)
                 require(action not in ("prepare", "dispatch"),
                         "Redispatch requires separate user approval and a new card")
+                if action in ("reject", "apply"):
+                    require(getattr(args, "decision_ref", None) and getattr(args, "reason", None),
+                            "請提供本次作者決定代號和理由")
+                    state = _check_task(db, storage, tid)
+                    rid = state.get("integration_run_id")
+                    kind = "reject" if action == "reject" else "accept_and_apply"
+                    if rid and previous_decision(db, rid, kind, args.decision_ref, args.reason,
+                                                 getattr(args, "report_sha256", None)):
+                        # Only read the committed outcome, never restart a pending write.
+                        from . import safe_apply
+                        from .delivery_service import DeliveryService
+
+                        require(saved["card_sha256"] == state["card_sha256"], "Joint card changed")
+                        if action == "reject":
+                            return DeliveryService(manager).result(rid)
+                        from .joint_service import _writeback_step
+
+                        write = safe_apply._status(db, rid)
+                        require(write, "Missing writeback outcome")
+                        return write | dict(next=_writeback_step("accepted", write))
                 closed = _closed(db, head, saved)
                 if closed:
                     require(action == "status", "Action blocked. Writeback has stopped")
@@ -387,15 +420,24 @@ def _command(manager, storage, args, invoke):
 
                     status = invoke()
                     joint = joint_service._scope(manager, status["card_id"])["joint_task"]
-                    if result["next"] != "accept":
+                    if result["next"] not in ("accept", "clock_error"):
                         status.pop("next_instruction", None)
-                    elif status.get("next_instruction"):
+                    elif result["next"] == "accept" and status.get("next_instruction"):
                         status["next_instruction"] += " 兩步都要帶 --controller 與當前 --lease。"
                     for field in ("controller_diff", "controller_review_sha256", "reasons"):
                         if field in result:
                             status[field] = result[field]
                     return status | dict(next=result["next"], controller_files=joint["controller"]["write_scope"],
                                          shared_files=joint["shared"])
+                integration = result.get("integration")
+                if result["next"] == "clock_error":
+                    raise LedgerError(10, CLOCK_ERROR)
+                if (integration and integration.get("accepted") == "pending" and integration["report_sha256"]
+                        and result["next"] in ("stop_and_inspect", "reconcile")):
+                    if action == "apply":
+                        raise LedgerError(20, SOURCE_CHANGED)
+                    if action == "report":
+                        result["next"] = "await_user_decision"
                 if result["next"] == "await_user_decision":
                     integration = result["integration"]
                     pinned = integration["report_sha256"]
@@ -420,7 +462,9 @@ def _command(manager, storage, args, invoke):
                     from .delivery_service import CollectionInProgress
 
                     raise CollectionInProgress("（mah joint takeover）")
-                require(action in allowed.get(result["next"], ()), "Action blocked. Check joint takeover")
+                rejecting = (action == "reject" and integration and integration.get("accepted") == "pending"
+                             and (integration["gate"] == "ready" or result["next"] == "acceptance_failed"))
+                require(rejecting or action in allowed.get(result["next"], ()), "Action blocked. Check joint takeover")
                 if action == "integrate":
                     joint_checkpoint.confirm(result, confirmation)
             else:
@@ -467,6 +511,14 @@ def _command(manager, storage, args, invoke):
 
 def command(manager, storage, args, invoke):
     try:
+        if args.action == "status":
+            from . import joint_service
+
+            # All nested readers must see the same committed version, including
+            # the lease check that selects anonymous or detailed status.
+            reader = joint_service.status_reader(manager)
+            return joint_service.stable_read(reader, lambda: _command(
+                reader, storage, args, lambda: joint_service.status(reader, storage, args.task_id)))
         return _command(manager, storage, args, invoke)
     except HandoffError as exc:
         raise LedgerError(10, str(exc)) from exc

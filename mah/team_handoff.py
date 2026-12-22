@@ -6,7 +6,6 @@ that lock, and it may publish execution evidence, not advance the team.
 """
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from copy import copy
-import json
 from types import SimpleNamespace
 
 from . import delivery_ledger, handoff_packet as packet, joint_checkpoint, joint_handoff as journal
@@ -154,7 +153,7 @@ class DispatchLock(ExitStack):
 _FINISHED = {"done", "rejected", "expired_unapplied", "writeback_stopped"}
 
 
-def _integration(manager, db, parent, run, *, expired, failed):
+def _integration(manager, db, parent, run, *, expired, failed, now):
     rid = run["run_id"]
     info = dict(run_id=rid, state=run["state"], report_sha256=None, verification_sha256=None)
     decision = run["acceptance_status"]
@@ -182,7 +181,7 @@ def _integration(manager, db, parent, run, *, expired, failed):
         return "reconcile", info
     delivery = DeliveryService(manager).journal
     # An expired grant can only be used to decline an unverified integration.
-    checked = team_delivery._load(db, delivery, rid, parent["grant_id"], source=False, rejecting=expired)
+    checked = team_delivery._load(db, delivery, rid, parent["grant_id"], source=False, rejecting=expired, now=now)
     info.update(controller_changes=joint_checkpoint.sealed_changes(checked.review),
                 controller_manifest_sha256=checked.review["controller"]["manifest_sha256"])
     if not checked.verified:
@@ -193,21 +192,26 @@ def _integration(manager, db, parent, run, *, expired, failed):
     pin = delivery_ledger._latest_joint_report(db, rid)
     if pin and pin["verification_receipt_sha256"] == verification:
         info["report_sha256"] = pin["report_sha256"]
-    if timestamp(manager.ledger.clock()) >= expiry:
+    if now < checked.verified["verified_at"]:
+        return "clock_error", info
+    if now >= expiry:
         return "accept", info
     if not info["report_sha256"]:
         return "report", info
     # Rebuild and verify even a report with blockers. Do not publish a replacement.
-    team_delivery._latest(db, delivery, checked, "reject", info["report_sha256"])
+    if now < team_delivery._document(delivery, rid, info["report_sha256"])["receipt"]["reported_at"]:
+        return "clock_error", info
+    team_delivery._latest(db, delivery, checked, "reject", info["report_sha256"], now=now)
     return "await_user_decision", info
 
 
-def _progress(manager, db, parent, *, transferring=False):
+def _progress(manager, db, parent, *, now, transferring=False, inspecting=False):
     task = parent["team"]["task_id"]
-    state = team_plan._project(db, parent, timestamp(manager.ledger.clock()))
+    state = team_plan._project(db, parent, now)
+    closed = inspecting and state["stop_reason"] in ("closed", "superseded")
     runs, rows = [], []
     phase = integration = None
-    for child in service._children(manager, parent):
+    for child in service._children(manager, parent, db=db):
         run = child["run"]
         if (not run and child["grant_status"] != "ACTIVE") or (run and not run["dispatch_consumed"]):
             continue
@@ -239,13 +243,23 @@ def _progress(manager, db, parent, *, transferring=False):
             phase = "observe"
         elif joint["kind"] == "integration":
             packet.require(rid == state["integration_run_id"], "Integration changed")
-            phase, integration = _integration(manager, db, parent, run, expired=state["stop_reason"] == "expired",
-                                              failed=rid in state["failed_runs"])
+            if closed and run["acceptance_status"] == "PENDING":
+                # Display historical pins only. A closed grant cannot authorize _load.
+                delivery = db.execute("SELECT delivery_id FROM deliveries WHERE run_id=?", (rid,)).fetchone()
+                history = delivery_ledger._events(db, delivery[0]) if delivery else []
+                verification = next((e["payload"]["verification_receipt_sha256"] for e in reversed(history)
+                                     if e["kind"] == "verified"), None)
+                report = delivery_ledger.current_report(delivery_ledger._latest_joint_report(db, rid), verification)
+                integration = dict(run_id=rid, state=run["state"], verification_sha256=verification,
+                                   report_sha256=report and report["report_sha256"])
+            else:
+                phase, integration = _integration(manager, db, parent, run, expired=state["stop_reason"] == "expired",
+                                                  failed=rid in state["failed_runs"], now=now)
     stop = state["stop_reason"]
     # Declining a delivery records a discard. Its terminal receipt must remain
     # observable even though the scheduler will never dispatch another round.
     terminal = phase in _FINISHED or phase == "acceptance_failed"
-    if stop and not terminal and phase != "recover_apply" and not (
+    if stop and not closed and not terminal and phase != "recover_apply" and not (
             stop == "expired" and integration and (integration["verification_sha256"] or phase == "reject")):
         raise LedgerError(12 if stop in ("expired", "closed") else 10, team_plan.REASONS[stop])
     head = db.execute("SELECT seq, head_sha256 FROM team_discussion_heads WHERE task_id=?", (task,)).fetchone()
@@ -268,7 +282,13 @@ def guard(manager, parent, action, decision=None):
     """Check live evidence under the writer lock, preserving the author's rejection and retry rights."""
     with _checked(), closing(connect_read_only(manager.database)) as db:
         db.execute("BEGIN")
-        pins, _, _, phase, integration = _progress(manager, db, parent)
+        if action == "reject" and team_plan._inactive(parent) in ("closed", "superseded"):
+            raise LedgerError(12, delivery_ledger.ENDED)
+        pins, _, _, phase, integration = _progress(manager, db, parent, now=timestamp(manager.ledger.clock()))
+        if phase == "clock_error":
+            raise LedgerError(10, delivery_ledger.CLOCK_ERROR)
+        if phase == "acceptance_failed" and action == "reject":
+            raise LedgerError(10, delivery_ledger.ENDED)
         if not phase:
             return
         if phase == "reject" and action != "reject":
@@ -283,15 +303,11 @@ def guard(manager, parent, action, decision=None):
         if decision and (phase in _FINISHED or phase == "recover_apply"):
             # A lost reply can only expose the recorded outcome. In particular a
             # matching apply must not start a pending write in place of recover.
-            expected = "reject" if phase == "rejected" else "apply"
-            prior = db.execute("""SELECT payload_json FROM deliveries JOIN delivery_events USING(delivery_id)
-                                  WHERE run_id=? AND kind='decision'""", (integration["run_id"],)).fetchall()
-            packet.require(len(prior) == 1, "Missing unique decision")
-            saved = json.loads(prior[0][0])
-            kind = "reject" if expected == "reject" else "accept_and_apply"
-            if (action != expected or saved["decision"] != kind or
-                    any(saved.get(k) != decision.get(k) for k in ("decision_ref", "reason", "report_sha256"))):
-                raise LedgerError(10, "團隊任務已有最終決定，請核對原決定及目前結果")
+            kind = "reject" if action == "reject" else "accept_and_apply"
+            packet.require(delivery_ledger.previous_decision(
+                db, integration["run_id"], kind, decision["decision_ref"], decision["reason"],
+                decision.get("report_sha256")), "Missing unique decision")
+            packet.require((action == "reject") == (phase == "rejected"), "Inconsistent decision")
             parent["decision_replay"] = integration["run_id"]
             return
         allowed = {"recover_apply": ("recover",), "accept": ("accept", "reject"), "reject": ("reject",),
@@ -322,6 +338,9 @@ def confirm_integration(manager, parent, state, confirmation):
     if parent["head"] and (not rid or manager.ledger.get_run(rid)["state"] in ("RESERVED", "PREPARED")):
         with _checked():
             checkpoint, review = _checkpoint(manager, parent)
+            pending = service._controller_pending(manager, parent, checkpoint)
+            if state["can_integrate"] and pending:
+                raise LedgerError(10, pending["message"])
             parent["expected_changes"] = checkpoint["controller_changes"]
     _confirm(review, confirmation)
 
@@ -343,7 +362,9 @@ def _discussion(board):
 
 
 def _observe(manager, db, parent, *, transferring):
-    pins, state, rows, phase, integration = _progress(manager, db, parent, transferring=transferring)
+    now = timestamp(manager.ledger.clock())
+    pins, state, rows, phase, integration = _progress(
+        manager, db, parent, now=now, transferring=transferring, inspecting=not transferring)
     if transferring and (phase in _FINISHED or phase in ("reconcile", "acceptance_failed")):
         raise LedgerError(10, "任務已結束或須查核，不能交接")
     team = parent["team"]
@@ -362,13 +383,18 @@ def _observe(manager, db, parent, *, transferring):
         worker.update(write_scope=spec["write_scope"], depends=spec["depends"], max_rounds=spec["max_rounds"],
                       adapter=spec["adapter"], model=spec["model"] if packet.model_identifier(spec["model"]) else None,
                       latest_run=next((r for r in reversed(rows) if r["participant"] == role), None))
-    board = service._discussion_status(manager.ledger, parent)
+    board = service._discussion_status(manager.ledger, parent, db=db)
     discussion = _discussion(board)
     guidance = {}
     if not transferring:
-        current = service._guidance(manager, parent, parent["head"].controller_id, state, rows, board, review=review)
-        guidance = {k: current[k] for k in ("next", "next_step", "stage", "decision_steps") if k in current}
-        if current["next"] in ("review_controller_changes", "reject", "observe"):
+        current = service._guidance(manager, parent, parent["head"].controller_id, state, rows, board,
+                                    db=db, now=now, checkpoint=checkpoint, review=review)
+        fields = ("next", "next_step", "stage", "decision_steps", "unchanged_controller_files")
+        guidance = {k: current[k] for k in fields if k in current}
+        if current["stage"] == "stopped":
+            guidance["stop_reason"] = state["stop_reason"]
+        if (current["next"] in ("review_controller_changes", "reject", "observe", "controller_edit")
+                or current["stage"] in ("stopped", "clock_error")):
             guidance["message"] = current["message"]
     title = _summary(team["task"].strip().partition("\n")[0].strip())
     return pins, dict(task=title or "請在本機用 mah team status 核對原卡", task_sha256=digest(team["task"]),
@@ -411,7 +437,7 @@ def transfer(manager, task_id, controller_id, *, to, operation_id, lease=None, c
 def takeover(manager, task_id, controller_id, *, lease=None):
     with (_checked(), journal._writer(manager, task_id), service._board_writer(manager, task_id),
           transaction(manager.database) as db):
-        parent = service._find(manager, task_id, controller_id, lease=lease, read=True)
+        parent = service._find(manager, task_id, controller_id, lease=lease, read=True, db=db)
         packet.require(parent and parent["head"], "No controller transfer recorded")
         _, view = _observe(manager, db, parent, transferring=False)
         return journal._result(parent["head"]) | view | dict(packet=parent["packet"])

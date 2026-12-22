@@ -82,7 +82,7 @@ def _team_commands(groups):
     for name, label in (("apply", "作者明確「採納並套用」後寫回"), ("reject", "記錄作者拒絕，不寫回")):
         decision = action(name, label)
         decision.add_argument("--report-sha256", help="作者看過的最新完整報告 SHA-256" +
-                              ("，必填" if name == "apply" else "，尚未出報告時省略"))
+                              ("，必填" if name == "apply" else "，目前驗收沒有適用報告時省略"))
         decision.add_argument("--decision-ref", required=True, help="本次作者決定的唯一代號，例如 final:reply-1")
         decision.add_argument("--reason", required=True, help="記錄作者給的決定理由")
     action("recover", "接續已採納但尚未開始的寫回，或撤回中斷的部分寫入")
@@ -154,8 +154,8 @@ def parser():
         decide.add_argument("--task-id", required=True, help="出卡時的共同開發任務代號")
         decide.add_argument("--decision-ref", required=True, help="指向這次使用者決定的識別碼，例如 final:20261220-1")
         decide.add_argument("--reason", required=True, help="記錄使用者給的決定理由")
-        if action == "apply":
-            decide.add_argument("--report-sha256", help="必填，使用者看過的最新報告完整 SHA-256")
+        decide.add_argument("--report-sha256", help="使用者看過的最新報告完整 SHA-256" +
+                            ("（必填）" if action == "apply" else "（目前驗收有報告時必填）"))
     from .joint_handoff import add_commands
     add_commands(joint)
     handoff_help = {"task_id": "出卡時的共同開發任務代號", "to": "接手主控的公開代稱",
@@ -807,7 +807,8 @@ def _joint_action(manager, config, args):
                 raise LedgerError(10, "請用 --report-sha256 指定使用者看過的完整報告雜湊")
             result = js.apply(manager, storage, task_id, report_sha256=args.report_sha256, **decision)
         else:
-            result = js.reject(manager, storage, task_id, **decision)
+            result = js.reject(manager, storage, task_id, report_sha256=args.report_sha256,
+                               controller=args.controller, lease=args.lease, **decision)
     else:
         result = js.recover(manager, task_id, storage)
     return json.loads(json.dumps(result, ensure_ascii=False, default=str))
@@ -902,13 +903,14 @@ def main(argv=None):
             else:
                 print(format_audit(report))
             return 0
-        if args.group == "team" and args.action == "status":
+        if args.group in ("joint", "team") and args.action == "status":
             from .cleanup import read_only_manager
 
             reader = read_only_manager(config)
             if reader is None:
-                raise LedgerError(2, "找不到帳本，請先執行 mah team prepare")
-            output(team_command(reader, config, args))
+                raise LedgerError(2, f"找不到帳本，請先執行 mah {args.group} prepare")
+            command = team_command if args.group == "team" else joint_command
+            output(command(reader, config, args))
             return 0
         config.database.parent.mkdir(parents=True, exist_ok=True)
         ledger = GrantLedger(config.database, limits=config.ledger_limits)
