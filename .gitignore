@@ -297,6 +297,9 @@
 !/tests/v2/test_safe_apply.py
 !/mah/shared_discussion.py
 !/tests/v2/test_shared_discussion.py
+!/mah/team_posts.py
+!/tests/v2/test_team_posts.py
+!/tests/v2/test_team_posts_section.py
 !/mah/isolated_runner.py
 !/tests/v2/test_isolated_runner.py
 !/mah/team_graph.py
