@@ -326,6 +326,9 @@
 !/tests/v2/test_team_posts_section.py
 !/mah/isolated_runner.py
 !/tests/v2/test_isolated_runner.py
+!/mah/isolation.py
+!/tests/v2/test_isolation.py
+!/tests/v2/test_isolation_docker.py
 !/mah/team_graph.py
 !/mah/team_schedule.py
 !/mah/team_route.py

@@ -1,0 +1,350 @@
+"""Prepare, check and look up the local image used by isolated development tests.
+
+setup() pulls one official image by digest, then flattens its files into a
+local image without any image configuration. Nothing is installed and the
+container used for the export is never started. check() creates one empty
+container and verifies every isolation condition. ready_image() only looks.
+None of them falls back to the host, starts Docker or changes its settings.
+
+Containers and images are only ever removed by a random name that was written
+to the state directory before it was created.
+"""
+from contextlib import contextmanager
+import errno
+import os
+from pathlib import Path
+import re
+import shutil
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+from . import delegate_workspace as dw, isolated_runner as ir
+from .atomic_io import atomic_write
+from .delivery_protocol.validator import decode_json
+from .ledger import LedgerError, timestamp, utc_now
+
+
+SOURCE_DIGEST = "sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534"
+SOURCE = "docker.io/library/python:3.13-slim@" + SOURCE_DIGEST
+CONFIRM = "--confirm-download"
+_DOWNLOAD = "約 43 MB"
+_DISK = "約 360 MB"
+_IMAGE_ID = re.compile("sha256:[0-9a-f]{64}")
+_TAG = re.compile("mah-isolation:[0-9a-f]{32}")
+_RECORD_KEYS = {"image_id", "tag", "source", "source_digest", "created_at"}
+
+_SETUP = f"請執行 mah isolation setup {CONFIRM}"
+_REPORT = "請先不要使用隔離自測，並把上面的代號回報給維護者"
+# reason: (what is wrong, what to do)
+_TEXT = {
+    "not_prepared": ("還沒有準備隔離自測用的映像檔", _SETUP),
+    "record_invalid": ("mah 記錄的映像檔資料讀不出來或格式不對", _SETUP + "，重新準備"),
+    "source_outdated": ("這一版 mah 改用另一份官方映像檔，原本準備的已不適用", _SETUP),
+    "image_missing": ("準備好的映像檔不見了", _SETUP + "，重新準備"),
+    "image_changed": ("映像檔和當初準備的不是同一份", _SETUP + "，重新準備"),
+    "image_not_clean": ("映像檔帶有多餘的設定", _SETUP + "，重新準備"),
+    "backend_missing": ("找不到 Docker", "請先安裝 Docker Desktop。在 WSL 使用時，還要在 Docker Desktop 開啟這個發行版的整合"),
+    "backend_unavailable": ("連不上 Docker，Docker Desktop 可能沒有在執行",
+                            "請打開 Docker Desktop，等它啟動完成後再試一次"),
+    "backend_timeout": ("Docker 沒有在時限內回應", "請確認 Docker Desktop 運作正常，稍後再試一次"),
+    "backend_platform": ("Docker 目前不是使用 Linux 容器", "請在 Docker Desktop 切換到 Linux 容器後再試一次"),
+    "pull_failed": ("官方映像檔沒有下載完成", "請確認網路能連到 Docker Hub，再重新執行"),
+    "source_mismatch": ("下載到的映像檔和指定的摘要不符", "請重新執行，仍然不符時" + _REPORT),
+    "export_failed": ("無法取出官方映像檔的內容", "請確認磁碟空間足夠，再重新執行"),
+    "import_failed": ("無法建立本機映像檔", "請確認磁碟空間足夠，再重新執行"),
+    "unsafe_mount_path": ("狀態資料夾的路徑含有逗號、引號或換行，不能掛進容器", "請把 state_dir 改到不含這些字元的路徑"),
+    "cleanup_unconfirmed": ("無法確認測試容器已經移除", "請確認 Docker Desktop 運作正常，再執行一次 mah isolation check"),
+    "storage": ("無法讀寫 mah 的狀態資料夾", "請確認資料夾權限和磁碟空間，再試一次"),
+    "busy": ("另一個 mah isolation 指令正在執行", "請等它結束後再試一次"),
+}
+# Reasons that mean the environment is broken rather than not ready yet.
+_VERIFY = {"record_invalid", "image_changed", "image_not_clean", "source_mismatch", "cleanup_unconfirmed"}
+_CONDITIONS = (
+    "沒有網路，只有容器自己的迴路介面",
+    "只掛載一份唯讀的檔案複本，看不到專案其他檔案和主機檔案",
+    "系統唯讀，檔案只能寫在 32 MB 的暫存空間，而且不能執行",
+    "使用一般使用者身分，沒有任何特權，也不能提升權限",
+    "上限為 1 個 CPU、256 MB 記憶體、64 個程序",
+    f"最多存在 {ir._LIFETIME} 秒，沒有帶入主機的環境變數",
+)
+
+
+def _error(reason):
+    # An unlisted reason is a Docker step, one isolation condition or an
+    # unreadable response.
+    problem, action = _TEXT.get(reason) or (
+        ("Docker 沒有完成必要的步驟", "請確認 Docker Desktop 運作正常，再試一次")
+        if reason.endswith("_failed") else ("Docker 回報的隔離條件和要求不符", _REPORT))
+    code = 30 if reason not in _TEXT or reason in _VERIFY else 14
+    return LedgerError(code, f"隔離自測環境不能使用。{problem}（{reason}）。{action}。"
+                             "mah 不會改成在這台電腦上直接執行測試。")
+
+
+@contextmanager
+def _explained():
+    try:
+        yield
+    except ir._Blocked as exc:
+        raise _error(str(exc)) from exc
+    except (LedgerError, OSError) as exc:  # Links and network paths are refused.
+        raise _error("storage") from exc
+    except (ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
+        raise _error("invalid_evidence") from exc
+
+
+def _folder(state):
+    return Path(state) / "isolation"
+
+
+@contextmanager
+def _exclusive(state):
+    """One setup or check at a time. The lock ends with the process."""
+    folder = _folder(state)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    folder = dw._directory(folder)
+    with (folder / ".lock").open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                raise
+            raise ir._Blocked("busy") from None
+        # Only this lock's holder uses the fixed folder, so an interrupted
+        # command cannot leave more than one behind.
+        root = folder / "work"
+        if os.path.lexists(root):
+            shutil.rmtree(dw._directory(root))
+        root.mkdir(mode=0o700)
+        try:
+            yield folder, ir._Docker(root, (Path(state),))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def _read(path, reason):
+    try:
+        return decode_json(path.read_bytes())
+    except FileNotFoundError:
+        return None
+    except (ValueError, RecursionError):
+        raise ir._Blocked(reason) from None
+
+
+def _record(folder):
+    record = _read(folder / "image.json", "record_invalid")
+    ir._require(record is not None, "not_prepared")
+    ir._require(type(record) is dict and record.keys() == _RECORD_KEYS
+                and all(type(value) is str for value in record.values())
+                and _IMAGE_ID.fullmatch(record["image_id"]) and _TAG.fullmatch(record["tag"]), "record_invalid")
+    return record
+
+
+def _tagged(docker, tag):
+    """The image ID behind a tag, or None. A daemon failure is not an absence."""
+    found = docker.call(["image", "ls", "--quiet", "--no-trunc", "--filter", "reference=" + tag])
+    return found.decode("ascii").strip() or None
+
+
+def _require_clean(docker, image):
+    item, = decode_json(docker.call(["image", "inspect", image]))
+    ir._require(item["Id"] == image and item["Os"] == "linux", "image_changed")
+    # Every image setting, including environment, volumes, hooks and labels.
+    ir._require(not any((item["Config"] or {}).values()), "image_not_clean")
+
+
+def _verified_image(folder, docker):
+    record = _record(folder)
+    ir._require(record["source"] == SOURCE and record["source_digest"] == SOURCE_DIGEST, "source_outdated")
+    docker.require_linux()
+    found = _tagged(docker, record["tag"])
+    ir._require(found, "image_missing")
+    ir._require(found == record["image_id"], "image_changed")
+    _require_clean(docker, record["image_id"])
+    return record
+
+
+def ready_image(manager):
+    """Return the prepared local image ID, or raise LedgerError with the reason.
+
+    A quick look for the team flow. No download, container or settings change.
+    Each run still creates and verifies its own container.
+    """
+    with _explained():
+        state = Path(manager.database).parent
+        folder = _folder(state)
+        _record(folder)
+        with TemporaryDirectory(dir=dw._directory(folder)) as root:
+            return _verified_image(folder, ir._Docker(Path(root), (state,)))["image_id"]
+
+
+def _remember(folder, **names):
+    atomic_write(folder / "pending.json", dw.canonical(names))
+
+
+def _forget(folder):
+    (folder / "pending.json").unlink(missing_ok=True)
+
+
+def _remove_leftovers(folder, docker):
+    """Finish an interrupted command. Only names recorded here are touched."""
+    pending = _read(folder / "pending.json", "cleanup_unconfirmed")
+    if pending is None:
+        return
+    ir._require(type(pending) is dict and pending.keys() <= {"container", "tag"}
+                and all(type(value) is str for value in pending.values()), "cleanup_unconfirmed")
+    if "container" in pending:
+        ir._require(ir._CONTAINER_NAME.fullmatch(pending["container"]), "cleanup_unconfirmed")
+        docker.remove(pending["container"])
+    if "tag" in pending:
+        ir._require(_TAG.fullmatch(pending["tag"]), "cleanup_unconfirmed")
+        try:
+            current = _record(folder)["tag"]
+        except ir._Blocked:
+            current = None
+        # Interrupted just after the record was written: the image is in use.
+        if pending["tag"] != current and _tagged(docker, pending["tag"]):
+            docker.call(["image", "rm", pending["tag"]], timeout=60)
+    _forget(folder)
+
+
+def _remove_previous(folder, docker, previous):
+    """Remove the replaced image, but not a name that somebody else took over."""
+    if _tagged(docker, previous["tag"]) == previous["image_id"]:
+        _remember(folder, tag=previous["tag"])
+        _remove_leftovers(folder, docker)
+        return
+    # The recorded image lost its name. Another name means another owner.
+    item, = decode_json(docker.call(["image", "inspect", previous["image_id"]]))
+    if item["Id"] == previous["image_id"] and not item["RepoTags"]:
+        docker.call(["image", "rm", previous["image_id"]], timeout=60)
+
+
+def _probe(docker, image, before_create):
+    """The same creation and verification as a test run, with no files."""
+    (docker.root / "work").mkdir()
+    report = dict(cleanup="not_needed", evidence=None)
+    try:
+        docker.execute(image, ir._digest({}), None, report, before_create)
+        ir._require(report["cleanup"] == "removed", "cleanup_unconfirmed")
+    finally:
+        (docker.root / "work").rmdir()
+    return report
+
+
+def check(state):
+    """Create one empty container, verify every condition and remove it."""
+    with _explained():
+        _record(_folder(state))
+        with _exclusive(state) as (folder, docker):
+            docker.require_linux()
+            _remove_leftovers(folder, docker)
+            record = _verified_image(folder, docker)
+            report = _probe(docker, record["image_id"], lambda name: _remember(folder, container=name))
+            _forget(folder)
+            return dict(record, evidence=report["evidence"])
+
+
+def _has_source(docker):
+    try:
+        item, = decode_json(docker.call(["image", "inspect", SOURCE]))
+    except ir._Blocked as exc:
+        if str(exc) != "image_failed":
+            raise
+        return False
+    ir._require(any(name.endswith("@" + SOURCE_DIGEST) for name in item["RepoDigests"]), "source_mismatch")
+    return True
+
+
+def _build(folder, docker):
+    """Copy only the files. The new image gets no environment, command or label."""
+    name, tag = "mah-test-" + uuid4().hex, "mah-isolation:" + uuid4().hex
+    archive = docker.root / "image.tar"
+    _remember(folder, container=name, tag=tag)
+    docker.call(["create", "--name", name, "--pull=never", "--network=none", SOURCE], timeout=60)
+    docker.call(["export", "--output", str(archive), name], timeout=300)
+    docker.remove(name)
+    docker.call(["import", str(archive), tag], timeout=300)
+    archive.unlink()
+    image = _tagged(docker, tag)
+    ir._require(image and _IMAGE_ID.fullmatch(image), "import_failed")
+    _require_clean(docker, image)
+    # Record the image only once a real container has passed every condition.
+    _probe(docker, image, lambda container: _remember(folder, container=container, tag=tag))
+    return dict(image_id=image, tag=tag, source=SOURCE, source_digest=SOURCE_DIGEST, created_at=timestamp(utc_now()))
+
+
+def setup(state, *, progress=lambda text: None):
+    """Return (record, downloaded, built). Repeating it changes nothing."""
+    with _explained(), _exclusive(state) as (folder, docker):
+        docker.require_linux()
+        _remove_leftovers(folder, docker)
+        previous = None
+        try:
+            previous = _record(folder)
+            return _verified_image(folder, docker), False, False
+        except ir._Blocked as exc:
+            if str(exc) not in ("not_prepared", "record_invalid", "source_outdated",
+                                "image_missing", "image_changed", "image_not_clean"):
+                raise
+        downloaded = not _has_source(docker)
+        if downloaded:
+            progress(f"正在下載官方映像檔（{_DOWNLOAD}）。")
+            docker.call(["pull", "--quiet", SOURCE], timeout=1800)
+            ir._require(_has_source(docker), "source_mismatch")
+        progress("正在建立本機映像檔，過程不連網。")
+        try:
+            record = _build(folder, docker)
+        except BaseException:
+            try:
+                _remove_leftovers(folder, docker)
+            except (ir._Blocked, OSError):
+                pass  # Still recorded. The next setup or check retries it.
+            raise
+        atomic_write(folder / "image.json", dw.canonical(record))
+        _forget(folder)
+        if previous:
+            try:
+                _remove_previous(folder, docker, previous)
+            except ir._Blocked:
+                pass  # Still used by a running test, or already gone.
+        return record, downloaded, True
+
+
+def add_commands(groups):
+    actions = groups.add_parser("isolation", help="準備與檢查隔離自測環境").add_subparsers(dest="action", required=True)
+    prepare = actions.add_parser("setup", help="列出要下載的內容，加上確認參數才會準備環境")
+    prepare.add_argument(CONFIRM, action="store_true", help="同意下載官方映像檔並建立本機映像檔")
+    actions.add_parser("check", help="建立一個空容器，核對全部隔離條件後移除")
+
+
+def command(state, args):
+    if args.action == "check":
+        result = check(state)
+        print("隔離自測環境可以使用。已建立一個空容器，核對後移除。")
+        print("\n".join("- " + text for text in _CONDITIONS))
+        print(f"本機映像檔 {result['image_id']}")
+        return 0
+    if not args.confirm_download:
+        print(f"""準備隔離自測環境會做這些事，這次只列出內容，沒有執行。
+- 下載官方 Python 映像檔 {SOURCE}
+  來源是 Docker Hub，下載量{_DOWNLOAD}。已經下載過就不會再下載。
+- 用它的檔案建立一份沒有多餘設定的本機映像檔，過程不連網，也不安裝其他東西。
+- 建立一個空容器核對隔離條件，完成後移除。
+兩份映像檔合計占用磁碟{_DISK}。Docker Desktop 必須正在執行，mah 不會自己打開它。
+同意的話，請執行 mah isolation setup {CONFIRM}""")
+        if (_folder(state) / "image.json").is_file():
+            print("這台電腦已有準備過的紀錄，可以先執行 mah isolation check 確認能不能用。")
+        return 0
+    record, downloaded, built = setup(state, progress=lambda text: print(text, flush=True))
+    if built:
+        print("隔離自測環境已準備好。" + ("" if downloaded else "官方映像檔已經在這台電腦上，沒有重複下載。"))
+    else:
+        print("隔離自測環境先前已準備好，這次沒有下載或建立任何東西。")
+    print(f"本機映像檔 {record['image_id']}\n名稱 {record['tag']}\n需要重新核對時，請執行 mah isolation check")
+    return 0
