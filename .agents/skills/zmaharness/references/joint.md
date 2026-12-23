@@ -57,7 +57,7 @@
    python -B -m mah joint dispatch --task-id <任務識別碼> --task-file <任務檔> --worker-adapter claude-print
    ```
 
-   `dispatch` 會等到 Worker 結束，期間沒有輸出。主控可以放到背景執行，同時在 `controller_workspace` 修改自己的部分。等待原指令完成，勿重複派工。再查看 `status` 的 `next`。若 Worker 嘗試越界、回報失敗或結果不符格式，停止並檢查 `joint.reasons`，不得繼續整合。
+   `dispatch` 會等到 Worker 結束，期間沒有輸出。主控可以放到背景執行，同時在 `controller_workspace` 修改自己的部分。等待原指令完成，勿重複派工。再查看 `status` 的 `next`。若 Worker 嘗試越界、回報失敗或結果不符格式，停止並檢查 `joint.reasons`，依 `next_instruction` 用 `mah audit <run_id>` 查看原因，不得繼續整合。Worker 回報 `partial` 或 `blocked` 但有改檔時照常收件，`joint.worker_run.worker_report` 和 `review_reminder` 會提醒先核對缺少的部分，報告也會列出。能不能採納仍看獨立驗收和作者的決定。
 
 4. 主控在 `controller_workspace` 完成自己的修改，然後依序執行：
 
@@ -73,7 +73,7 @@
    - `report` 的 `patch_path` 可直接開啟整合修補檔。`changes` 列出每個檔案的路徑、增加行數和刪除行數。把修補檔路徑和行數一起交給作者檢閱，保留報告本文原樣。
 
    `report` 可以加 `--summary-file summary.json`，提供雙方目標、修改、開發自測、風險、異議與未知事項。見下方[摘要檔範例](#摘要檔範例)。
-   Worker 用時從啟動算到交付完成，包含等待收件與檢查的時間。本機整合用時採帳本的啟動與結束時間。整體用時從 Worker 啟動算到整合交付，包含等待。主控沒有獨立 Run。只有 Claude CLI 最後的成功結果提供可信數字時，才列出 Worker 用量或費用。缺少資料的欄位保留「未知」。
+   Worker 用時從啟動算到交付完成，包含等待收件與檢查的時間。本機整合用時採帳本的啟動與結束時間。整體用時從 Worker 啟動算到整合交付，包含等待。主控沒有獨立 Run。報告只在 Claude CLI 的最後結果提供可信數字時，才列出 Worker 用量或費用。失敗的派工沒有報告，請從 `status` 或 `mah audit` 查看。缺少資料的欄位保留「未知」。
 
    **獨立驗收自通過起有效 30 分鐘。** 重新出報告不會延長效期。驗收過期後如要採納，`next` 回到 `accept` 時，直接執行以下兩步。
 

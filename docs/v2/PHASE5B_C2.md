@@ -18,7 +18,7 @@ ExecutionBinding 必須由可信控制端保留，含 invocation/capture/result/
 
 - invocation 綁 run/task、authorization_sha256、snapshot_receipt_sha256、directory-v1、Worker 路徑與 delegate-implement。
 - capture 綁 invocation/result/task，exit_code 必為整數 0、termination=exited、capture_complete=true；timed_out/rate_limited/cancelled/partial/truncated/command_violation 必須明確為 false。
-- result 必為 schema_version=2.0、status=completed、同 run/template；commands_run=[]。changed_files 去重後必須等於完整 inventory 算出的實際變更，patch／hash 自報不採信。
+- result 必為 schema_version=2.0、同 run/template，status 為 completed、partial 或 blocked（後兩種只是提醒主控的標示，其餘檢查相同，failed 拒絕）；commands_run=[]。changed_files 去重後必須等於完整 inventory 算出的實際變更，patch／hash 自報不採信。
 - DONE 綁 invocation/capture/result。process receipt 綁 invocation/capture/task，要求 owner_identity（PID 與建立 identity）、windows-job 或 linux-subreaper、tree_empty=true、capture_complete=true。
 - 這是可信控制端的證據介面，不是同帳號防偽認證。C2 不啟動 Worker，也不把單一父 PID 消失當成程序樹證明；C5 必須提供真正受控 launcher 的觀測。測試使用實際先綁 Job 再放行的 toy Worker；Linux fixture 使用既有 subreaper launcher，沒有以孤立測試布林值冒充觀測。
 
@@ -72,7 +72,7 @@ D6 各項等於／+1 以縮小的相同 policy 測試，另驗固定上限值與
 16. `test_worker_change_during_copy_retains_unsealed_diagnostics`
 17. `test_execution_evidence_bytes_must_match_controller_hashes`
 18. `test_execution_links_and_task_are_bound`
-19. `test_partial_failed_status_and_commands_rejected`
+19. `test_partial_and_blocked_seal_but_failed_unknown_status_and_commands_are_rejected`
 20. `test_nonzero_timeout_429_cancel_partial_truncation_and_violation_rejected`
 21. `test_containment_observation_cannot_be_missing_or_best_effort`
 22. `test_authorization_and_run_binding_rejected`

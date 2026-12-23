@@ -36,6 +36,7 @@ from .delivery_service import DeliveryService, digest as service_digest, snapsho
 from .joint_integration_recovery import pending_proposal
 from .ledger import DELEGATE_TEMPLATE, IDENTIFIER, SHA256, TEMPLATE_TIMEOUTS, LedgerError, timestamp, valid_id
 from .run_manager import _publish, check_write_task
+from .worker_result import failure_text, report_of
 
 STATE = "service.json"
 INTEGRATOR = {"adapter": "fake", "model": "mah-integrator", "effort_max": "low"}
@@ -257,7 +258,13 @@ def _status(manager, storage, task_id, include_checkpoint):
     if (out["integration"] and view and view["accepted"] == "pending"
             and view["verified"] and now < view["verified_at"]):
         return out | dict(next="clock_error", next_instruction=CLOCK_ERROR)
+    worker = joint.worker_run or {}
+    if "worker_report" in worker:
+        out["review_reminder"] = f"{worker['worker_report']['label']}，請先核對缺少的部分。"
     out["next"] = _next_step(out)
+    if out["next"] == "blocked" and "failure" in worker:
+        out["next_instruction"] = (f"{failure_text(worker['failure'])}。請用 {worker['failure']['next_step']} 查看原因，"
+                                   "不可重派。需繼續時重新出卡。")
     if out["next"] in ("accept", "report", "await_user_decision") and not _can_continue(
             _record(manager, state), now, verified=out["integration"]["verified"]):
         out["next"] = "blocked"
@@ -473,7 +480,7 @@ def accept_worker(manager, storage, task_id):
     accepted["worker_self_report"] = dict(
         label="Worker 自述", summary=result["summary"], notes=payload.get("notes"),
         risks=payload.get("risks", payload.get("notes")), open_questions=result["open_questions"],
-        boundary_attempts=capture.get("boundary_attempts"),
+        boundary_attempts=capture.get("boundary_attempts"), status=result["status"],
     )
     return accepted
 
@@ -774,9 +781,14 @@ def _measured_summary(manager, record, run, sealed, summary):
         capture = json.loads(dw._read(sealed.path / "worker", "evidence/capture.json", check_streams=True))
         for key in ("total_tokens", "cost_usd"):
             metrics[key] = capture.get(key)
+    # Both evidence files were rehashed by verify_candidate. The summary author cannot set or drop this label.
+    result = json.loads(dw._read(sealed.path / "worker", "evidence/result.json", 8 * 1024 * 1024, check_streams=True))
+    reported = report_of(result)
+    side = {key: value for key, value in summary["worker"].items() if key != "worker_report"}
     return summary | {
         "controller": summary["controller"] | dict.fromkeys(metrics),
-        "worker": summary["worker"] | metrics | {"duration_basis": "launch_to_delivery"},
+        "worker": side | metrics | {"duration_basis": "launch_to_delivery"}
+        | ({"worker_report": reported} if reported else {}),
         "integration": {"duration_seconds": _elapsed(run["launched_at"], run["finished_at"])},
         "duration_seconds": _elapsed(worker["launched_at"], run["finished_at"]),
         "total_tokens": None, "cost_usd": None,

@@ -52,6 +52,11 @@ class RoundCaptureTests(unittest.TestCase):
         audit.feed(event[21:], eof=True)
         return audit
 
+    def document(self, audit):
+        data, error = audit.structured_result()
+        self.assertIsNone(error)
+        return run_manager._result_document(json.dumps(data).encode(), RESULT, 2000)
+
     def test_invalid_or_duplicate_posts_preserve_delivery_and_original_bytes(self):
         for fields, expected in [
                 (b',"posts":[{"kind":"technical","kind":"message"}]', (1, "duplicate_key")),
@@ -61,19 +66,19 @@ class RoundCaptureTests(unittest.TestCase):
             with self.subTest(expected=expected):
                 audit = self.audit(fields)
                 self.assertIsNone(audit.failure)
-                self.assertEqual(run_manager._result_document(audit.result_bytes(), RESULT, 2000), RESULT)
+                self.assertEqual(self.document(audit), RESULT)
                 self.assertEqual(audit.posts_raw, b"{" + fields[1:] + b"}")
                 output, issues = run_manager._decode_round_posts(audit.posts_raw)
                 self.assertEqual((output, issues), ({}, (team_posts.Notice(*expected),)))
         # The interpreter's JSON nesting limit varies. Splitting the result must be independent of it.
         deep = self.audit(b',"posts":' + b"[" * 5000 + b"]" * 5000)
-        self.assertEqual(run_manager._result_document(deep.result_bytes(), RESULT, 2000), RESULT)
+        self.assertEqual(self.document(deep), RESULT)
 
     def test_envelope_stays_strict_and_single_writer_does_not_accept_posts(self):
-        self.assertEqual(self.audit(b',"summary":"other","posts":[]').failure, "schema_invalid")
-        self.assertEqual(self.audit(b',"posts":[],"posts":[]', team=False).failure, "schema_invalid")
+        self.assertEqual(self.audit(b',"summary":"other","posts":[]').failure, "stream_invalid")
+        self.assertEqual(self.audit(b',"posts":[],"posts":[]', team=False).failure, "stream_invalid")
         ordinary = self.audit(b',"posts":[]', team=False)
-        self.assertIsNone(run_manager._result_document(ordinary.result_bytes(), RESULT, 2000))
+        self.assertIsNone(self.document(ordinary))
         self.assertIsNone(ordinary.posts_raw)
         self.assertEqual(self.audit(b"").posts_raw, b"{}")
         value = br'[{"summary": "escaped \" } , []", "kind":"message","parent":"ref:1"}]'

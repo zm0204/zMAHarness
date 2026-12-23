@@ -245,12 +245,12 @@ class TeamDeliveryTests(unittest.TestCase):
             with transaction(ledger.database) as db:
                 event(db, row["run_id"], timestamp(ledger.clock()), "COLLECTING", "FAILED",
                       dict(no_change_execution_sha256=dw._digest(asdict(binding))))
-                self.assertEqual(team._capture(db, journal, row), capture)
+                self.assertEqual(team._evidence(db, journal, row), (capture, {"file": "result.json"}))
                 for path in files:
                     with self.subTest(path=path.name):
                         raw = path.read_bytes()
                         path.write_bytes(raw + b" ")
-                        self.assertEqual(team._capture(db, journal, row), {})
+                        self.assertEqual(team._evidence(db, journal, row), ({}, {}))
                         path.write_bytes(raw)
 
     def test_reject_without_published_report(self):

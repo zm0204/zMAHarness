@@ -14,7 +14,7 @@ import re
 from uuid import uuid4
 
 from . import delegate_workspace as dw, delivery_artifact as artifact, joint_report, joint_service
-from . import joint_recovery, safe_apply, team_dev_tests, team_discussion, team_plan, team_stage
+from . import joint_recovery, safe_apply, team_dev_tests, team_discussion, team_plan, team_stage, worker_result
 from .db import connect_read_only
 from .delivery_ledger import (CLOCK_ERROR, ENDED, TEAM_ONLY, TERMINAL_EVIDENCE, JointConfirmation,
                               _decision_grant, _events, _latest_joint_report, _require_joint_approval,
@@ -251,15 +251,17 @@ def _acceptance(state):
     return dict(subject=subject, acceptance_plan=plan, gate=gate, acceptance=acceptance)
 
 
-def _capture(db, journal, row):
-    """Only read measured usage whose exact bytes are pinned by this round."""
+def _evidence(db, journal, row):
+    """Only read the usage and Worker status whose exact bytes are pinned by this round."""
     if row["adapter"] != "claude-print":
-        return {}
+        return {}, {}
     if row["receipt_sha256"]:
         sealed = journal._seal(row)
         receipt = artifact.verify_delivery(sealed)
         raw = dw._read(sealed.path, "evidence/capture.json", 8 * artifact.MIB, check_streams=True)
         _require(raw and dw._hash(raw) == receipt["capture_sha256"], "輪次用量證據與封存不符")
+        result = dw._read(sealed.path, "evidence/result.json", 8 * artifact.MIB, check_streams=True)
+        _require(result and dw._hash(result) == receipt["result_sha256"], "輪次結果與封存不符")
     else:
         # A no-change Run has no delivery. Collection pinned the five execution hashes together.
         evidence = db.execute("SELECT detail_json FROM run_events WHERE run_id=? AND to_state='FAILED' "
@@ -267,12 +269,12 @@ def _capture(db, journal, row):
         raw_files = [dw._read(journal.root / row["run_id"], name, 8 * artifact.MIB, check_streams=True)
                      for name in artifact.EVIDENCE_FILES[:-1]]
         if not all(raw_files):
-            return {}
+            return {}, {}
         binding = artifact.ExecutionBinding(*(dw._hash(raw) for raw in raw_files))
         if digest(asdict(binding)) != json.loads(evidence[0])["no_change_execution_sha256"]:
-            return {}
-        raw = raw_files[1]
-    return artifact._json(raw)
+            return {}, {}
+        raw, result = raw_files[1:3]
+    return artifact._json(raw), artifact._json(result)
 
 
 def _rounds(db, journal, parent, head):
@@ -290,11 +292,13 @@ def _rounds(db, journal, parent, head):
                  and joint["joint_grant_id"] == parent["grant_id"], "團隊輪次紀錄不符")
         if joint["discussion"]:
             _require(joint["discussion"]["record_count"] <= head["seq"], "團隊討論缺少輪次已引用的紀錄")
-        capture = _capture(db, journal, row)
+        capture, result = _evidence(db, journal, row)
+        report = worker_result.report_of(result)
         rounds[joint["participant"]].append(dict(
             run_id=row["run_id"], round=joint["round"], changed=changed,
             duration_seconds=joint_service._elapsed(row["launched_at"], row["finished_at"]),
-            total_tokens=capture.get("total_tokens"), cost_usd=capture.get("cost_usd")))
+            total_tokens=capture.get("total_tokens"), cost_usd=capture.get("cost_usd"),
+            **(dict(worker_report=report) if report else {})))
         spec = next(w for w in parent["team"]["workers"] if w["participant"] == joint["participant"])
         if changed and spec.get("dev_tests"):
             rounds[joint["participant"]][-1]["dev_tests"] = team_dev_tests.results(db, spec, row, complete=True)

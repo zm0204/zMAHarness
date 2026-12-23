@@ -27,11 +27,12 @@ from .. import process_tree
 from ..delivery_protocol import runner as contained_runner
 from ..delivery_protocol.validator import ProtocolError
 from ..executable_path import refuse_inside_roots
+from .. import worker_result
 from ..ledger import (AGY_OUTPUT_CONFLICT, READ_ONLY_TEMPLATES, TARGET_ID, TEMPLATE_TIMEOUTS, _team_kind,
                       EXECUTION_TERMINAL_STATES as TERMINAL_STATES,
                       LedgerError, event, path_identity, require_bound_workspace, timestamp, valid_id)
 from ..run_manager import (WriteReleaseDenied, _bytes, _definite_spawn_error, _publish, _publish_round_posts,
-                           _read, _result_document, _write_tree_is_empty, record_observation)
+                           _decode_round_posts, _read, _result_document, _write_tree_is_empty, record_observation)
 from ..verifier import Verifier, _template_valid, requirements_for
 from .cli_common import (CAPTURE_STATES, InvocationPlan, _bundle_workspace_snapshot, _count, _invocation_snapshot,
                          _json, _require_bundle_directory, _response_agrees, _response_schema)
@@ -39,6 +40,12 @@ from .cli_common import (CAPTURE_STATES, InvocationPlan, _bundle_workspace_snaps
 # The ledger constant's value carries no Adapter name; it is shared on purpose.
 STRUCTURED_OUTPUT_CONFLICT = AGY_OUTPUT_CONFLICT
 TERMINATIONS = ("exited", "timeout", "interrupted", "not_started")
+# Appended to every write launch, outside the frozen round card, so a resumed round keeps its task bytes.
+WRITE_INSTRUCTIONS = """只用 Read 與 Edit 在核准範圍內工作。這次不能執行測試或任何指令，測試由主控另外執行。
+寫完並逐項對照規格後，status 就填 completed，把沒有執行測試這件事寫在 notes。任務寫著測試通過才算完成時也一樣。
+真的有沒寫完的部分才填 partial，並在 blocked_reason 說明缺什麼。完全無法進行才填 blocked，並在 blocked_reason 說明原因。
+用 StructuredOutput 回傳單一結果，commands_run 必須是空陣列。
+"""
 
 
 @dataclass(frozen=True)
@@ -434,9 +441,7 @@ class CliWorkerAdapter:
         model, effort = run["model_requested"], run["effort_requested"]
         team_round = _team_kind({"delivery_scope": scope}) == "round"
         argv = self.build_write_argv(executable, run_id=run_id, model=model, effort=effort, team_round=team_round)
-        prompt = (task + b"\n\n" + (
-            "只用 Read 與 Edit 在核准範圍內工作。用 StructuredOutput 回傳單一結果，"
-            "commands_run 必須是空陣列。\n").encode())
+        prompt = task + b"\n\n" + WRITE_INSTRUCTIONS.encode()
         prompt_path = directory / self._file("prompt.txt")
         auth = artifact._authorization(run | dict(card_sha256=card_hash,
             permission_profile_sha256=digest(scope["profile"]), delivery_limits=scope["limits"]), snapshot)
@@ -460,31 +465,18 @@ class CliWorkerAdapter:
                     owner, exit_code, termination = self._run_write(plan, audit, Path(temporary))
                 if termination == "not_started":
                     return service.result(run_id) | audit.counts()
-                failure = audit.failure
+                failure, problems = audit.failure, []
                 result = None
-                if termination == "exited" and failure is None:
-                    result = _result_document(audit.result_bytes(), run, manager.max_summary_chars)
-                    if not audit.initialized:
-                        failure = "claude_profile_mismatch"
-                    elif audit.unconfirmed_boundary:
-                        failure = "boundary_breach"
-                    elif exit_code != 0 or result is None or result["status"] != "completed":
-                        failure = "nonzero_exit" if exit_code != 0 else "schema_invalid"
-                    else:
-                        payload = result["template_payload"]
-                        declared = payload.get("changed_files")
-                        if (not isinstance(declared, list) or any(not isinstance(path, str) or not path for path in declared)
-                                or not _template_valid(run["template"], payload | {"changed_files": []})):
-                            failure = "schema_invalid"
-                        elif payload["commands_run"]:
-                            failure = "command_violation"
-                        else:
-                            try:
-                                payload["changed_files"] = self._snapshot_changes(snapshot)
-                            except (OSError, ValueError):
-                                failure = "delivery_collection_failed"
+                if termination == "exited" and failure in (None, "stream_invalid"):
+                    result, failure, problems = self._judge_write(audit, exit_code, run)
+                    if failure is None:
+                        try:
+                            # Never trust the Worker's own list of files, whatever its status says.
+                            result["template_payload"]["changed_files"] = self._snapshot_changes(snapshot)
+                        except (OSError, ValueError):
+                            failure = "delivery_collection_failed"
                 raw = dw.canonical(result) if result is not None and failure is None else None
-                self._seal_write(plan, owner, exit_code, termination, failure, raw, audit)
+                self._seal_write(plan, owner, exit_code, termination, failure, raw, audit, problems)
             except WriteReleaseDenied:
                 raise
             except (OSError, ValueError, subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
@@ -505,6 +497,22 @@ class CliWorkerAdapter:
         if audit.boundary_attempts and not audit.unconfirmed_boundary and failure != "boundary_breach":
             report["notice"] = f"Worker 嘗試存取範圍外 {audit.boundary_attempts} 次，皆被擋下"
         return report
+
+    def _judge_write(self, audit, exit_code, run):
+        """Order matters: observed violations and the process outcome precede anything the Worker says."""
+        if not audit.initialized:
+            return None, "claude_profile_mismatch", []
+        if audit.unconfirmed_boundary:
+            return None, "boundary_breach", []
+        if audit.failure == "stream_invalid":
+            number, error, _ = audit.bad_line
+            return None, audit.failure, [dict(field=f"輸出第 {number} 行", problem=error)]
+        if exit_code != 0:
+            return None, "nonzero_exit", [dict(field="exit_code", problem=f"結束碼 {exit_code}")]
+        data, cli_error = audit.structured_result()
+        if cli_error is not None:
+            return None, "cli_reported_error", [dict(field="subtype", problem=worker_result._name(cli_error))]
+        return worker_result.judge(data, run, self.manager.max_summary_chars)
 
     def _run_write(self, plan, audit, folder):
         if sys.platform not in ("win32", "linux"):
@@ -571,20 +579,25 @@ class CliWorkerAdapter:
                 raise ProtocolError("Claude process-tree observation could not be confirmed")
             if termination == "exited":
                 self._audit_write_output(audit, reader, err_path, eof=True)
+            else:
+                # Billing only. The Run already failed for its termination, and stays that way.
+                audit.stopped = True
+                try:
+                    self._audit_write_output(audit, reader, err_path, eof=True)
+                except OSError:
+                    pass
         return dict(pid=identity["pid"], creation_identity=identity["identity"]), process.returncode, termination
 
     @staticmethod
     def _audit_write_output(audit, reader, err_path, *, eof=False):
-        if audit.failure is None:
-            remaining = contained_runner.MAX_LOG_BYTES - reader.tell() - err_path.stat().st_size
-            if remaining < 0:
+        remaining = contained_runner.MAX_LOG_BYTES - reader.tell() - err_path.stat().st_size
+        data = reader.read(remaining + 1) if remaining >= 0 else None
+        if data is None or len(data) > remaining:
+            # Once a failure or a termination is recorded, reading more can only add billing.
+            if audit.failure is None and not audit.stopped:
                 audit.failure = "capture_truncated"
-                return
-            data = reader.read(remaining + 1)
-            if len(data) > remaining:
-                audit.failure = "capture_truncated"
-            else:
-                audit.feed(data, eof=eof)
+        else:
+            audit.feed(data, eof=eof)
 
     @staticmethod
     def _snapshot_changes(snapshot):
@@ -597,7 +610,22 @@ class CliWorkerAdapter:
         return sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path)
                       or receipt["modes"].get(path) != modes.get(path))
 
-    def _seal_write(self, plan, owner, exit_code, termination, failure, raw, audit):
+    @staticmethod
+    def _retain_output(plan, failure, termination, audit, problems):
+        """Keep a masked copy for the reader. A diagnostic must never change how the Run ends."""
+        output = audit.diagnostic_output()
+        if output["bad_line"] is None and "source" not in output:
+            return {}
+        posts = output["posts"]
+        output["posts"] = _decode_round_posts(posts)[0].get("posts") if posts is not None else None
+        try:
+            kept = worker_result.retained(plan.run_id, failure or termination, problems, **output)
+            _publish(plan.stdin_file.parent / worker_result.OUTPUT_FILE, kept)
+        except (OSError, ValueError, RecursionError):
+            return {}
+        return dict(worker_output_sha256=sha256(kept).hexdigest())
+
+    def _seal_write(self, plan, owner, exit_code, termination, failure, raw, audit, problems=()):
         from ..delegate_workspace import canonical
         from ..delivery_service import digest
 
@@ -609,13 +637,15 @@ class CliWorkerAdapter:
             capture_complete=complete, timed_out=termination == "timeout", rate_limited=False,
             cancelled=termination == "interrupted", partial=not complete, truncated=failure == "capture_truncated",
             command_violation=failure == "command_violation", agents=audit.agents, plugins=audit.plugins,
-            **audit.counts())
-        if failure is not None:
-            capture["failure_reason"] = failure
-        elif complete and raw is not None:
-            capture.update(audit.metrics())
-            if audit.team_round:
-                _publish_round_posts(plan.stdin_file.parent, capture, audit.posts_raw)
+            **audit.counts(), **audit.metrics())
+        if not complete:
+            if failure is not None:
+                capture["failure_reason"] = failure
+            if problems:
+                capture["failure_details"] = list(problems)
+            capture.update(self._retain_output(plan, failure, termination, audit, problems))
+        elif raw is not None and audit.team_round:
+            _publish_round_posts(plan.stdin_file.parent, capture, audit.posts_raw)
         process = dict(**binding, owner_identity=owner, containment="windows-job" if os.name == "nt" else "linux-subreaper",
                        tree_empty=True, capture_complete=complete, capture_sha256=digest(capture))
         directory = plan.stdin_file.parent

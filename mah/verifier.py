@@ -231,7 +231,7 @@ class Verifier:
                     for citation in answer["citations"]:
                         if citation["path"].replace(chr(92), "/") not in paths:
                             return "failed", "bundle_citation_out_of_scope"
-        if result["status"] != "completed":
+        if result["status"] != "completed" and template != "delegate-implement":
             return "pending", "result_partial"
         if template == "delegate-implement" and run["workspace_kind"] != "worktree":
             return "failed", "worktree_required"

@@ -602,7 +602,6 @@ class JointLedgerAuthorizationTests(unittest.TestCase):
             ("no_change", {"ui.py": "ui = 2\n"}, "completed_no_changes", "stop_and_inspect"),
             ("wrong_changed_files", {"ui.py": "ui = 2\n"}, "invalid_result", "stop_and_inspect"),
             ("command_violation", {"ui.py": "ui = 2\n"}, "invalid_result", "stop_and_inspect"),
-            ("partial_status", {"ui.py": "ui = 2\n"}, "invalid_result", "stop_and_inspect"),
             ("invalid_result", {"ui.py": "ui = 2\n"}, "failed", "blocked"),
             ("failed", {"ui.py": "ui = 2\n"}, "failed", "blocked"),
             ("success", {"contract.txt": "tampered\n"}, "invalid_workspace", "stop_and_inspect"),
@@ -623,6 +622,20 @@ class JointLedgerAuthorizationTests(unittest.TestCase):
                         self.fail("Contradictory result should never stage")
                 if status.worker_run["state"] == "COLLECTING":
                     self.manager.resolve(pair.worker.run_id, action="mark_failed", reason="test_cleanup")
+
+    def test_partial_status_stages_with_a_visible_label(self):
+        pair, _, grant_id = self.prepare_and_propose(approve=True)
+        (pair.controller.workspace / "src/api.py").write_bytes(b"api = 2\n")
+        status = dispatch_joint_worker(self.manager, self.storage, grant_id=grant_id, task=self.task,
+                                       edits={"ui.py": "ui = 2\n"}, scenario="partial_status")
+        self.assertEqual((status.worker_state, status.action), ("ready", "ready_to_stage"))
+        self.assertEqual(status.worker_run["worker_report"]["status"], "partial")
+        with stage_joint_candidate(self.manager, self.storage, grant_id=grant_id) as candidate:
+            self.assertEqual(candidate.worker_changes, ("ui.py",))
+        # A partial result is still held to every other check.
+        (pair.worker.workspace / "ui.py").write_bytes(b"ui = 3\n")
+        (pair.worker.workspace / "contract.txt").write_bytes(b"tampered\n")
+        self.assertFalse(inspect_joint_task(self.manager, self.storage, grant_id=grant_id).can_stage)
 
     def test_grant_expiry_closure_stale_source_and_db_tampering_block_staging(self):
         pair, _, grant_id = self.prepare_and_propose(approve=True)

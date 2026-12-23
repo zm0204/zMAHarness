@@ -136,6 +136,23 @@ Windows 上的 T4、T5 委派實作各完成一次實機驗收與採納。主控
 
 寫入派工允許同一 minor 版本（`2.1.x`）內的更新，minor 或 major 版本一旦變更即拒絕。實機驗收過的負例涵蓋工作區外路徑（含 UNC、裝置路徑、8.3 短名、junction／symlink）的讀寫、存取來源 repo 的 `.git`、替代資料流（ADS）、提示注入、父程序 API 金鑰不外流、中斷、高風險 finding 被安全閘門擋下，以及主控拒絕交付。Windows 的逾時只有自動化測試覆蓋。Linux 已在 WSL2 Ubuntu 26.04（ext4、Linux 原生 Claude Code `2.1.336`、`sonnet`、effort `low`）實機驗收：具名檔案編輯、工作區外的讀取與新建檔案被拒、單次核准、封存交付與獨立驗收、高風險 finding 被安全閘門擋下，以及中斷與逾時後程序樹清空。其他 Linux 發行版尚未驗證。
 
+### 委派實作的失敗原因
+
+寫入派工先看越界、違規工具、逾時和結束碼，再看 Worker 的回傳。`completed`、`partial`、`blocked` 都照常收集、封存和過閘門，後兩種帶著 `worker_report` 標示。判斷集中在 `mah/worker_result.py`，團隊、共同開發和一般委派共用。
+
+| `state_reason` | 說明 |
+| --- | --- |
+| `result_missing` | Worker 結束了，但沒有交出結構化結果 |
+| `result_fields_mismatch` | 缺少必要欄位，或多了不該有的欄位 |
+| `result_value_invalid` | 欄位齊全，但內容不合規定，例如摘要太長 |
+| `stream_invalid` | 輸出串流有一行讀不懂，已停止執行 |
+| `worker_failed` | Worker 自己回報 `failed` |
+| `cli_reported_error` | Claude CLI 的最後結果回報沒有成功 |
+| `nonzero_exit` | 結束碼不是 0 |
+| `schema_invalid` | 舊紀錄或其他派工方式的格式不符，沒有細分欄位 |
+
+`capture.json` 的 `failure_details` 記錄不符的欄位。`worker-output.json` 是經過遮蔽、有長度上限的 Worker 輸出，雜湊記在 `worker_output_sha256`，只供查閱，不會封存成交付，也不會進入整合、下一輪或報告。只要 CLI 有回報用量和費用，成功或失敗都會記入 `capture.json`。讀不懂的一行仍會立即停止 Worker，只有當時已經寫出的最後結果能提供費用。
+
 ### 派工稽核
 
 `mah audit <run_id>` 依時間列出卡片、Grant、Run 狀態與交付事件，每列顯示時間與執行者。加入 `--json` 可取得結構化資料。若擷取紀錄含有越界、拒絕或工具錯誤計數，輸出也會顯示。
