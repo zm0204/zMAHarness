@@ -225,7 +225,8 @@ class DiscussionTests(unittest.TestCase):
         for control in ("\x1b[31m", "\x1b]title\a", "\x9b31m"):
             with self.subTest(control=control), self.assertRaises(DiscussionError):
                 self.post("one", "message", self.root, detail="pass" + control + "word=hidden")
-        for detail in ("token =\n\nhidden", "password=hidden", "--token\nhidden"):
+        for detail in ("token =\n\nhidden", "password=hidden", "--token\nhidden",
+                       "pass\x85word=hidden", "Bearer\x85hidden"):
             ref = self.post("one", "message", self.root, detail=detail)
             self.assertEqual(self.thread.detail(TASK, "one", ref)["detail"], "[REDACTED]")
             self.assertNotIn("hidden", repr(self.thread.records))

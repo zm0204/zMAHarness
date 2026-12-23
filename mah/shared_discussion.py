@@ -98,8 +98,9 @@ def _approval_ref(value):
 
 
 def _text(value, limit):
+    # Preserve NEL (U+0085) like other line breaks. The renderer escapes it.
     _require(type(value) is str and 0 < len(value) <= limit and value.strip()
-             and not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]", value)
+             and not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x84\x86-\x9f\ud800-\udfff]", value)
              and not _BIDI.search(value),
              "Invalid discussion text")
     normalized = normalize("NFKC", value)
@@ -110,6 +111,12 @@ def _text(value, limit):
     if inspected != value and _SENSITIVE.search(inspected):
         value = inspected
     cleaned = _SENSITIVE.sub("[REDACTED]", value)
+    if "\x85" in inspected:
+        _require(not _PRIVATE.search(inspected.replace("\x85", "")), "Private material is not allowed")
+        # Mask whitespace-dependent matches before checking for split names.
+        joined = _SENSITIVE.sub("[REDACTED]", inspected).replace("\x85", "")
+        if _SENSITIVE.search(joined):
+            cleaned = _SENSITIVE.sub("[REDACTED]", joined)
     _require(len(cleaned) <= limit, "Masked text exceeds limit")
     return cleaned
 
