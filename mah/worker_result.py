@@ -74,7 +74,7 @@ def _sensitive(text):
     return bool(discussion._SENSITIVE.search(text) or SECRET_TEXT.search(text))
 
 
-def _mask(text, limit=_TEXT_LIMIT):
+def _mask(text, limit=_TEXT_LIMIT, *, legacy=False):
     """Apply the existing public-text and output rules, then cut. Return (text, was_cut)."""
     window = text[:isolated_output.LIMIT // 4]
     cut = len(window) < len(text)
@@ -82,15 +82,19 @@ def _mask(text, limit=_TEXT_LIMIT):
         # A credential split by this window might no longer match a rule. Drop the split word.
         window = re.sub(r"(?<=\s)\S+\Z", "", window)
     if not _sensitive(window):
-        inspected = isolated_output._clean(normalize("NFKC", window), inspect=True)
+        normalized = normalize("NFKC", window)
+        inspected = (isolated_output._clean(normalized, inspect=True) if legacy else
+                     "\n".join(isolated_output._clean(line, inspect=True) for line in normalized.split("\n")))
         if _sensitive(inspected):
             window = inspected
         elif _sensitive(_ESCAPED.sub(lambda m: chr(int(m[1], 16)), window).replace("\\", "")):
             window = _HIDDEN  # Quoted JSON, or a stream line that could not be parsed.
-    window = discussion._SENSITIVE.sub(_HIDDEN, window)
+    # Keep the opening delimiter until read_tail has seen the entire value.
+    if legacy or "\n" not in window:
+        window = discussion._SENSITIVE.sub(_HIDDEN, window)
     if SECRET_TEXT.search(window):
         window = _HIDDEN
-    clean = isolated_output.read_tail(BytesIO(window.encode("utf-8", "surrogatepass")))["output_tail"]
+    clean = isolated_output.read_tail(BytesIO(window.encode("utf-8", "surrogatepass")), legacy=legacy)["output_tail"]
     if len(clean) > limit:
         clean, cut = clean[:limit], True
     return clean, cut
@@ -115,7 +119,8 @@ def _name(value):
 class _Keeper:
     """Copy a JSON value within one budget, masking every string and everything under a secret's name."""
 
-    def __init__(self):
+    def __init__(self, *, legacy=False):
+        self.legacy = legacy
         self.budget = _TOTAL_LIMIT
         self.truncated = False
 
@@ -124,7 +129,7 @@ class _Keeper:
             self.truncated = True
             return _CUT
         if isinstance(value, str):
-            text, cut = _mask(value, min(_TEXT_LIMIT, self.budget))
+            text, cut = _mask(value, min(_TEXT_LIMIT, self.budget), legacy=self.legacy)
             self.truncated |= cut
             self.budget -= len(text)
             return text + (_CUT if cut else "")
@@ -275,7 +280,7 @@ def _document(directory, name):
     return (value, raw) if isinstance(value, dict) else (None, None)
 
 
-def report_of(document):
+def report_of(document, *, for_report=False, legacy=False):
     """The label a non-completed result carries to every later view, or None."""
     status = document.get("status")
     if status not in LABELS:
@@ -284,10 +289,11 @@ def report_of(document):
     notes = payload.get("notes") if isinstance(payload, dict) else None
     said = next((text for text in (document.get("blocked_reason"), notes, document.get("summary"))
                  if isinstance(text, str) and text.strip()), "")
-    text, cut = _mask(said, _REASON_LIMIT)
+    text, cut = _mask(said, _REASON_LIMIT, legacy=legacy)
     # One printable line: the same text is quoted in the author's report.
     text = "".join(c if c.isprintable() else " " for c in text)
-    return dict(status=status, label=LABELS[status], reason=(" ".join(text.split()) or "沒有說明") + ("…" if cut else ""))
+    return dict(status=status, label=LABELS[status], **(dict(masking="multiline") if for_report and not legacy else {}),
+                reason=(" ".join(text.split()) or "沒有說明") + ("…" if cut else ""))
 
 
 def reported(directory, run):

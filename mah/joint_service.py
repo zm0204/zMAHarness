@@ -826,7 +826,8 @@ def _measured_summary(manager, record, run, sealed, summary, *, shown=None):
             metrics[key] = capture.get(key)
     # Both evidence files were rehashed by verify_candidate. The summary author cannot set or drop this label.
     result = json.loads(dw._read(sealed.path / "worker", "evidence/result.json", 8 * 1024 * 1024, check_streams=True))
-    reported = report_of(result)
+    reported = report_of(result, for_report=True,
+                         legacy=bool(shown) and "masking" not in shown.get("worker_report", {}))
     if shown:
         if "import_file_matches" in shown:
             observed["import_file_matches"] = shown["import_file_matches"]

@@ -151,12 +151,129 @@ class FailureSummary:
         report["output_truncated"] |= self.cut or len(raw) > available
 
 
-def read_tail(stream, *, staging=None, failures=None):
+_ASSIGN = re.compile(rf"{discussion._FIELD}|{discussion._OPTION}(?=\s|$)", re.I)
+_PAIRS = {"(": ")", "[": "]", "{": "}"}
+_MAX_CONTINUATION = 64
+
+
+class _Continuation:
+    """Track a single sensitive value, without retaining its contents."""
+
+    def __init__(self):
+        self.left = 0
+        self.stack = []
+        self.quote = ""
+
+    def _scan(self, text):
+        i = 0
+        while i < len(text):
+            c = text[i]
+            if self.quote:
+                if text.startswith(self.quote, i):
+                    i += len(self.quote)
+                    self.quote = ""
+                    if not self.stack:
+                        return False
+                    continue
+                if c == "\\":
+                    i += 1
+            elif c in "'\"":
+                self.quote = c * 3 if text.startswith(c * 3, i) else c
+                i += len(self.quote)
+                continue
+            elif c in _PAIRS:
+                if len(self.stack) == LIMIT:
+                    self.mode = "unknown"
+                    return True
+                self.stack.append(_PAIRS[c])
+            elif self.stack and c == self.stack[-1]:
+                self.stack.pop()
+                if not self.stack:
+                    return False
+            i += 1
+        return True
+
+    def _start(self, value):
+        if re.match(r"""(?i)[rubf]{1,2}["']""", value):
+            value = value.lstrip("rubfRUBF")
+        if not value or value.startswith(("#", "|", ">")):
+            self.mode = "pending"
+        elif value[0] in "([{'\"":
+            self.mode = "structured"
+            self.stack.clear()
+            self.quote = ""
+            if not self._scan(value):
+                self.left = 0
+        elif value.endswith("\\"):
+            self.mode = "slash"
+        elif value[-1] in _PAIRS:
+            self._start(value[-1])
+        else:
+            self.mode = "indent"
+
+    def feed(self, line, inspected):
+        # A diff sign takes the place of the context column. Preserve actual
+        # indentation, which the whitespace-folded inspection form has lost.
+        text = normalize("NFKC", line).rstrip()
+        marked = text.startswith(("+", "-")) and not text.startswith("--")
+        body = text[1:] if marked else text
+        value = body.lstrip()
+        indent = len(body) - len(value)
+        if self.left:
+            if not value:
+                self.left = 0
+                return False
+            self.left -= 1
+            if self.mode == "structured":
+                if not self._scan(value):
+                    self.left = 0
+                return True
+            if self.mode == "unknown":
+                return True
+            if self.mode == "slash":
+                if not value.endswith("\\"):
+                    self.left = 0
+                return True
+            if self.mode == "pending":
+                if not value.startswith("#"):
+                    self._start(value)
+                    if self.mode == "indent" and indent <= self.indent and self.bare:
+                        self.mode = "unindented"
+                return True
+            if self.mode == "unindented" and not re.match(
+                    r"(?:[\w.]+:\s|(?:FAIL|FAILED|ERROR|Traceback|Ran)\b)", value):
+                return True
+            if indent > self.indent or (marked and self.marked and indent == self.indent):
+                return True
+            self.left = 0
+
+        for form in (text, inspected):
+            match = _ASSIGN.search(form)
+            if match:
+                self.left = _MAX_CONTINUATION
+                self.indent, self.marked = indent, marked
+                rest = form[match.end():].strip()
+                self._start(rest)
+                # A later field can open a block after a complete inline value.
+                if self.mode == "indent" or not self.left:
+                    last = max(_ASSIGN.finditer(form, match.end()), key=lambda m: m.end(), default=None)
+                    if last:
+                        self.left = _MAX_CONTINUATION
+                        match, rest = last, form[last.end():].strip()
+                        self._start(rest)
+                # A bare YAML key may be followed by a flush-left scalar.
+                self.bare = not rest and match[0].endswith(":")
+                return True
+        return False
+
+
+def read_tail(stream, *, staging=None, failures=None, legacy=False):
     """Read bounded line fragments; retain masking state even past eviction."""
     decoder = getincrementaldecoder("utf-8")("surrogateescape")
     redact_paths = _paths(staging, Path.home()) if staging is not None else None
     tail = bytearray()
     terminal = _Terminal()
+    continuation = None if legacy else _Continuation()
     previous = context = ""
     pending = after_name = has_content = False
     in_key = mask = redacted = sanitized = truncated = False
@@ -210,6 +327,8 @@ def read_tail(stream, *, staging=None, failures=None):
             continue
         mask |= terminal.ambiguous
         terminal.ambiguous = False
+        if continuation:
+            mask |= continuation.feed(line, inspected)
         if has_content:
             mask |= pending
             forms = (line, inspected)

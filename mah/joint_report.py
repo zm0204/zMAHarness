@@ -257,7 +257,8 @@ def _team_participants(subject, summary):
                 _fields(row, "run_id", "round", "changed", *_METRICS, optional=("dev_tests", "worker_report", "model_info", "statement"))
                 if "statement" in row:
                     statement = row["statement"]
-                    _fields(statement, "risk", "questions")
+                    _fields(statement, "risk", "questions", optional=("masking",))
+                    _require(statement.get("masking", "multiline") == "multiline", "Worker 自述遮蔽版本無效")
                     _require((statement["risk"] == "" or _text(statement["risk"]))
                              and _strings(statement["questions"]), "Worker 自述無效")
                 if "model_info" in row:
@@ -364,7 +365,8 @@ def _check_matches(matches, paths=None):
 
 def _worker_report(row, path):
     """A non-completed Worker's own statement. It is displayed, and never decides adoption."""
-    _fields(row, "status", "label", "reason")
+    _fields(row, "status", "label", "reason", optional=("masking",))
+    _require(row.get("masking", "multiline") == "multiline", "Worker 說明遮蔽版本無效")
     _require(row["status"] in tuple(_REPORTED) and row["label"] == _REPORTED[row["status"]] and _text(row["reason"]),
              f"{path} 預期 Worker 的完成狀態與原因")
 
