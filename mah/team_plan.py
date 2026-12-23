@@ -178,6 +178,41 @@ def _card_text(team):
     return [team["task"], *(t["test_id"] for w in team["workers"] for t in w.get("dev_tests", ()))]
 
 
+def _matching_lines(raw):
+    """Keep original line numbers, ignoring whitespace and bracket-only lines."""
+    for number, line in enumerate(_plain(raw).splitlines(), 1):
+        line = line.strip()
+        if line and not re.fullmatch(r"[(){}\[\]\s]+", line):
+            yield number, line
+
+
+def _overlap_warnings(private, visible):
+    # Index triples once. Repeated identical lines must not cause a quadratic scan.
+    index = {}
+    for name, raw in private.items():
+        lines = list(_matching_lines(raw))
+        for i in range(len(lines) - 2):
+            key = tuple(text for _, text in lines[i:i+3])
+            index.setdefault(key, {}).setdefault(name, (lines[i][0], lines[i+2][0]))
+    for path, raw in visible.items():
+        lines = list(_matching_lines(raw))
+        seen, reported = set(), set()
+        for i in range(len(lines) - 2):
+            key = tuple(text for _, text in lines[i:i+3])
+            if key in seen:
+                continue
+            for name, (start, end) in index.get(key, {}).items():
+                if name in reported:
+                    continue
+                reported.add(name)
+                yield (f"可見檔案 {path} 第 {lines[i][0]}–{lines[i+2][0]} 行與獨立驗收檔 {name} "
+                       f"第 {start}–{end} 行相同。請在核准前確認是否可讓 Worker 看到。")
+            if key in index:
+                seen.add(key)
+            if len(reported) == len(private):
+                break
+
+
 def check_private(team, repo):
     """Report conflicts with the proposal, before the author can approve it."""
     if not team.get("acceptance_only"):
@@ -193,10 +228,11 @@ def check_private(team, repo):
     certain = [passage for passage, sure in found.items() if sure]
     if certain:
         raise LedgerError(2, f"任務原文或自測代號含只有獨立驗收檔才有的{_quote(certain)}，請移除後再出卡")
+    warnings = list(_overlap_warnings(private, visible))
     if found:
-        return {"warnings": [f"任務原文含獨立驗收檔引號內的文字{_quote(found)}。兩位 Worker 都會看到，"
-                             "請作者確認這是規格用詞，不是驗收答案。"]}
-    return {}
+        warnings.append(f"任務原文含獨立驗收檔引號內的文字{_quote(found)}。兩位 Worker 都會看到，"
+                        "請作者確認這是規格用詞，不是驗收答案。")
+    return {"warnings": warnings} if warnings else {}
 
 
 def _accepted(rounds):

@@ -53,7 +53,7 @@ def _team_commands(groups):
     prepare.add_argument("--controller-file", action="append", required=True, help="主控負責修改的既有檔案，可重複")
     prepare.add_argument("--shared-file", action="append", default=[], help="共用唯讀檔案，可重複")
     prepare.add_argument("--acceptance-only-file", action="append", default=[],
-                         help="只供主控與整合驗收讀取的既有檔案，Worker 看不到，不得兼作自測，可重複。"
+                         help="只供主控與整合驗收讀取的既有檔案，Worker 看不到，不得兼作自測，可重複。可見檔案連續三行相同會提示行號。"
                               "可以提到可見檔案和規格用詞，獨有的內容不能寫進任務、指示、發言或匯入資料")
     prepare.add_argument("--workers-file", type=Path, required=True,
                          help="兩筆 Worker JSON，各含 participant、write_scope，可指定 depends、max_rounds、"

@@ -327,3 +327,4 @@ python -B -m mah team status --task-id sample --controller-id lead
 整合前一併看 `next_step` 旁的 `message`。自述的風險與未解問題按各輪合計，不會自動成為正式異議或阻擋整合。
 期限請看 `*_local` 或報告中的本地時間與 UTC 時差。新報告沿用出報告電腦的時區，舊報告保留原文。
 `mah audit <Worker Run>` 的 `integration` 列出整合 Run、獨立驗收與作者決定。來源 `applied` 表示範圍內的檔案與 Git 狀態符合本次寫回。
+出卡請核對 `warnings`。可見檔與驗收專用檔連續三行相同時，提示兩邊的原始行號，略過空行與純括號行。請先確認是否能讓 Worker 看到，勿把驗收內容轉貼給 Worker。

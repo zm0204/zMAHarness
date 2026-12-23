@@ -408,3 +408,4 @@
 !/tests/v2/test_audit_integration.py
 !/tests/v2/test_cleanup_preview.py
 !/tests/v2/test_deferred_tests.py
+!/tests/v2/test_visible_overlap.py
