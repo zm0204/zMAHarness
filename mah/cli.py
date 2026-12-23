@@ -71,7 +71,7 @@ def _team_commands(groups):
     dispatch.add_argument("--posts-file", type=Path, help="離線替身的 posts 欄位原文")
     retry = action("cleanup-containers", "只重試移除這一輪已登記的自測容器")
     retry.add_argument("--run-id", required=True, help="待清容器的 Worker Run 代號")
-    accept = action("accept-worker", "收件並核對範圍與封存，列出自測秒數，輸出會遮蔽分行敏感值，顯示 CLI 回報模型與差異提醒。任務忙碌時最多等 30 秒")
+    accept = action("accept-worker", "收件並核對範圍與封存，列出自測秒數，輸出會遮蔽分行敏感值，僅失敗時整理摘要，顯示 CLI 回報模型與差異提醒。任務忙碌時最多等 30 秒")
     accept.add_argument("--run-id", required=True, help="dispatch 回傳的 Run 代號")
     accept.add_argument("--close-reason", help="已查看不合格留言，記錄結案理由，不代為發布")
     post = action("post", "發布主控訊息或技術裁決")

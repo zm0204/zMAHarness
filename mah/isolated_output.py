@@ -96,9 +96,8 @@ def _paths(staging, home):
 
 
 class FailureSummary:
-    """Display only. Consume already masked lines before the byte tail evicts them."""
-    _unit = re.compile(r"(?:FAIL|ERROR): (.+ \(.+\).*)")
-    _pytest = re.compile(r"(?:FAILED|ERROR) (.+?::.+?) - (.+)")
+    """Parse a bounded sample of short, already masked lines only on failure."""
+    MAX_LINE = 1024
     _divider = re.compile(r"(?:={5,}|-{5,})")
 
     def __init__(self):
@@ -124,13 +123,16 @@ class FailureSummary:
         line = line.strip()
         if self.cut or not line:
             return
-        unit = self._unit.fullmatch(line)
-        if unit:
+        kind, _, body = line.partition(" ")
+        name, _, message = body.partition(" - ")
+        node, _, test = name.partition("::")
+        opening = body.find(" (")
+        if kind in ("FAIL:", "ERROR:") and opening > 0 and body.find(")", opening + 3) >= 0:
             self._finish()
-            self.name = unit[1]
-        elif match := self._pytest.fullmatch(line):
+            self.name = body
+        elif kind in ("FAILED", "ERROR") and node and test and message:
             self._finish()
-            self.name, self.last = match.groups()
+            self.name, self.last = name, message
             self._finish()
         elif self.name:
             if self._divider.fullmatch(line) or re.match(r"Ran \d+ tests? in ", line):
@@ -139,7 +141,11 @@ class FailureSummary:
             else:
                 self.last = line
 
-    def prepend(self, report):
+    def prepend(self, report, sample):
+        for raw in sample.splitlines():
+            self.feed(raw.decode())
+            if self.cut:
+                break
         self._finish()
         if not self.rows:
             return
@@ -278,7 +284,7 @@ def read_tail(stream, *, staging=None, failures=None, legacy=False):
     pending = after_name = has_content = False
     in_key = mask = redacted = sanitized = truncated = False
     complete = True
-    size = 0
+    size = line_size = 0
     while True:
         raw = stream.readline(LIMIT)
         if not raw and complete:
@@ -286,6 +292,7 @@ def read_tail(stream, *, staging=None, failures=None, legacy=False):
         newline = raw.endswith(b"\n")
         complete = newline or not raw
         size += len(raw)
+        line_size += len(raw)
         truncated |= size > LIMIT
         decoded = decoder.decode(raw.removesuffix(b"\n"), final=complete)
         text = terminal.strip(decoded)
@@ -338,9 +345,12 @@ def read_tail(stream, *, staging=None, failures=None, legacy=False):
         if mask:
             redacted = True
             line = "[REDACTED]"
-        if failures is not None:
-            failures.feed(line)
-        tail.extend(line.encode())
+        encoded = line.encode()
+        if failures is not None and line_size <= FailureSummary.MAX_LINE and len(failures) + len(encoded) < 4 * LIMIT:
+            failures.extend(encoded)
+            failures.append(10)
+        line_size = 0
+        tail.extend(encoded)
         if newline:
             tail.append(10)
         if len(tail) > LIMIT:

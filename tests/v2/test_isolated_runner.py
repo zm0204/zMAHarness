@@ -474,6 +474,30 @@ class IsolatedRunnerTests(unittest.TestCase):
         self.assertIn("demo.py::Test::test_item[2] — AssertionError: mismatch", summary)
         self.assertIn("demo.py::test_read — OSError: missing", summary)
 
+    def test_long_failure_lines_do_not_delay_or_change_verdict(self):
+        for code, status in ((0, "passed"), (10, "failed")):
+            with self.subTest(code=code):
+                self.reset_engine()
+                self.engine.faults["test"] = code
+                self.engine.stdout = (b"FAILED " + b"::a" * 10000 + b"\n") * 2
+                runner = self.runner()
+                start = monotonic()
+                result = runner.run("unit")
+                self.assertEqual(result["status"], status)
+                self.assertLess(monotonic() - start, 1)
+                self.assertNotIn("output_summary_chars", result)
+
+    def test_summary_is_optional_and_only_parsed_after_failure(self):
+        for code, status in ((0, "passed"), (10, "failed")):
+            self.reset_engine()
+            self.engine.faults["test"] = code
+            self.engine.stdout = b"FAILED a::b - message\n"
+            with patch.object(isolated_output.FailureSummary, "feed", side_effect=ValueError) as feed:
+                result = self.runner().run("unit")
+            self.assertEqual(feed.called, code == 10)
+            self.assertEqual(result["status"], status)
+            self.assertEqual(result["output_tail"], self.engine.stdout.decode())
+
     def test_printed_failures_cannot_change_success(self):
         self.engine.stdout = b"FAILED tests.py::test_fake - AssertionError: fake\n"
         result = self.runner().run("unit")
