@@ -231,7 +231,9 @@ def _team_participants(subject, summary):
              and re.fullmatch("[0-9a-f]{40}(?:[0-9a-f]{24})?", subject["source_head"]),
              "無效的團隊任務或共同基準")
     _fields(subject["workers"], *_WORKERS)
-    _fields(summary, "controller", "workers", "discussion", optional=("line_counts",))
+    _fields(summary, "controller", "workers", "discussion", optional=("line_counts", "duration_basis"))
+    if "duration_basis" in summary:
+        _require(summary["duration_basis"] == "launch_to_delivery", "團隊計時依據無效")
     _fields(summary["workers"], *_WORKERS)
     runs = {subject["controller_run_id"]}
     assigned = set()
@@ -508,8 +510,10 @@ def _check_acceptance(evidence, plan, subject, gate, when):
     return issues
 
 
-def _usage(row):
+def _usage(row, *, compact=False):
     def value(key, unit):
+        if compact and key == "cost_usd" and row[key] is not None:
+            return format(row[key], ".6f").rstrip("0").rstrip(".") + " " + unit
         return "未知" if row[key] is None else f"{row[key]} {unit}"
 
     return (f"時間 {value('duration_seconds', '秒')}　用量 {value('total_tokens', 'tokens')}　"
@@ -567,6 +571,7 @@ def _render_team(r):
     lines.extend(["", "【共同基準與整合結果】", "來源提交 " + s["source_head"],
                   "基準清單 " + s["base_manifest_sha256"], "候選收據 " + s["candidate_sha256"],
                   "整合修補檔 " + s["candidate_patch_sha256"]])
+    compact = "duration_basis" in summary
     workers = summary["workers"]
     isolated = any("dev_tests" in row for worker in workers.values() for row in worker["rounds"])
     source = "主控自述（不算驗收）" if isolated else "開發自測（不列入驗收）"
@@ -590,7 +595,7 @@ def _render_team(r):
                       source + "　" + ("、".join(tests) or "無紀錄")])
         for row in part.get("rounds", ()):
             change = "有改檔" if row["changed"] else "未改檔（確認輪）"
-            lines.append(f"  第 {row['round']} 輪　{change}　{_usage(row)}")
+            lines.append(f"  第 {row['round']} 輪　{change}　{_usage(row, compact=compact)}")
             if "model_info" in row:
                 lines.append("    " + row["model_info"]["message"])
             if "worker_report" in row:
@@ -607,7 +612,8 @@ def _render_team(r):
                     note = "（測試檔由這位 Worker 修改）" if test["path"] in part["write_scope"] else ""
                     reason = "　" + test["reason"] if test["reason"] else ""
                     lines.append(f"    • {test['test_id']}　{test['path']}{note}　{_DEV_RESULTS[test['status']]}{reason}")
-    lines.extend(["", "每輪用時從啟動算到該輪結束，包含等待收件與檢查的時間。"])
+    lines.extend(["", "每輪用時從啟動到交付檢查完成，不含主控收件和自測。" if compact else
+                  "每輪用時從啟動算到該輪結束，包含等待收件與檢查的時間。"])
     if len({w["adapter"] for w in workers.values()}) == 1:
         lines.append("兩位 Worker 使用同一家服務，額度可能共用。")
     lines.extend(["", "【討論摘要】"])

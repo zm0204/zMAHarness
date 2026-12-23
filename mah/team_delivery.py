@@ -344,10 +344,12 @@ def _discussion(db, journal, state, *, publishing=False):
     return audit, head
 
 
-def _build(db, journal, state, reported_at, *, publishing=False, self_tests=None, legacy_report=False, details=True):
+def _build(db, journal, state, reported_at, *, publishing=False, self_tests=None, legacy_report=False, details=True, measured=True):
     audit, head = _discussion(db, journal, state, publishing=publishing)
     rounds = _rounds(db, journal, state.parent, head, legacy_report=legacy_report)
     summary = joint_report.team_summary(state.parent["team"], rounds, audit, self_tests=self_tests)
+    if measured:
+        summary["duration_basis"] = "launch_to_delivery"
     if details:
         summary["line_counts"] = {item["path"]: [item["added_lines"], item["deleted_lines"]]
                                   for item in state.receipt["changes"]}
@@ -375,13 +377,13 @@ def _rebuild(db, journal, state, document):
     # nor costs can be supplied by the report author.
     self_tests = {role: part["self_tests"] for role, part in summary["workers"].items()}
     self_tests["controller"] = summary["controller"]["self_tests"]
-    details = "line_counts" in summary
-    rebuilt = _build(db, journal, state, r["reported_at"], self_tests=self_tests, details=details)
+    display = dict(details="line_counts" in summary, measured="duration_basis" in summary)
+    rebuilt = _build(db, journal, state, r["reported_at"], self_tests=self_tests, **display)
     if rebuilt["receipt"]["summary"]["workers"] != summary["workers"]:
         # Old output-based labels are valid only for the exact journal pin.
         pin = _latest_joint_report(db, state.view["run_id"])
         _require(pin and pin["report_sha256"] == document["report_sha256"], _LATEST, 10)
-        rebuilt = _build(db, journal, state, r["reported_at"], self_tests=self_tests, legacy_report=True, details=details)
+        rebuilt = _build(db, journal, state, r["reported_at"], self_tests=self_tests, legacy_report=True, **display)
     if "requirements" not in summary["discussion"] and "requirements" in rebuilt["receipt"]["summary"]["discussion"]:
         pin = _latest_joint_report(db, state.view["run_id"])
         _require(pin and pin["report_sha256"] == document["report_sha256"], _LATEST, 10)

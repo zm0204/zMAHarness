@@ -16,7 +16,7 @@ from .worker_result import failure, failure_text, model_view, reported, usage, u
 
 CAPTURE_LABELS = dict(boundary_attempts="越界嘗試", permission_denials="權限拒絕", tool_errors="工具錯誤")
 INTEGRITY_LABELS = dict(archive="封存", source="來源", result="唯讀結果")
-INTEGRITY_STATUS = dict(consistent="一致", corrupt="損毀", unchanged="未變", changed="已變動",
+INTEGRITY_STATUS = dict(consistent="一致", corrupt="損毀", unchanged="未變", changed="已變動", applied="變動來自本次寫回",
                         skipped="因封存損毀略過", mismatch="不一致", missing="證據缺失",
                         pending="尚無結果證據", unrecorded="結果雜湊尚未入帳", unreadable="無法讀取")
 
@@ -167,6 +167,42 @@ def _capture_counts(directory):
     return counts if any(value is not None for value in counts.values()) else None
 
 
+def _team_writeback(db, joint):
+    from .safe_apply import _status
+    if not joint or joint.get("version") != 2:
+        return None
+    rows = db.execute("""SELECT r.run_id, d.receipt_sha256, c.content_json FROM runs r
+                         JOIN grants g USING(grant_id) JOIN cards c USING(card_id)
+                         JOIN deliveries d USING(run_id) WHERE g.approval_evidence=?""",
+                      ("derived:" + joint["joint_grant_id"],))
+    for rid, sha, card in rows:
+        task = json.loads(card)["delivery_scope"]["joint_task"]
+        if (task["kind"] == "integration" and task["joint_card_sha256"] == joint["joint_card_sha256"]
+                and (_status(db, rid) or {}).get("phase") == "applied"):
+            return rid, sha
+
+
+def _matches_writeback(root, writeback):
+    rid, sha = writeback
+    sealed = SealedDelivery(rid, root / rid / "delivery" / rid, sha)
+    try:
+        receipt = verify_delivery(sealed)
+        snapshot = json.loads(dw._read(sealed.path, "snapshot.receipt.json", 32 * 1024 * 1024, check_streams=True))
+        source = json.loads(dw._read(sealed.path, "source.manifest.json", 32 * 1024 * 1024, check_streams=True))
+        repo = Path(snapshot["repo_path"])
+        if dw._identity(dw._directory(repo)) != snapshot["repo_identity"]:
+            return False
+        actual, blobs, modes = dw._source(repo, snapshot["read_scope"], snapshot["write_scope"],
+                                          dw._limits(snapshot["limits"]), source["excluded"])
+        for path, raw in blobs.items():
+            source["files"][path]["worktree"] = dw._entry(raw) | {"mode": modes[path]}
+        return (actual == source and modes == receipt["candidate_modes"]
+                and dw._digest({"files": {p: dw._entry(b) for p, b in blobs.items()}})
+                == receipt["candidate_manifest_sha256"])
+    except (LedgerError, OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def audit_run(database, run_id):
     if not database.is_file():
         raise LedgerError(2, "找不到帳本")
@@ -201,6 +237,7 @@ def audit_run(database, run_id):
         events = _events(db, delivery["delivery_id"]) if delivery else []
         from .task_archive import for_run
         archived = for_run(db, run_id)
+        writeback = None if archived else _team_writeback(db, joint_task)
 
     directory = database.parent.resolve() / "runs" / run_id
     integrity = dict(archive=None, source=None, result=None)
@@ -220,10 +257,14 @@ def audit_run(database, run_id):
         integrity["source"] = _confirmation_source(directory, scope)
     elif run["template"] in READ_ONLY_TEMPLATES:
         integrity["result"] = _result_integrity(directory, run)
+    if writeback and integrity["source"] in ("changed", "unchanged"):
+        integrity["source"] = "applied" if _matches_writeback(directory.parent, writeback) else "changed"
     from .import_context import display
     report = dict(run=run, card=dict(card) if card else None, grant=dict(grant) if grant else None, delivery=delivery,
                   timeline=_timeline(card, grant, run_events, events), integrity=integrity,
                   capture_counts=_capture_counts(directory))
+    if writeback and integrity["source"] == "changed":
+        report["source_note"] = "專案另有變動或無法核對本次寫回成果。"
     optional = dict(worker_report=reported(directory, observed), failure=failure(directory, observed),
                     model_info=model_view(directory, observed), usage=usage(directory, observed))
     return report | {key: value for key, value in optional.items() if value is not None} | display(
@@ -261,6 +302,8 @@ def format_audit(report):
     checks = [f"{INTEGRITY_LABELS[key]}{INTEGRITY_STATUS[value]}" for key, value in report["integrity"].items()
               if value is not None]
     lines.append("本次即時檢查：" + ("，".join(checks) if checks else "尚無可檢查的封存或唯讀結果"))
+    if report["integrity"]["source"] == "changed" and report.get("source_note"):
+        lines.append(report["source_note"])
     if report["capture_counts"]:
         lines.append("Worker 擷取紀錄：" + "，".join(f"{CAPTURE_LABELS[key]} {value} 次"
                      for key, value in report["capture_counts"].items() if value is not None))

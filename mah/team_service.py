@@ -346,16 +346,15 @@ def _stopped(manager, db, parent, controller_id, state, rows):
 def _approved_status(proposal, state, runs, discussion):
     proposal.pop("card_text")
     proposal["show_card"] = "mah card show " + proposal["card_id"]
-    flagged = [run for run, posts in discussion["processed"].items() if posts.get("review_statement")]
+    processed = discussion["processed"]
+    latest = {row["participant"]: row for row in runs if row["kind"] == "round" and row["run_id"] in processed}
+    flagged = [row["run_id"] for row in latest.values() if processed[row["run_id"]].get("review_statement")]
     if state["stage"] == "stopped":
         return proposal | state | dict(runs=runs, discussion=discussion)
     if discussion["unprocessed"]:
         proposal["review_reminder"] = "請先收件並查看 Worker 自述的風險和未解問題。"
     if flagged:
         proposal["review_reminder"] = "繼續前請先看 Worker 自述的風險或未解問題，核對收件結果。" + "、".join(flagged)
-    # Every labelled round stays visible in runs. Only remind about each Worker's latest finished one.
-    latest = {row["participant"]: row for row in runs if row["kind"] == "round"
-              and row["state"] in ("COLLECTING", "DELIVERED", "SUCCEEDED", "FAILED")}
     labelled = [f"{row['participant']} 第 {row['round']} 輪，{row['worker_report']['label']}"
                 for row in latest.values() if "worker_report" in row]
     if labelled:
@@ -963,7 +962,7 @@ def accept_worker(manager, task_id, controller_id, *, run_id, close_reason=None,
         if no_change:
             prior = next((p for p in joint["inputs"] if p["participant"] == role), None)
             with _snapshot(manager.database) as db:
-                previous = team_dev_tests.results(db, spec, prior, complete=True)
+                previous = team_dev_tests.results(db, spec, prior, complete=True, timed=True)
             response.update(dev_tests=previous,
                             notice="本輪未改檔，沿用上次隔離自測結果（如有），不算驗收。")
             return response | progress(manager, task_id, controller_id)
