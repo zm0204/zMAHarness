@@ -126,7 +126,23 @@ def _joint_card_text(card, scope, target, limits, analysis):
     ])
 
 
-def delegate_card_text(card):
+def delegate_card_text(card, *, database=None):
+    return delegate_card_view(card, database)["card_text"]
+
+
+def delegate_card_view(card, database):
+    text = _card_body(card)
+    joint = card["delivery_scope"].get("joint_task", {})
+    references = {}
+    if "imports" in joint:
+        from .import_context import display, summary
+        references = (display(database, joint, full=True) if database is not None
+                      else dict(reference_text=summary(joint["imports"])))
+        text += "\n\n" + references["reference_text"]
+    return dict(card_text=text, **references)
+
+
+def _card_body(card):
     scope = card["delivery_scope"]
     limits = "、".join(f"{scope['limits'][key]:,} {label}" for key, label in LIMITS.items())
     modules = "、".join(module["name"] for module in scope["policy"]["modules"])

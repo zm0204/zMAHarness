@@ -213,9 +213,10 @@ def audit_run(database, run_id):
         integrity["source"] = _confirmation_source(directory, scope)
     elif run["template"] in READ_ONLY_TEMPLATES:
         integrity["result"] = _result_integrity(directory, run)
+    from .import_context import display
     return dict(run=run, card=dict(card) if card else None, grant=dict(grant) if grant else None, delivery=delivery,
                 timeline=_timeline(card, grant, run_events, events), integrity=integrity,
-                capture_counts=_capture_counts(directory))
+                capture_counts=_capture_counts(directory)) | display(database, joint_task or {})
 
 
 def format_audit(report):
@@ -235,6 +236,8 @@ def format_audit(report):
     if report["capture_counts"]:
         lines.append("Worker 擷取紀錄：" + "，".join(f"{CAPTURE_LABELS[key]} {value} 次"
                      for key, value in report["capture_counts"].items() if value is not None))
+    if "reference_text" in report:
+        lines.append(report["reference_text"])
     lines.append("時間軸")
     lines.extend(f"{row['ts']}  {row['actor']}  {row['message']}" for row in report["timeline"])
     return "\n".join(lines)

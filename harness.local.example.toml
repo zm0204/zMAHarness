@@ -26,7 +26,7 @@ suggested_controller = "Codex Sol High"
 
 [limits]
 max_dispatches_per_grant = 5
-max_concurrency = 1
+max_concurrency = 1 # 一般派工固定為 1，團隊能否同時執行依核准的團隊卡決定
 max_effort = "high"
 max_task_bytes = 32768
 max_result_summary_chars = 2000

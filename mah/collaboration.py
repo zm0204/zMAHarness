@@ -666,7 +666,7 @@ def _check_worker_profile(adapter, scope):
 
 def propose_joint_task(manager, pair, *, task, model="offline-double", effort="low",
                        timeout_seconds=60, ttl_minutes=60, card_id=None, adapter="fake",
-                       acceptance_plan=(), integration_plan=None, cli_version=None):
+                       acceptance_plan=(), integration_plan=None, cli_version=None, imports=None):
     """Persist a joint task proposal in GrantLedger. Does not approve or dispatch anything."""
     profile = {"profile": _JOINT_PROFILE if adapter == "fake" else _CLAUDE_PROFILE}
     if cli_version is not None:
@@ -728,6 +728,8 @@ def propose_joint_task(manager, pair, *, task, model="offline-double", effort="l
             },
         },
     }
+    if imports:
+        delivery_scope["joint_task"]["imports"] = imports
     if integration_plan is not None:
         _require(isinstance(integration_plan, (list, tuple)) and integration_plan
                  and all(isinstance(item, dict) for item in integration_plan),
@@ -1385,6 +1387,10 @@ def dispatch_joint_worker(manager, storage, *, grant_id, task, edits=None, scena
     _require(sha256(task).hexdigest() == record.task_sha256,
              "Task SHA-256 differs from the approved scope", code=10)
 
+    from .import_context import worker_task
+    joint = json.loads(grant["dispatch_scope_json"])["delivery_scope"]["joint_task"]
+    expanded = worker_task(manager.database, joint, task)
+    check_write_task(expanded, _MAX_TASK_BYTES)
     _, pair = open_joint_pair(manager, storage, grant_id=grant_id)
     dw.check_snapshot(pair.worker)
 
@@ -1440,6 +1446,7 @@ def dispatch_joint_worker(manager, storage, *, grant_id, task, edits=None, scena
         "baseline": pair.baseline,
         "timeout_s": record.timeout_seconds,
         "synthetic": True,
+        **({"prompt_sha256": dw._hash(expanded)} if expanded != task else {}),
     })
     invocation_hash = dw._hash(invocation)
     try:
@@ -1455,7 +1462,7 @@ def dispatch_joint_worker(manager, storage, *, grant_id, task, edits=None, scena
         manager, run_id=pair.worker.run_id, workspace=pair.worker.workspace,
         task_sha256=record.task_sha256, timeout_seconds=record.timeout_seconds,
         invocation_hash=invocation_hash, edits=edit_map, scenario=scenario,
-        summary="Offline joint test double completed",
+        summary="Offline joint test double completed", reference_task=expanded if expanded != task else None,
     )
 
     return inspect_joint_task(manager, storage, grant_id=grant_id)
@@ -1553,7 +1560,7 @@ def _run_contained_offline_process(manager, *, run_id, workspace, worker_input, 
 
 
 def _run_offline_writer(manager, *, run_id, workspace, task_sha256, timeout_seconds,
-                        invocation_hash, edits, scenario, summary, posts_raw=None):
+                        invocation_hash, edits, scenario, summary, posts_raw=None, reference_task=None):
     """Run the deterministic offline writer once for an already claimed Run and publish its evidence."""
     with closing(connect_read_only(manager.database)) as db:
         grant = db.execute("""SELECT dispatch_scope_json FROM runs JOIN grants USING(grant_id)
@@ -1579,6 +1586,8 @@ def _run_offline_writer(manager, *, run_id, workspace, task_sha256, timeout_seco
         "edits": edits,
         "result": result_template,
     }
+    if reference_task is not None:
+        payload["task"] = reference_task.decode()
     script = _OFFLINE_JOINT_WORKER
     if team_round:
         # A separate frame prevents even malformed fake posts from corrupting the result.

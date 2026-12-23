@@ -345,6 +345,8 @@
 !/mah/external_cli.py
 !/mah/external_paths.py
 !/mah/external_store.py
+!/mah/import_context.py
+!/tests/v2/test_import_context.py
 !/tests/v2/test_external_cli.py
 !/tests/v2/test_external_source.py
 !/tests/v2/test_external_import.py

@@ -44,6 +44,7 @@ def _team_commands(groups):
         return cmd
 
     prepare = action("prepare", "建立主控工作副本與團隊卡，不核准也不派工")
+    prepare.add_argument("--import-ref", action="append", help="作者核准的參考資料，不是指令。review_id:context_sha256，最多三份")
     prepare.add_argument("--repo", type=Path, required=True, help="目標 Git 專案根目錄")
     prepare.add_argument("--task-file", type=Path, required=True, help="UTF-8 任務原文，所有輪次共用")
     prepare.add_argument("--plan-file", type=Path, required=True, help="整合驗收計畫 JSON 陣列，每項含 test_id、argv，可附 cwd_relative")
@@ -126,6 +127,7 @@ def parser():
     joint = groups.add_parser("joint", help="主控與 Worker 共同開發（最後由使用者一次採納並套用）").add_subparsers(
         dest="action", required=True)
     joint_prepare = joint.add_parser("prepare", help="建立雙方工作副本與共同開發卡（不核准、不派工）")
+    joint_prepare.add_argument("--import-ref", action="append", help="作者核准的參考資料，不是指令。review_id:context_sha256，最多三份")
     joint_prepare.add_argument("--repo", type=Path, required=True, help="目標 Git 專案根目錄")
     joint_prepare.add_argument("--task-id", required=True, help="共同開發任務的唯一代號")
     joint_prepare.add_argument("--task-file", type=Path, required=True, help="UTF-8 任務原文檔案")
@@ -316,7 +318,11 @@ def read_card(path, config):
         validate_trigger_evidence(card.get("trigger_evidence"))
     if "delivery_scope" in card:
         try:
+            if "imports" in card["delivery_scope"].get("joint_task", {}):
+                raise LedgerError(2, "引用匯入紀錄請用 mah team prepare 或 mah joint prepare")
             delegate_card_text(card)
+        except LedgerError:
+            raise
         except (KeyError, TypeError, ValueError, AttributeError, IndexError) as exc:
             raise LedgerError(2, "委派實作卡片的交付範圍欄位格式錯誤") from exc
     return card
@@ -466,12 +472,12 @@ def prepare_delegate(args, config):
     print(card_text)
 
 
-def show_card(card):
+def show_card(card, database=None):
     content = json.loads(card["content_json"])
     if DELEGATE_TEMPLATE in content["allowed_templates"] and "delivery_scope" in content:
         if (content["trigger_ids"], content["prepare_mode"]) not in ((["T4"], "card"), (["T5"], "explicit")):
             raise LedgerError(2, "委派實作需要 T4 或 T5 派工與綁定範圍")
-        print(delegate_card_text(content))
+        print(delegate_card_text(content, database=database))
         return
     targets = "；".join(f"{target['adapter']} / {target['model']} / {target['effort_max']}"
                        for target in content["allowed_targets"])
@@ -550,7 +556,7 @@ def approve(ledger, args, mode):
     if args.via == "manual_cli":
         card = ledger.approval_candidate(args.card_id, args.sha, via=args.via)
         _require_terminal()
-        show_card(card)
+        show_card(card, ledger.database)
         details = json.loads(card["content_json"])
         prompt = "確認卡片與範圍" if "delivery_scope" in details else "確認卡片、範圍與完整雜湊"
         _confirm(prompt, "APPROVE", card["card_id"])
@@ -714,7 +720,7 @@ def team_command(manager, config, args):
                                      confirmation=args.confirm_controller_sha256)
     if args.action == "prepare":
         return service.prepare(manager, args.repo, **common, task=args.task_file.read_bytes(),
-                               workers=_team_json(args.workers_file),
+                               workers=_team_json(args.workers_file), import_refs=args.import_ref,
                                plan=_team_json(args.plan_file), controller_files=args.controller_file,
                                shared=args.shared_file, ttl_minutes=args.ttl_minutes, config=config)
     if args.action == "status":
@@ -822,6 +828,7 @@ def _joint_action(manager, config, args):
         return js.prepare(manager, storage, args.repo, task_id=task_id, task=args.task_file.read_bytes(),
                           controller_files=args.controller_file, worker_files=args.worker_file,
                           shared=args.shared_file, acceptance_plan=plan, ttl_minutes=args.ttl_minutes,
+                          import_refs=args.import_ref,
                           worker_adapter=args.worker_adapter, worker_model=args.worker_model,
                           worker_effort=args.worker_effort, timeout_seconds=args.worker_timeout, config=config)
     if args.action == "status":
@@ -1079,9 +1086,11 @@ def main(argv=None):
             if card is None:
                 raise LedgerError(2, "找不到派工卡")
             if args.action == "show" and args.json:
-                output(dict(card))
+                from .import_context import display
+                joint = json.loads(card["content_json"]).get("delivery_scope", {}).get("joint_task", {})
+                output(dict(card) | display(ledger.database, joint, full=True))
             else:
-                show_card(card)
+                show_card(card, ledger.database)
         elif args.action == "approve":
             approve(ledger, args, config.values["approval"]["mode"])
         elif args.action == "approve-window":

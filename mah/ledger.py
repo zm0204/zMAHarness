@@ -271,6 +271,7 @@ def _integration_origin(db, scope, repo, now, *, run_id=None):
         if (joint["integrated"] is not True or grant["card_id"] != joint["joint_card_id"]
                 or joint["integrated_task_sha256"] != task_sha or grant["repo_root"] != repo
                 or (run_id and scope["snapshot"]["run_id"] != run_id)
+                or joint.get("imports") != original.get("imports")
                 or any(joint[k] != original[k] for k in ("task_id", "baseline", "shared"))
                 or any(joint[k]["write_scope"] != original[k]["write_scope"] for k in ("controller", "worker"))
                 or scope["write_scope"] != dict.fromkeys(writes, "modify")
@@ -526,11 +527,22 @@ class GrantLedger:
             (card_id, now, repo, task_key, dump(data["trigger_ids"]), data["prepare_mode"],
              content, content_hash, "APPROVED" if derived else "PROPOSED"),
         )
+        if joint and "imports" in joint and "joint_card_id" not in joint:
+            from .import_context import resolve
+            database = Path(db.execute("PRAGMA database_list").fetchone()[2])
+            resolve(database, joint["imports"], link=(card_id, content_hash), now=datetime.fromisoformat(now))
         return content_hash
 
     def get_card(self, card_id):
         with closing(connect(self.database)) as db:
             return db.execute("SELECT * FROM cards WHERE card_id = ?", (card_id,)).fetchone()
+
+    @staticmethod
+    def _end_imports(db, card_id, now):
+        card = db.execute("SELECT content_json, content_sha256 FROM cards WHERE card_id=?", (card_id,)).fetchone()
+        joint = json.loads(card[0]).get("delivery_scope", {}).get("joint_task", {})
+        if joint.get("imports"):
+            db.execute("INSERT OR IGNORE INTO schema_meta VALUES (?,?)", ("import.end." + card[1], now))
 
     def reject_card(self, card_id):
         with transaction(self.database) as db:
@@ -539,6 +551,7 @@ class GrantLedger:
                 (card_id,),
             ).rowcount:
                 raise LedgerError(2, "Card is not pending")
+            self._end_imports(db, card_id, timestamp(self.clock()))
 
     def _approval_card(self, db, card_id, content_sha256, via, *, window=False):
         allowed = ("windows_gui",) if window else ("manual_cli", "codex_prompt")
@@ -554,6 +567,11 @@ class GrantLedger:
             raise LedgerError(10, "Card hash does not match")
         content = json.loads(card["content_json"])
         joint = content.get("delivery_scope", {}).get("joint_task", {})
+        if joint and "imports" in joint:
+            from .import_context import resolve
+            if window:
+                raise LedgerError(10, "引用匯入紀錄的卡片請使用對話或互動終端核准")
+            resolve(self.database, joint["imports"])
         if _team_kind(content):
             from .team_plan import validate_team
             if window or _team_kind(content) != "team":
@@ -690,6 +708,8 @@ class GrantLedger:
                 (grant_id, now),
             ).rowcount:
                 raise LedgerError(12, "Grant is not active")
+            card_id = db.execute("SELECT card_id FROM grants WHERE grant_id=?", (grant_id,)).fetchone()[0]
+            self._end_imports(db, card_id, now)
             self._cancel_inactive_teams(db, now)
 
     def get_run(self, run_id):
@@ -713,6 +733,10 @@ class GrantLedger:
                 try:
                     scope = require_dispatch_scope(db, grant, adapter, workspace_path=workspace_path,
                                                    task_sha256=task_sha256, timeout_seconds=timeout_seconds)
+                    joint = (scope or {}).get("delivery_scope", {}).get("joint_task", {})
+                    if joint and "imports" in joint and not joint.get("integrated"):
+                        from .import_context import resolve
+                        resolve(self.database, joint["imports"])
                     if scope and _team_kind(scope):
                         from .team_plan import check_reservation
                         check_reservation(db, grant, now, run_id, workspace_kind, adapter, model, effort)

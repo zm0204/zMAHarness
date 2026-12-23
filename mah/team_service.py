@@ -15,10 +15,10 @@ from time import monotonic
 from uuid import uuid4
 
 from . import candidate_review, collaboration, delegate_workspace as dw, delivery_artifact, delivery_ledger
-from . import joint_report, joint_service, run_manager, safe_apply, shared_discussion, team_delivery
+from . import import_context, joint_report, joint_service, run_manager, safe_apply, shared_discussion, team_delivery
 from . import team_dev_tests, team_discussion, team_handoff, team_plan, team_posts, team_stage
 from .db import connect_read_only, transaction
-from .delegate_card import delegate_card_text
+from .delegate_card import delegate_card_view
 from .delegate_prepare import check_t5_cooldown, check_write_version, claude_write_adapter
 from .delivery_service import DeliveryService
 from .handoff_packet import identifier
@@ -181,7 +181,7 @@ def _prepare_workers(manager, repo, task, workers, config, existing):
 
 
 def prepare(manager, repo, *, task_id, controller_id, task, controller_files, shared, workers, plan,
-            ttl_minutes, config, lease=None):
+            ttl_minutes, config, lease=None, import_refs=None):
     with _writer(manager, task_id):
         ledger = manager.ledger
         _validate_controller(task_id, controller_id)
@@ -197,6 +197,7 @@ def prepare(manager, repo, *, task_id, controller_id, task, controller_files, sh
             except LedgerError as exc:
                 raise LedgerError(exc.code, f"plan[{i}] 須含 test_id 和 argv，可選 cwd_relative。{exc}") from exc
         joint_service.normalize_plan(plan)
+        imports = import_context.prepare(ledger, import_refs)
         specs, limit = _prepare_workers(manager, repo, task, workers, config, existing)
         if existing:
             card = existing["card"]
@@ -204,7 +205,7 @@ def prepare(manager, repo, *, task_id, controller_id, task, controller_files, sh
             requested = team_plan._team_card(card["card_id"], path_identity(repo), task_id, ttl_minutes,
                                              task, team["controller"] | dict(write_scope=controller_files),
                                              shared, specs, team["baseline"], plan, ledger.limits, limit,
-                                             legacy="parallel_rounds" not in team)
+                                             legacy="parallel_rounds" not in team, imports=imports)
             _require(dump(requested) == dump(card), "同一任務的提案內容不同，請核對原卡或改用新任務代號")
         else:
             paths = [*controller_files, *shared, *(p for w in specs for p in w["write_scope"])]
@@ -216,7 +217,8 @@ def prepare(manager, repo, *, task_id, controller_id, task, controller_files, sh
                 worktree_root=root / "work", runs_root=manager.root)
             team_plan.propose_team(ledger, controller=snapshot, task_id=task_id, task=task, workers=specs,
                                    integration_acceptance_plan=plan, shared=shared, ttl_minutes=ttl_minutes,
-                                   card_id=_card_id(task_id, controller_id), max_task_bytes=limit, manager=manager)
+                                   card_id=_card_id(task_id, controller_id), max_task_bytes=limit,
+                                   manager=manager, imports=imports)
             existing = _find(manager, task_id, controller_id)
         _discussion_init(ledger, task_id, existing["sha"], controller_id)
         proposal = _proposal(manager, existing)
@@ -233,7 +235,7 @@ def _proposal(manager, parent, *, integrated=False):
     elif not parent["grant_id"]:
         next_step = "請改用新任務代號重新提案"
     result = dict(task_id=card["task_key"], card_id=card["card_id"], card_sha256=parent["sha"],
-                  card_status=parent["card_status"], card_text=delegate_card_text(card), next_step=next_step)
+                  card_status=parent["card_status"], next_step=next_step, **delegate_card_view(card, manager.database))
     # A sealed integration no longer depends on a disposable development copy.
     if not integrated:
         result["controller_workspace"] = str(_controller_snapshot(manager, card).workspace)
@@ -329,9 +331,15 @@ def _guidance(manager, parent, controller_id, state, runs, discussion, *, db, no
     result = {}
     pending = team_dev_tests.progress(db, parent["team"], state)
     if pending and not state["stopped"] and not discussion["unprocessed"]:
+        message = "隔離自測尚未完成。若收件已中斷，請用原 Run 接續。"
+        if team_plan.parallel_rounds(parent["team"]):
+            for spec in parent["team"]["workers"]:
+                worker = state["workers"][spec["participant"]]
+                if worker["can_dispatch"]:
+                    message += "也可同時派工 " + _dispatch_step(flags, spec, worker)
         return dict(stage="developing", next="accept_worker",
                     next_step=f"mah team accept-worker{flags} --run-id {pending[0]}",
-                    message="隔離自測尚未完成。若收件已中斷，請用原 Run 接續。")
+                    message=message)
     if state["integration_run_id"]:
         result = _delivery_progress(manager, parent, state, discussion, flags, db=db, now=now)
     if not result:
@@ -560,6 +568,8 @@ def _run_fake(manager, child, task, edits, *, posts=None):
     _require(target["adapter"] == "fake" and dw._hash(task) == card["task_sha256"],
              "離線派工與衍生卡不符，請檢查任務")
     dw.check_snapshot(snapshot)
+    joint = scope["joint_task"]
+    expanded = import_context.worker_task(manager.database, joint, task)
     if child["run"] is None:
         manager.ledger.check_and_reserve(
             child["grant_id"], run_id, repo_root=snapshot.repo, template=DELEGATE_TEMPLATE, adapter="fake",
@@ -574,16 +584,18 @@ def _run_fake(manager, child, task, edits, *, posts=None):
                     template=DELEGATE_TEMPLATE, authorization_sha256=dw._digest(authorization),
                     snapshot_receipt_sha256=snapshot.receipt_sha256, timeout_s=card["timeout_seconds"],
                     synthetic=True)
-    joint = scope["joint_task"]
     if joint["kind"] == "integration":
         metadata.update(integration=True, review_receipt_sha256=joint["integrated_review_sha256"])
+    if expanded != task:
+        metadata["prompt_sha256"] = dw._hash(expanded)
     invocation = dw.canonical(metadata)
     manager.prepare(run_id, task)
     manager.claim_launch(run_id, invocation=invocation)
     collaboration._run_offline_writer(
         manager, run_id=run_id, workspace=snapshot.workspace, task_sha256=card["task_sha256"],
         timeout_seconds=card["timeout_seconds"], invocation_hash=dw._hash(invocation), edits=edits,
-        scenario="success", summary="Offline team " + joint["kind"], posts_raw=posts)
+        scenario="success", summary="Offline team " + joint["kind"], posts_raw=posts,
+        reference_task=expanded if expanded != task else None)
 
 
 def _collect(manager, run_id):
@@ -663,6 +675,8 @@ def _round_card(manager, parent, spec, state, number, instructions):
 def dispatch(manager, task_id, controller_id, *, worker, number, instructions, edits, config, posts=None, lease=None):
     with team_handoff.DispatchLock(manager, task_id, controller_id, lease) as lock:
         parent = _parent(manager, task_id, controller_id, lease=lease, action="dispatch")
+        if "imports" in parent["team"]:
+            import_context.resolve(manager.database, parent["team"]["imports"])
         manager.ledger.clear_inactive_teams()
         state = _state(manager, parent)["workers"][worker]
         spec = next(w for w in parent["team"]["workers"] if w["participant"] == worker)
@@ -922,6 +936,13 @@ def _existing_report(manager, grant_id, run_id, self_tests):
 
 def report(manager, task_id, controller_id, *, self_tests=None, lease=None):
     with _writer(manager, task_id):
+        if self_tests is None:
+            with _snapshot(manager.database) as db:
+                original = _find(manager, task_id, controller_id, lease=lease, db=db)
+                if original and original["team"].get("imports"):
+                    saved = import_context.archived(manager, db, task_id, 2, original["sha"])
+                    if saved:
+                        return saved
         parent = _parent(manager, task_id, controller_id, lease=lease, action="show-report")
         _check_self_tests(self_tests)
         grant_id = parent["grant_id"]
@@ -1127,7 +1148,8 @@ def _check_publication_budget(team, board):
             roles.append(worker["participant"])
         inputs = [dict(participant=p, round=1) for p in sorted(roles)]
         fixed = team_plan._round_bytes(team, worker, worker["max_rounds"], inputs, _round_instructions(""), b"")
-        budget = team["max_task_bytes"] - len(fixed) - 1024 - team_plan._feedback_reserve(worker)
+        budget = (team["max_task_bytes"] - len(fixed) - 1024 - team_plan._feedback_reserve(worker)
+                  - import_context.overhead(team))
         _render(board, worker["participant"], len(board.records), budget)
 
 

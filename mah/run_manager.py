@@ -508,6 +508,10 @@ class RunManager:
         if not valid_id(TARGET_ID, model) or effort not in adapter.efforts:
             raise LedgerError(2, "Invalid Claude model or effort")
         check_write_task(task, adapter.max_task_bytes)
+        from .import_context import worker_task
+        expanded = worker_task(self.database, delivery_scope.get("joint_task", {}), task)
+        if expanded != task:
+            check_write_task(expanded, adapter.max_task_bytes)
         if failure is not None:
             self._check_reserved_round(grant, run_id, adapter.id, model, effort, task, workspace, timeout_s)
         executable = adapter.resolve_executable()
@@ -521,7 +525,8 @@ class RunManager:
                 workspace_path=workspace, task_sha256=sha256(task).hexdigest(), timeout_seconds=timeout_s)
         try:
             self.prepare(run_id, task)
-            return adapter.dispatch_write(DeliveryService(self), run_id, task, executable, version, timeout_s)
+            # Archive the original task and bind the expanded bytes in the prompt hash.
+            return adapter.dispatch_write(DeliveryService(self), run_id, expanded, executable, version, timeout_s)
         except (OSError, ValueError, KeyboardInterrupt):
             if not team_round and self.ledger.get_run(run_id)["state"] in ("RESERVED", "PREPARED"):
                 self.cancel(run_id)

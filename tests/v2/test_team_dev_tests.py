@@ -324,6 +324,11 @@ class DevelopmentTests(TeamCase):
 
         def during(step):
             if step == "test":
+                status = self.call("status")
+                self.assertIn("accept-worker", status["next_step"])
+                self.assertIn(run, status["next_step"])
+                self.assertIn("mah team dispatch", status["message"])
+                self.assertIn("--worker worker-2 --round 1", status["message"])
                 self.publish(dict(kind="contract", summary="concurrent", detail="new detail"), "new")
                 self.dispatch(1, TWO, {"two.txt": "second"})
                 self.receive(run, code=30)

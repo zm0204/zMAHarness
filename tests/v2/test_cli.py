@@ -325,6 +325,8 @@ class CliTests(unittest.TestCase):
             file.write("\n[limits]\nmax_dispatches_per_grant = 1\nmax_concurrency = 3\n")
         result = self.check(16, "card", "create", "--file", self.card(max_dispatches=2))
         self.assertIn("max_concurrency", result.stderr)
+        self.assertIn("一般派工固定為 1", result.stderr)
+        self.assertIn("依核准的團隊卡", result.stderr)
         shown = self.check(0, "card", "create", "--file", self.card()).stdout
         self.assertIn("併發 1", shown)
 
