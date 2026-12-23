@@ -86,7 +86,7 @@ Worker 的說明、備註、風險、留言和失敗診斷若原樣回引完整�
    python -B -m mah joint report --task-id <任務識別碼>
    ```
 
-   - `accept-worker` 的 `worker_self_report` 顯示 Worker 自述的摘要、備註與待確認事項。現行模板把自行判斷和風險放在 `notes`，沒有獨立風險欄位時，`risks` 保留同一段原文。`boundary_attempts` 是執行紀錄中的越界嘗試次數，缺少紀錄時為 `null`。
+   - `accept-worker` 的 `worker_self_report` 顯示 Worker 自述的摘要、備註與待確認事項。現行模板把自行判斷和風險放在 `notes`，沒有獨立風險欄位時，`risks` 顯示同一段備註。自述會遮蔽敏感值並限制長度，新的 `result.json` 也一樣，不改交付檔案。`boundary_attempts` 是執行紀錄中的越界嘗試次數，缺少紀錄時為 `null`。
    - `accept` 的每項測試都有 `stdout_path`、`stderr_path`。對應的 `stdout_tail`、`stderr_tail` 各顯示最後 4,096 位元組中的最後 5 行，完整輸出請開啟紀錄檔查看。
    - `report` 的 `patch_path` 可直接開啟整合修補檔。`changes` 列出每個檔案的路徑、增加行數和刪除行數。把修補檔路徑和行數一起交給作者檢閱，保留報告本文原樣。
 

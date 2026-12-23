@@ -505,7 +505,9 @@ class CliWorkerAdapter:
                 if entries:
                     from ..import_echo import Excerpts
                     Excerpts(entries).protect(result, audit, problems)
-                raw = dw.canonical(result) if result is not None and failure is None else None
+                raw = None
+                if result is not None and failure is None:
+                    raw = dw.canonical(worker_result.masked_result(result, max_summary_chars=manager.max_summary_chars))
                 self._seal_write(plan, owner, exit_code, termination, failure, raw, audit, problems)
             except WriteReleaseDenied:
                 raise

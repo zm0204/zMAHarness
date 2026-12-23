@@ -128,7 +128,7 @@ python -B -m mah team status --task-id sample --controller-id lead
 
 團隊指令遇到同一任務正在做短暫檢查時，最多等 30 秒。等不到會說明是哪個操作還沒結束，這次什麼都沒做，可以直接重送同一個指令。若是 `dispatch` 的收尾檢查等不到，Worker 已經執行完，請依訊息用 `accept-worker` 接續，不可重派。`status` 不必等。
 
-`dispatch` 會等到 Worker 結束，中間沒有輸出。卡上寫明「可以同時執行」時，可在背景分別送出兩個 `mah team dispatch`，每位 Worker 各一個。誰先完成，就先用該次的 `run_id` 執行 `accept-worker`。另一位執行期間仍可處理留言、裁決、記錄作者決定和派已收件者的下一輪。每輪只看出卡時的討論。兩人皆完成並通過收件後才可整合。本例有相依，請依序執行。主控同時在 `controller_workspace` 實作自己的部分，勿直接改原專案。查看 `worker_statement` 的摘要、風險、待確認事項與越界次數，這些是 Worker 自述。另查 `posts` 的處理結果和 `status` 的 `discussion`。
+`dispatch` 會等到 Worker 結束，中間沒有輸出。卡上寫明「可以同時執行」時，可在背景分別送出兩個 `mah team dispatch`，每位 Worker 各一個。誰先完成，就先用該次的 `run_id` 執行 `accept-worker`。另一位執行期間仍可處理留言、裁決、記錄作者決定和派已收件者的下一輪。每輪只看出卡時的討論。兩人皆完成並通過收件後才可整合。本例有相依，請依序執行。主控同時在 `controller_workspace` 實作自己的部分，勿直接改原專案。查看 `worker_statement` 的摘要、風險、待確認事項與越界次數，這些是 Worker 自述。自述與新封存的 `result.json` 會遮蔽敏感值並限制長度，交付檔案不變。另查 `posts` 的處理結果和 `status` 的 `discussion`。
 
 **Worker 回報只完成一部分（`partial`）或無法進行（`blocked`）時，照常收件。** `worker_report` 列出標示和它說的原因，`status`、`audit` 和報告也看得到。主控先核對缺少的部分，再決定補派下一輪或自己補完。標示不擋整合或驗收，也不能代替獨立驗收和作者的決定。沒有改檔時一律依 `no_change` 處理。
 

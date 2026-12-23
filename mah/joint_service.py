@@ -40,7 +40,7 @@ from .joint_integration_recovery import pending_proposal
 from .ledger import DELEGATE_TEMPLATE, IDENTIFIER, SHA256, TEMPLATE_TIMEOUTS, LedgerError, timestamp, valid_id
 from .proposal import check_card as check_prompt_size
 from .run_manager import _publish, check_write_task
-from .worker_result import failure_text, model_info, report_of
+from .worker_result import failure_text, masked_result, model_info, report_of
 
 STATE = "service.json"
 INTEGRATOR = {"adapter": "fake", "model": "mah-integrator", "effort_max": "low"}
@@ -510,7 +510,7 @@ def accept_worker(manager, storage, task_id):
         _require(raw and dw._hash(raw) == receipt[name + "_sha256"], "Worker 封存紀錄不符")
         return json.loads(raw)
 
-    result, capture = evidence("result"), evidence("capture")
+    result, capture = masked_result(evidence("result")), evidence("capture")
     payload = result["template_payload"]
     # The delegate template puts free-form caveats and assumptions in notes.
     accepted["worker_self_report"] = dict(

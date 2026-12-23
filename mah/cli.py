@@ -71,7 +71,7 @@ def _team_commands(groups):
     dispatch.add_argument("--posts-file", type=Path, help="離線替身的 posts 欄位原文")
     retry = action("cleanup-containers", "只重試移除這一輪已登記的自測容器")
     retry.add_argument("--run-id", required=True, help="待清容器的 Worker Run 代號")
-    accept = action("accept-worker", "收件並核對範圍與封存，列出自測秒數，輸出會遮蔽分行敏感值，僅失敗時整理摘要，顯示 CLI 回報模型與差異提醒。任務忙碌時最多等 30 秒")
+    accept = action("accept-worker", "收件並核對範圍與封存，列出自測秒數，自述與輸出會遮蔽分行敏感值，僅失敗時整理摘要，顯示 CLI 回報模型與差異提醒。任務忙碌時最多等 30 秒")
     accept.add_argument("--run-id", required=True, help="dispatch 回傳的 Run 代號")
     accept.add_argument("--close-reason", help="已查看不合格留言，記錄結案理由，不代為發布")
     post = action("post", "發布主控訊息或技術裁決")
@@ -154,7 +154,7 @@ def parser():
     joint_prepare.add_argument("--worker-timeout", type=int, metavar="SECONDS",
                                help=f"Worker 逾時秒數（1～{TEMPLATE_TIMEOUTS[DELEGATE_TEMPLATE]}，"
                                     "真實 Worker 預設 180，離線替身預設 60）")
-    for action, text in (("status", "目前狀態與下一步"), ("accept-worker", "主控驗收 Worker 的部分"),
+    for action, text in (("status", "目前狀態與下一步"), ("accept-worker", "主控驗收 Worker 的部分，收件自述與新封存結果會遮蔽敏感值"),
                          ("integrate", "封存並由 mah 確定性整合，過安全閘門"),
                          ("accept", "依核准時凍結的計畫做獨立驗收，過期後可重驗"), ("recover", "寫回中斷時復原")):
         detail = text + ("，含 CLI 回報模型" if action in ("status", "accept-worker") else "")

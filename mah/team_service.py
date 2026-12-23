@@ -891,6 +891,7 @@ def _check_worker(manager, result, *, statement=False, joint=None):
     if not statement:
         return
     document, capture = _round_evidence(manager, result, sealed, receipt)
+    document = worker_result.masked_result(document)
     notes = document["template_payload"].get("notes")
     usage = {key: capture[key] if capture.get(key) is not None else "未知"
              for key in ("boundary_attempts", "total_tokens", "cost_usd")}

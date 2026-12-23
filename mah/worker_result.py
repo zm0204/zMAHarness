@@ -152,6 +152,18 @@ class _Keeper:
         return value
 
 
+def masked_result(document, *, max_summary_chars=_TEXT_LIMIT):
+    """Copy only the self-report fields after validation. Never touch the edit inventory."""
+    keep = _Keeper()
+    payload = document["template_payload"].copy()
+    for key in ("notes", "risks"):
+        if key in payload:
+            payload[key] = keep.copy(payload[key])
+    summary = keep.copy(document["summary"])
+    return document | dict(summary=summary[:max_summary_chars], blocked_reason=keep.copy(document["blocked_reason"]),
+                           open_questions=keep.copy(document["open_questions"]), template_payload=payload)
+
+
 # ---- Judgement -------------------------------------------------------------------------------------
 def _problem(field, text):
     return dict(field=field, problem=text)
