@@ -550,7 +550,7 @@ def _expected(db, parent, status, card_id, snapshot, workspace, request, *, disc
                      discussion=_discussion(request.get("discussion")))
         tests = team_dev_tests.results(db, worker, state["latest"], complete=True, output=True)
         if issued_sha is not None and joint["discussion"] is not None:
-            if tests:
+            if tests and "dev_feedback" in request:  # Older issued cards included the actual output.
                 joint["dev_feedback"] = request["dev_feedback"]
             # After issuance the saved card and Grant bind the digest, without storing discussion text.
             _require(valid_id(SHA256, issued_sha), "輪次任務雜湊無效，請重新出卡")
@@ -561,8 +561,8 @@ def _expected(db, parent, status, card_id, snapshot, workspace, request, *, disc
             task = _round_bytes(*args)
             if tests:
                 available = team["max_task_bytes"] - len(task) - _FEEDBACK_HEADER_BYTES
-                joint["dev_feedback"] = team_posts.feedback(tests, available)
-                task = _round_bytes(*args, joint["dev_feedback"])
+                # Bind feedback through task_sha256. Output belongs in expiring storage only.
+                task = _round_bytes(*args, team_posts.feedback(tests, available))
             _require(len(task) <= team["max_task_bytes"], "輪次任務超過位元組上限，請縮短指示或討論", 16)
             check_write_task(task, team["max_task_bytes"])
             task_sha = sha256(task).hexdigest()

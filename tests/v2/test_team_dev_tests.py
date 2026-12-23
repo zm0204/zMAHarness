@@ -165,6 +165,8 @@ class DevelopmentTests(TeamCase):
         self.assertIn("自測結果", prompt)
         self.assertIn("unit　failed", prompt)
         self.assertIn("AssertionError: 1 != 2", prompt)
+        for table, column in (("cards", "content_json"), ("grants", "dispatch_scope_json")):
+            self.assertFalse(self.query(f"SELECT 1 FROM {table} WHERE {column} LIKE '%AssertionError%'"))
         (self.controller / "main.txt").write_bytes(b"main")
         self.call("integrate")
         self.call("accept")

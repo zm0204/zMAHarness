@@ -108,6 +108,7 @@ class Audit:
     sources: tuple[Source, ...]
     missing_refs: tuple[str, ...]
     approved_details: dict = field(default_factory=dict, repr=False, compare=False)
+    cleaned_refs: tuple[str, ...] = ()
 
     @property
     def decisions(self):
@@ -257,8 +258,15 @@ def _verify(db, empty, card):
     # expose a partial Discussion as a continuation of the recorded history.
     discussion = empty.replay(pairs)
     details = {a["ref"]: p["detail"] for a, p in pairs if a["kind"] in ("requirement", "constraint")}
-    audit = Audit(head, tuple(records), tuple(sources), tuple(missing), details)
-    return _Journal(audit, None if missing else discussion, runs)
+    from .task_archive import lookup
+    archived = lookup(db, empty.task_id)
+    cleaned = archived and archived["cleanup"] == "cleaned"
+    if cleaned:
+        _check(archived["card_sha256"] == card and archived["discussion"]["head"] == asdict(head)
+               and len(missing) == archived["payloads"], "retained discussion")
+    audit = Audit(head, tuple(records), tuple(sources), () if cleaned else tuple(missing), details,
+                  tuple(missing) if cleaned else ())
+    return _Journal(audit, None if missing or archived else discussion, runs)
 
 
 def _origin(task_id, card):

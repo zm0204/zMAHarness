@@ -367,6 +367,15 @@ def _command(manager, storage, args, invoke):
             if action in ("status", "takeover"):
                 return _team_marker(tid)
             raise LedgerError(10, "團隊任務不能用單一 Worker 指令操作，請依團隊卡確認下一步")
+        from . import task_archive
+        archived = task_archive.lookup(db, tid)
+        if archived:
+            head, _, _ = _journal(db, tid)
+            if head and (action != "status" or args.controller or args.lease):
+                _present(head, args.controller, args.lease)
+            if action in ("status", "report"):
+                return task_archive.display(archived, report=action == "report")
+            task_archive.block(archived)
     confirmation = getattr(args, "confirm_controller_sha256", None)
     if action == "handoff":
         return transfer(manager, storage, tid, controller=args.controller, to=args.to,
@@ -561,6 +570,9 @@ def _direct_binding(db, args):
     scope = content.get("delivery_scope") or {}
     joint = scope.get("joint_task")
     team = isinstance(joint, dict) and joint.get("version") == 2
+    if joint:
+        from . import task_archive
+        task_archive.block(task_archive.lookup(db, row["task_key"]))
     if team:
         if joint.get("kind") not in ("round", "integration"):
             raise LedgerError(10, "團隊授權不能直接派工，請先依團隊卡建立輪次卡")

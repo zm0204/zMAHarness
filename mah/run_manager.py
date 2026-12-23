@@ -1045,7 +1045,13 @@ class RunManager:
         return run
 
     def _summary(self, db, run):
+        from .task_archive import for_run
+
         summary = dict(run)
+        archived = for_run(db, run["run_id"])
+        if archived:
+            return summary | archived | dict(task_evidence=archived["cleanup"], completion_evidence=archived["cleanup"],
+                                             resolution_actions=[])
         summary["task_evidence"] = self._task_evidence(run)
         summary["completion_evidence"] = self._completion(run)[0]
         state = run["state"]

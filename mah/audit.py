@@ -198,6 +198,8 @@ def audit_run(database, run_id):
                                      "WHERE run_id=? ORDER BY id", (run_id,)))
         delivery = db.execute("SELECT delivery_id, receipt_sha256 FROM deliveries WHERE run_id=?", (run_id,)).fetchone()
         events = _events(db, delivery["delivery_id"]) if delivery else []
+        from .task_archive import for_run
+        archived = for_run(db, run_id)
 
     directory = database.parent.resolve() / "runs" / run_id
     integrity = dict(archive=None, source=None, result=None)
@@ -206,6 +208,10 @@ def audit_run(database, run_id):
         delivery = dict(delivery) | {
             key: projection[key] for key in ("seq", "check_id", "verified", "verified_at", "validity", "gate", "accepted")
         }
+    if archived:
+        return archived | dict(run=run, card=card, grant=dict(grant), delivery=delivery, integrity=integrity,
+                               timeline=_timeline(card, grant, run_events, events), capture_counts=None)
+    if delivery:
         sealed = SealedDelivery(run_id, directory / "delivery" / run_id, delivery["receipt_sha256"])
         integrity["archive"], integrity["source"] = _delivery_integrity(sealed, joint_task=joint_task)
     elif (joint_task and joint_task.get("version") == 2 and joint_task.get("kind") == "round"
@@ -225,6 +231,8 @@ def format_audit(report):
              f"帳本紀錄的狀態：派工 {run['state']}，驗收 {run['acceptance_status']}"]
     if run["state_reason"]:
         lines[-1] += f"（派工原因 {run['state_reason']}）"
+    if report.get("cleanup"):
+        lines.append(report["message"])
     if run["parent_run_id"]:
         lines.append(f"上游派工：{run['parent_run_id']}")
     if delivery:

@@ -4,7 +4,8 @@ Nothing is removed unless --apply is given. Only what the Harness itself created
 directories under the state directory and Disposable Worktrees at worktree_root/<run_id> whose snapshot
 is verified. Ledger rows are kept as the audit record, so `mah status <run_id>` still answers afterwards.
 
-A Run directory is deleted only when every condition holds; otherwise the report gives the first reason:
+Team and joint development are assessed as whole tasks by task_cleanup. Their report and pending
+inventory are committed before unlinking. Ordinary Run cleanup requires all of the following checks:
 - run_not_finished: the Run is not in a terminal state;
 - acceptance_pending: a SUCCEEDED Run whose result was never accepted or rejected (never cleaned);
 - not_expired: finished_at is not older than the threshold;
@@ -23,7 +24,7 @@ without following any link (stopping as soon as it meets one) and leaves the sta
 guarded `git worktree prune` below. An orphan worktree (no Run row) that an open card or a live Grant still
 names is kept as awaiting_dispatch.
 
-The Ledger is opened read-only (SQLite mode=ro). Listing collects the same repositories as --apply, so the prune entries preview the git worktree prune that
+Listing opens the Ledger read-only (SQLite mode=ro) and previews the git worktree prune that
 --apply would run (status "將執行") without running it.
 """
 from contextlib import closing
@@ -401,17 +402,19 @@ class Cleanup:
         return entries
 
     def run(self):
-        runs = []
+        from . import isolated_staging, task_cleanup
+        runs, tasks, protected, staging = [], [], set(), []
         if self.manager is not None:
             with closing(connect_read_only(self.manager.database)) as db:
                 runs = db.execute("SELECT * FROM runs ORDER BY created_at, run_id").fetchall()
+                tasks, protected = task_cleanup.discover(db, runs, self.manager.database.parent)
                 self.load_awaiting(db)
                 from . import delegate_workspace as dw
                 from .delivery_ledger import _events, project
                 writer_busy = self.apply and _writer_lock_busy(self.manager.database)
                 safe_apply_root = self.manager.database.parent / 'safe-apply'
                 for run in runs:
-                    if run['template'] != 'delegate-implement':
+                    if run['run_id'] in protected or run['template'] != 'delegate-implement':
                         continue
                     row = db.execute('SELECT content_json FROM cards JOIN grants USING(card_id) WHERE grant_id=?',
                                      (run['grant_id'],)).fetchone()
@@ -460,10 +463,14 @@ class Cleanup:
                                 unexpired = True
                             if unexpired:
                                 self.writeback_pending.add(run['run_id'])
-        entries = [entry for entry in (self.run_entry(run) for run in runs) if entry is not None]
+            staging = isolated_staging.sweep(self.manager.root / ".isolated-staging", apply=self.apply)
+        grouped = list(task_cleanup.process(self.manager, tasks, now=self.now, days=self.days, apply=self.apply))
+        entries = [entry for run in runs if run["run_id"] not in protected
+                   and (entry := self.run_entry(run)) is not None]
         orphans = self.orphan_entries({run["run_id"] for run in runs})
         report = {
             "apply": self.apply, "disabled": self.disabled, "older_than_days": self.days, "cutoff": self.cutoff,
+            "tasks": grouped, "isolated_staging": staging,
             "runs": entries, "orphan_worktrees": orphans, "prune": self.prune_entries(),
         }
         action = "deleted" if self.apply else "delete"
@@ -479,9 +486,12 @@ class Cleanup:
             "runs": sum(entry["action"] == action and entry.get("run_directory") is not None for entry in entries),
             "worktrees": sum(worktree_removed(entry) for entry in entries)
             + sum(entry["action"] == action for entry in orphans),
-            "bytes": sum(entry.get("bytes", 0) for entry in entries if entry["action"] == action),
-            "kept": sum(entry["action"] == "keep" for entry in entries + orphans),
+            "bytes": sum(entry.get("bytes", 0) for entry in entries + grouped + staging if entry["action"] == action),
+            "kept": sum(entry["action"] == "keep" for entry in entries + orphans + grouped + staging),
         }
+        if grouped:
+            report["summary"]["tasks"] = sum(t["action"] == action for t in grouped)
+            report["summary"]["runs"] += sum(len(t["run_ids"]) for t in grouped if t["action"] == action)
         return report
 
 

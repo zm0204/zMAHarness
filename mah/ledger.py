@@ -386,6 +386,10 @@ def event(db, run_id, now, previous, state, detail=None, *, actor="mah"):
     )
 
 
+def _record_end(db, card_id, now):
+    db.execute("INSERT INTO schema_meta VALUES (?,?)", ("card.ended." + card_id, now))
+
+
 class GrantLedger:
     """Persist the core authorization checks before any worker may be started."""
 
@@ -539,6 +543,7 @@ class GrantLedger:
                 (card_id,),
             ).rowcount:
                 raise LedgerError(2, "Card is not pending")
+            _record_end(db, card_id, timestamp(self.clock()))
 
     def _approval_card(self, db, card_id, content_sha256, via, *, window=False):
         allowed = ("windows_gui",) if window else ("manual_cli", "codex_prompt")
@@ -633,6 +638,7 @@ class GrantLedger:
                 check_deadline()
             if reject:
                 db.execute("UPDATE cards SET status = 'REJECTED' WHERE card_id = ?", (card_id,))
+                _record_end(db, card_id, timestamp(self.clock()))
                 return None
             content = json.loads(card["content_json"])
             scope = None
@@ -690,6 +696,8 @@ class GrantLedger:
                 (grant_id, now),
             ).rowcount:
                 raise LedgerError(12, "Grant is not active")
+            card_id = db.execute("SELECT card_id FROM grants WHERE grant_id=?", (grant_id,)).fetchone()[0]
+            _record_end(db, card_id, now)
             self._cancel_inactive_teams(db, now)
 
     def get_run(self, run_id):

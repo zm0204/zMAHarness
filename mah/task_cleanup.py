@@ -1,0 +1,518 @@
+"""Task-wide retention for managed team and single-worker development.
+
+Never pass a member to ordinary Run cleanup. Commit the report and a resumable
+inventory before deleting any files. Only retire temporary SQL payloads and
+discard the inventory once every root is absent.
+"""
+from contextlib import closing, ExitStack
+from dataclasses import asdict
+from datetime import UTC, datetime
+import json
+from pathlib import Path
+import re
+import sqlite3
+
+from . import candidate_review, delegate_workspace as dw, delivery_artifact, delivery_ledger
+from . import joint_handoff, joint_report, team_stage
+from . import safe_apply, task_archive, team_discussion, team_plan
+from .db import connect_read_only, transaction
+from .ledger import (EXECUTION_TERMINAL_STATES, IDENTIFIER, RUN_ID, SHA256, _approved_scope,
+                     digest, dump, timestamp, valid_id)
+from .retention_files import inspect_tree, present, remove_tree, require
+from .task_retention import retention_elapsed
+
+
+def _joint(card):
+    return (card.get("delivery_scope") or {}).get("joint_task")
+
+
+def _tables(db):
+    return {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+def discover(db, runs, state):
+    """Use both sides of the binding so damage to a card cannot expose an integration."""
+    tasks, protected, members = set(), set(), set()
+    grants = {r["card_id"]: r["grant_id"] for r in db.execute("SELECT card_id,grant_id FROM grants")}
+    for row in db.execute("SELECT card_id,task_key,content_json FROM cards"):
+        try:
+            card = json.loads(row["content_json"])
+            if _joint(card) is None:
+                continue
+            snapshot = card["delivery_scope"].get("snapshot")
+            if snapshot:
+                protected.add(snapshot["run_id"])
+        except (TypeError, KeyError, AttributeError, ValueError):
+            pass
+        tasks.add(row["task_key"])
+        members.add(grants.get(row["card_id"]))
+    for run in runs:
+        path = Path(run["workspace_path"])
+        if (run["grant_id"] and run["grant_id"] in members
+                or any(path.is_relative_to(state / part) for part in ("joint", "team"))):
+            protected.add(run["run_id"])
+    return sorted(tasks), protected
+
+
+def _bindings(db, tid):
+    cards = []
+    for row in db.execute("SELECT * FROM cards WHERE task_key=? COLLATE NOCASE ORDER BY rowid", (tid,)):
+        card = json.loads(row["content_json"])
+        joint = _joint(card)
+        if joint is None:
+            continue
+        require(digest(row["content_json"]) == row["content_sha256"] and
+                row["card_id"] == card["card_id"] and row["repo_root"] == card["repo_root"] and
+                tid == joint["task_id"] == row["task_key"] == card["task_key"], "card_mismatch")
+        grants = db.execute("SELECT * FROM grants WHERE card_id=?", (row["card_id"],)).fetchall()
+        require(len(grants) == int(row["status"] == "APPROVED"), "grant_mismatch")
+        grant = grants[0] if grants else None
+        if grant:
+            _approved_scope(db, grant)
+        cards.append((row, card, joint, grant))
+    require(cards and valid_id(IDENTIFIER, tid), "invalid_task")
+    row, card, joint, grant = cards[0]
+    team = joint["version"] == 2 and joint.get("kind") == "team"
+    require(team or (joint["version"] == 1 and not joint.get("integrated")), "unknown_origin")
+    if team and grant:
+        team_plan._parent(db, grant["grant_id"])
+    for _, child, link, derived in cards[1:]:
+        require(grant and link["joint_card_id"] == row["card_id"]
+                and link["joint_card_sha256"] == row["content_sha256"]
+                and link["joint_grant_id"] == grant["grant_id"]
+                and link["version"] == joint["version"] and child["repo_root"] == card["repo_root"]
+                and (link.get("integrated") or team and link["kind"] == "round"), "foreign_card")
+        if team:
+            require(derived and derived["approval_evidence"] == "derived:" + grant["grant_id"], "foreign_grant")
+    if grant and team:
+        actual = {r[0] for r in db.execute("SELECT card_id FROM grants WHERE approval_evidence=?",
+                                          ("derived:" + grant["grant_id"],))}
+        require(actual == {r[0]["card_id"] for r in cards[1:]}, "missing_derived_card")
+    return team, cards
+
+
+def _history(db, run, dates, tables):
+    rid = run["run_id"]
+    require(run["state"] in EXECUTION_TERMINAL_STATES and run["finished_at"], "run_not_finished")
+    dates.extend([run["created_at"], run["finished_at"]])
+    rows = db.execute("SELECT ts,to_state FROM run_events WHERE run_id=? ORDER BY id", (rid,)).fetchall()
+    require(any(r[1] == run["state"] for r in rows), "run_history_mismatch")
+    dates.extend(r[0] for r in rows)
+    if "team_dev_containers" in tables:
+        for start, end in db.execute("SELECT recorded_at,removed_at FROM team_dev_containers WHERE run_id=?", (rid,)):
+            require(end, "container_removal_unconfirmed")
+            dates.extend([start, end])
+    if "team_dev_results" in tables:
+        for row in db.execute("SELECT * FROM team_dev_results WHERE run_id=?", (rid,)):
+            require(digest(dump(list(row)[:-1])) == row["result_sha256"], "self_test_changed")
+            dates.append(row["recorded_at"])
+    delivery = db.execute("SELECT * FROM deliveries WHERE run_id=?", (rid,)).fetchone()
+    events = delivery_ledger._events(db, delivery["delivery_id"]) if delivery else []
+    if delivery:
+        require(events and events[0]["kind"] == "sealed" and
+                all(e["seq"] == n for n, e in enumerate(events, 1)), "delivery_history_mismatch")
+        dates.extend(e["ts"] for e in events)
+        checks = [e["kind"] for e in events if e["kind"].startswith("check_")]
+        require(checks == ["check_started", "check_finished"] * (len(checks) // 2), "check_pending")
+    else:
+        require(run["state"] not in ("SUCCEEDED", "DELIVERED"), "missing_delivery")
+    return events
+
+
+def _discussion(db, manager, record, dates):
+    tid = record["task_id"]
+    store = team_discussion.TeamDiscussion(manager.database, tid, record["card_sha256"])
+    journal = team_discussion._read(db, store._empty, record["card_sha256"])
+    require(journal and not journal.audit.missing_refs, "discussion_incomplete")
+    audit = journal.audit
+    dates.extend(r["at"] for r in audit.records)
+    for processed, closed in db.execute("SELECT processed_at,closed_at FROM team_post_receipts WHERE task_id=?", (tid,)):
+        dates.append(processed)
+        if closed:
+            dates.append(closed)
+    # Message/progress summaries share the temporary row with their detail.
+    # Keep the verified summary separately without changing the original chain.
+    payloads = dict(db.execute("SELECT seq,payload_json FROM team_discussion_payloads WHERE task_id=?", (tid,)))
+    messages = []
+    for seq, row in enumerate(audit.records, 1):
+        summary = row["summary"] if "summary" in row else json.loads(payloads[seq])["summary"]
+        messages.append(dict(ref=row["ref"], actor=row["actor"], kind=row["kind"], at=row["at"], summary=summary))
+    record.update(discussion=dict(head=asdict(audit.head), messages=messages), payloads=len(payloads))
+
+
+def _conclusion(db, record, grant, failed, dates, now):
+    """Expiry cannot terminate a renewable verification or a pending author decision."""
+    end = db.execute("SELECT value FROM schema_meta WHERE key=?", ("card.ended." + record["card_id"],)).fetchone()
+    if end:
+        dates.append(end[0])
+    if not grant:
+        require(record["card_status"] == "REJECTED" and end, "approval_pending_or_end_unknown")
+        return "rejected"
+    closed = grant["status"] in ("CLOSED", "SUPERSEDED")
+    if grant["status"] == "SUPERSEDED":
+        successor = db.execute("SELECT approved_at FROM grants WHERE grant_id=?", (grant["superseded_by"],)).fetchone()
+        require(successor, "missing_successor")
+        dates.append(successor[0])
+    if grant["status"] == "CLOSED" and not end:
+        # Earlier ledgers allowed close only before expiry.
+        dates.append(grant["expires_at"])
+    if record["decision"]:
+        decision = record["decision"]["decision"]
+        if decision == "reject":
+            require(not record["writeback"], "writeback_conflict")
+            return "rejected"
+        require(decision == "accept_and_apply" and record["writeback"], "writeback_pending")
+        return {"applied": "completed", "rolled_back": "rolled_back", "aborted": "aborted"}[
+            record["writeback"]["phase"]]
+    require(not record["writeback"], "writeback_conflict")
+    if failed:
+        return failed
+    if closed:
+        return grant["status"].lower()
+    require(not record["integration_run_id"], "awaiting_acceptance_or_decision")
+    require(grant["status"] in ("ACTIVE", "EXHAUSTED", "EXPIRED") and grant["expires_at"] <= now, "task_in_progress")
+    dates.append(grant["expires_at"])
+    return "expired"
+
+
+def _assess(db, manager, tid, team, cards, now):
+    row, card, joint, grant = cards[0]
+    record = dict(task_id=tid, kind="team" if team else "joint", card_id=row["card_id"],
+                  card_sha256=row["content_sha256"], card_status=row["status"], runs=[],
+                  grant_id=grant["grant_id"] if grant else None, integration_run_id=None,
+                  decision=None, writeback=None, report_sha256=None)
+    dates, tables = [], _tables(db)
+    head, packets, saved = joint_handoff._journal(db, tid)
+    if head:
+        require(saved["card_sha256"] == record["card_sha256"], "handoff_mismatch")
+        record.update(controller_id=head.controller_id, handoff_epoch=head.handoff_epoch)
+        for packet, _ in packets:
+            dates.append(timestamp(datetime.fromtimestamp(json.loads(packet)["created_at"], UTC)))
+    if team:
+        _discussion(db, manager, record, dates)
+    failed = None
+    for binding, content, link, auth in cards:
+        dates.append(binding["created_at"])
+        if not auth:
+            continue
+        dates.append(auth["approved_at"])
+        rows = db.execute("SELECT * FROM runs WHERE grant_id=?", (auth["grant_id"],)).fetchall()
+        require(len(rows) <= 1 and sum(r["dispatch_consumed"] for r in rows) == auth["used_dispatches"],
+                "dispatch_history_mismatch")
+        for run in rows:
+            rid = run["run_id"]
+            require(rid == content["delivery_scope"]["snapshot"]["run_id"]
+                    and run["workspace_path"] == content["workspace_path"] and run["repo_root"] == card["repo_root"]
+                    and run["template"] == "delegate-implement" and run["workspace_kind"] == "disposable_worktree"
+                    and run["task_sha256"] == content["task_sha256"], "run_mismatch")
+            events = _history(db, run, dates, tables)
+            write = safe_apply._status(db, rid)
+            require(not write or write["phase"] in ("applied", "rolled_back", "aborted"), "writeback_pending")
+            integrated = bool(link.get("integrated"))
+            record["runs"].append(dict(run_id=rid, state=run["state"], acceptance_status=run["acceptance_status"],
+                                       kind="integration" if integrated else "round"))
+            if team and not run["dispatch_consumed"]:
+                # An unused reservation may have been replaced by a later round.
+                require(run["state"] in ("CANCELLED", "FAILED_PRE_SUBMIT") and not events and not write,
+                        "refund_mismatch")
+                continue
+            if run["state"] in ("FAILED", "CANCELLED", "FAILED_PRE_SUBMIT", "ABANDONED"):
+                if not (team and run["state_reason"] == "no_change"):
+                    failed = "round_failed"
+            if any(e["kind"] in ("discarded", "invalidated") and e["payload"]["reason"] == "verification_failed"
+                   for e in events):
+                failed = "acceptance_failed"
+            if not integrated:
+                require(not write, "unexpected_writeback")
+                continue
+            require(not record["integration_run_id"], "multiple_integrations")
+            record.update(integration_run_id=rid, writeback=write)
+            decisions = [e["payload"] for e in events if e["kind"] == "decision"]
+            require(len(decisions) <= 1, "decision_conflict")
+            if decisions:
+                decision = decisions[0]
+                expected = "REJECTED" if decision["decision"] == "reject" else "ACCEPTED"
+                require(run["acceptance_status"] == expected, "decision_conflict")
+                record.update(decision=decision, report_sha256=decision.get("report_sha256"))
+            else:
+                require(run["acceptance_status"] not in ("ACCEPTED", "REJECTED"), "decision_missing")
+    record["stage"] = _conclusion(db, record, grant, failed, dates, timestamp(now))
+    instants = [datetime.fromisoformat(s) for s in dates]
+    require(all(t.utcoffset() is not None for t in instants), "invalid_time")
+    record["last_event_at"] = timestamp(max(instants))
+    return record
+
+
+def _roots(db, manager, team, cards, record):
+    """Reconstruct all deletion roots locally. Card paths are comparisons only."""
+    state, tid = manager.database.parent, record["task_id"]
+    task = state / ("team" if team else "joint") / (("task-" if team else "pair-") + tid)
+    repo = Path(cards[0][1]["repo_root"]).resolve()
+    ctrl = cards[0][2]["controller"]
+    bindings = [dw.SnapshotBinding(repo, task / "work", manager.root if team else task / "control",
+                                   ctrl["run_id"], ctrl["receipt_sha256"])]
+    for _, card, link, _ in cards[int(team):]:
+        binding = team_plan._binding(card["delivery_scope"])
+        folder = ("integration" if team else "integrated-work") if link.get("integrated") else "work"
+        require(binding.repo == repo and binding.runs_root == manager.root and binding.worktree_root == task / folder
+                and Path(card["workspace_path"]) == binding.workspace, "outside_state")
+        if link.get("integrated"):
+            review = Path(link["integrated_review_path"])
+            require(review.is_relative_to(task / ("reviews" if team else "review-archive"))
+                    and ".." not in review.parts, "foreign_review")
+        bindings.append(binding)
+    ids = {b.run_id.casefold() for b in bindings}
+    require(len(ids) == len(bindings) and all(valid_id(RUN_ID, b.run_id) for b in bindings), "shared_run")
+    roots = [task, *(manager.root / b.run_id for b in bindings if b.runs_root == manager.root)]
+    for member in record["runs"]:
+        backup = state / "safe-apply" / member["run_id"]
+        if record["writeback"] and member["run_id"] == record["integration_run_id"]:
+            roots.append(backup)
+        else:
+            require(not present(backup), "unconfirmed_backup")
+    owners = {r["run_id"] for r in record["runs"]}
+    own_cards = {r["card_id"] for r, *_ in cards}
+
+    def disjoint(path):
+        path = Path(path).resolve()
+        require(all(not root.is_relative_to(path) and not path.is_relative_to(root) for root in roots),
+                "shared_or_project_path")
+
+    for path, raw, cid in db.execute("SELECT repo_root,content_json,card_id FROM cards"):
+        disjoint(path)
+        if cid in own_cards:
+            continue
+        other = json.loads(raw)
+        if other.get("workspace_path"):
+            disjoint(other["workspace_path"])
+        scope = other.get("delivery_scope") or {}
+        other_joint = scope.get("joint_task") or {}
+        for ref in (scope.get("snapshot"), other_joint.get("controller"), *other_joint.get("inputs", [])):
+            require(not ref or ref.get("run_id", "").casefold() not in ids, "shared_snapshot")
+    for rid, path, source in db.execute("SELECT run_id,workspace_path,repo_root FROM runs"):
+        disjoint(source)
+        if rid not in owners:
+            require(rid.casefold() not in ids, "shared_run")
+            disjoint(path)
+    return roots, bindings
+
+
+def _children(tree, folder="."):
+    return {Path(key).name for key in tree if key != "." and Path(key).parent == Path(folder)}
+
+
+def _reviews(task, tree, cards, team, controller):
+    """A randomized preflight folder alone is not evidence of ownership."""
+    tid = cards[0][0]["task_key"]
+    pinned = {Path(link["integrated_review_path"]): link["integrated_review_sha256"]
+              for _, _, link, _ in cards if link.get("integrated")}
+    folder = "reviews" if team else "review-archive"
+    name = team_stage.RECEIPT if team else candidate_review.RECEIPT
+    for key in _children(tree, folder):
+        base = task / folder / key
+        if not team and key == tid:
+            review = base
+        else:
+            require(re.fullmatch("[a-f0-9]{32}", key) and
+                    _children(tree, base.relative_to(task)) == {tid}, "unknown_review")
+            review = base / tid
+        raw = dw._read(review, name, 32 * 1024 * 1024, check_streams=True)
+        item = json.loads(raw)
+        require(item["task_id"] == tid and item["controller_snapshot_sha256"] == controller.receipt_sha256
+                and item["controller_run_id"] == controller.run_id, "foreign_review")
+        # A failed preflight may have sealed a candidate before a card could be issued.
+        sha = pinned.get(review, dw._hash(raw))
+        if team:
+            team_stage.verify_team_candidate(team_stage.SealedTeamCandidate(review, sha))
+        else:
+            candidate_review.verify_candidate(candidate_review.SealedCandidate(tid, cards[0][1]["task_sha256"],
+                                                                              review, sha))
+
+
+def _ownership(db, manager, roots, trees, bindings, record, cards):
+    task, team = roots[0], record["kind"] == "team"
+    tid = record["task_id"]
+    tree = trees[0]
+    allowed = ({"work", "integration", "reviews", "preflight", "pair-" + tid} if team else
+               {"work", "integrated-work", "review-archive", "control", "acceptance", "decisions",
+                "service.json", "staging"})
+    require(_children(tree) <= allowed, "unknown_task_entry")
+    pair = Path("pair-" + tid) if team else Path(".")
+    if team:
+        require(_children(tree, pair) <= {"acceptance", "decisions"}, "unknown_task_entry")
+    else:
+        require(_children(tree, "control") <= {"pair.json", bindings[0].run_id}, "unknown_control")
+        require(not _children(tree, "staging"), "unknown_staging")
+        if "service.json" in tree:
+            service = json.loads(dw._read(task, "service.json", 32 * 1024 * 1024, check_streams=True))
+            require(all(service[k] == record[k] for k in ("task_id", "card_id", "card_sha256")), "foreign_service")
+    for name in _children(tree, pair / "decisions"):
+        require(re.fullmatch(r"(?:team|joint)-(?:apply|reject)-[0-9a-f]{16,32}\.json", name), "unknown_decision")
+        item = json.loads(dw._read(task / pair / "decisions", name, check_streams=True))
+        require(item["operation_id"] + ".json" == name and db.execute(
+            "SELECT 1 FROM deliveries WHERE run_id=? AND delivery_id=?",
+            (record["integration_run_id"], item["delivery_id"])).fetchone(), "foreign_decision")
+    for folder in ("work", "integration", "integrated-work"):
+        require(_children(tree, folder) <= {b.run_id for b in bindings if b.worktree_root == task / folder},
+                "unbound_workspace")
+    _reviews(task, tree, cards, team, bindings[0])
+    for folder in ("preflight", pair / "acceptance"):
+        for key in _children(tree, folder):
+            require(re.fullmatch("[a-f0-9]{32}", key), "unknown_copy")
+            children = _children(tree, Path(folder) / key)
+            if folder == "preflight":
+                require(children == {"logs", "copy"}, "unknown_preflight")
+            else:
+                require(children == {"logs", "copy", "evidence.json"}, "unknown_acceptance")
+                evidence = json.loads(dw._read(task / folder / key, "evidence.json", 32 * 1024 * 1024))
+                require(evidence["run_id"] in {r["run_id"] for r in record["runs"]}
+                        and Path(evidence["acceptance_root"]) == task / folder / key / "copy", "foreign_acceptance")
+    for binding in bindings:
+        receipt, _, _ = dw._load(binding, allow_missing=True)
+        if present(binding.workspace):
+            files = dw.inventory(binding.workspace, receipt["limits"], allow_empty=True, check_streams=True)["files"]
+            require(set(files) <= set(receipt["read_scope"]) | set(receipt["write_scope"]), "unknown_workspace_file")
+        run = next((r for r in record["runs"] if r["run_id"] == binding.run_id), None)
+        if not run:
+            continue
+        folder = binding.control.parent
+        delivery = db.execute("SELECT receipt_sha256 FROM deliveries WHERE run_id=?", (binding.run_id,)).fetchone()
+        if delivery:
+            sealed = delivery_artifact.SealedDelivery(binding.run_id, folder / "delivery" / binding.run_id, delivery[0])
+            verified = delivery_artifact.verify_delivery(sealed)
+            require(verified["snapshot_receipt_sha256"] == binding.receipt_sha256, "foreign_delivery")
+        process = dw._read(folder, "process.receipt.json", check_streams=True)
+        if process:
+            evidence = json.loads(process)
+            invocation = dw._read(folder, "invocation.json", check_streams=True)
+            stored = manager._run(db, binding.run_id)
+            require(evidence["tree_empty"] is True and evidence["run_id"] == binding.run_id
+                    and evidence["task_sha256"] == stored["task_sha256"] and invocation
+                    and evidence["invocation_sha256"] == dw._hash(invocation), "process_unconfirmed")
+        elif run["state"] == "FAILED" and present(folder / "termination.receipt.json"):
+            stored = manager._run(db, binding.run_id)
+            proof = manager.write_launch_end_evidence(db, stored)
+            event = manager._last_event_detail(db, stored, "FAILED")
+            require(proof.get("termination_receipt_sha256") and
+                    proof["termination_receipt_sha256"] == event.get("termination_receipt_sha256"), "process_unconfirmed")
+        else:
+            require(run["state"] in ("CANCELLED", "FAILED_PRE_SUBMIT") and
+                    not present(folder / "invocation.json"), "process_unconfirmed")
+    for root, inventory in zip(roots[1:], trees[1:]):
+        if root.parent.name == "safe-apply":
+            if inventory:
+                plan = safe_apply._backup(root, record["writeback"])
+                names = {"plan.json"} | {f"{prefix}-{i}" for prefix in ("old", "new", "backup")
+                                         for i in range(len(plan["files"]))}
+                names.update(p["stage"] for p in plan["parents"].values() if p["stage"])
+                require(_children(inventory) <= names, "unknown_backup")
+            continue
+        known = {"snapshot", "task.md", "invocation.json", "capture.json", "process.receipt.json",
+                 "termination.receipt.json", "result.json", "DONE", "tree-empty", "posts.json", "collector",
+                 "delivery", "checks", "verification", "joint", ".collect.lock", ".pending", "verify.json",
+                 "claude.prompt.txt"}
+        extra = _children(inventory) - known
+        require(not extra, "unknown_run_entry: " + ", ".join(sorted(extra)))
+
+
+def _report(db, manager, record):
+    sha = record["report_sha256"]
+    if sha is None:
+        require(record["stage"] not in ("completed", "rolled_back", "aborted"), "missing_report_pin")
+        return None
+    rid = record["integration_run_id"]
+    pin = delivery_ledger._latest_joint_report(db, rid)
+    require(valid_id(SHA256, sha) and pin and pin["report_sha256"] == sha, "report_pin_mismatch")
+    document = json.loads(dw._read(manager._directory(rid) / "joint", sha + ".json", 32 * 1024 * 1024,
+                                   check_streams=True))
+    receipt = joint_report.verify_report(document)
+    require(document["report_sha256"] == sha and receipt["acceptance_sha256"] == record["decision"]["acceptance_sha256"]
+            and all(pin[k] == receipt[k] for k in ("acceptance_sha256", "subject_sha256", "plan_sha256", "gate_sha256")),
+            "report_mismatch")
+    return document
+
+
+def _plan(db, manager, tid, now, days):
+    saved = task_archive.lookup(db, tid)
+    require(not saved or saved["cleanup"] == "pending", "already_cleaned")
+    team, cards = _bindings(db, tid)
+    record = _assess(db, manager, tid, team, cards, now)
+    require(retention_elapsed(datetime.fromisoformat(record["last_event_at"]), now, days), "not_expired")
+    roots, bindings = _roots(db, manager, team, cards, record)
+    trees = [inspect_tree(path) for path in roots]
+    require(not any(dw._git_alias(Path(key).name) for tree in trees for key in tree), "nested_repository")
+    if saved:
+        require(all(saved[k] == v for k, v in record.items()), "task_changed")
+        prior = json.loads(db.execute("SELECT manifest FROM task_retirements WHERE task_id=?", (tid,)).fetchone()[0])
+        require(len(prior) == len(trees) and all(old.get(k) == v for old, tree in zip(prior, trees)
+                                                 for k, v in tree.items()), "tree_changed")
+        record["document"] = saved["document"]
+    else:
+        _ownership(db, manager, roots, trees, bindings, record, cards)
+        record["document"] = _report(db, manager, record)
+    return record, roots, trees
+
+
+def _retire(db, record):
+    tid = record["task_id"]
+    db.execute("PRAGMA secure_delete=ON")
+    if record["kind"] == "team":
+        db.execute("DELETE FROM team_discussion_payloads WHERE task_id=?", (tid,))
+    if "team_dev_results" in _tables(db):
+        for run in record["runs"]:
+            db.execute("DELETE FROM team_dev_results WHERE run_id=?", (run["run_id"],))
+    db.execute("UPDATE task_retirements SET manifest=NULL WHERE task_id=?", (tid,))
+
+
+def _apply(manager, tid, now, days, expected):
+    from .delivery_service import DeliveryService
+
+    with ExitStack() as stack:
+        stack.enter_context(joint_handoff._writer(manager, tid))
+        if expected["kind"] == "team":
+            board = "posts-" + digest(tid)[:48]
+            stack.enter_context(joint_handoff._writer(manager, board))
+            for run in expected["runs"]:
+                key = "dev-" + digest(run["run_id"])[:48]
+                if present(manager.database.parent / "joint-locks" / ("writer-" + key + ".lock")):
+                    stack.enter_context(joint_handoff._writer(manager, key))
+        if expected["writeback"]:
+            stack.enter_context(safe_apply._locked(DeliveryService(manager), expected["integration_run_id"]))
+        with transaction(manager.database) as db:
+            record, roots, trees = _plan(db, manager, tid, now, days)
+            require(record == expected, "task_changed")
+            db.execute("""CREATE TABLE IF NOT EXISTS task_retirements (
+                       task_id TEXT PRIMARY KEY, receipt TEXT NOT NULL, sha256 TEXT NOT NULL, manifest TEXT)""")
+            raw = dump(record)
+            db.execute("INSERT OR IGNORE INTO task_retirements VALUES (?,?,?,?)", (tid, raw, digest(raw), dump(trees)))
+        # A failure from here leaves the committed receipt and the original inventory for retry.
+        with transaction(manager.database) as db:
+            require(_plan(db, manager, tid, now, days)[0] == record, "task_changed")
+            for root, tree in zip(roots, trees):
+                remove_tree(root, tree)
+            require(all(not present(path) for path in roots), "delete_failed")
+            _retire(db, record)
+
+
+def process(manager, tasks, *, now, days, apply):
+    for tid in tasks:
+        entry = dict(task_id=tid, action="keep")
+        try:
+            with closing(connect_read_only(manager.database)) as db:
+                db.execute("BEGIN")
+                record, roots, trees = _plan(db, manager, tid, now, days)
+            entry.update(stage=record["stage"], last_event_at=record["last_event_at"],
+                         run_ids=[r["run_id"] for r in record["runs"]],
+                         files=sum(len(v) == 4 for tree in trees for v in tree.values()),
+                         bytes=sum(v[2] for tree in trees for v in tree.values() if len(v) == 4))
+            if apply:
+                _apply(manager, tid, now, days, record)
+            entry.update(action="deleted" if apply else "delete")
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError,
+                RecursionError, sqlite3.Error) as exc:
+            entry["reason"] = str(exc) or type(exc).__name__
+            if entry["reason"] == "already_cleaned":
+                continue
+            if apply and "stage" in entry:
+                entry.update(reason="delete_failed", delete_error=str(exc))
+        yield entry
