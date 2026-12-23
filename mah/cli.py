@@ -272,7 +272,7 @@ def parser():
     cleanup = groups.add_parser("cleanup", allow_abbrev=False, help="列出（預設）或刪除過期的 Run 目錄與 Disposable Worktree")
     cleanup.add_argument("--older-than-days", type=int, help="預設為 privacy.retain_run_dirs_days")
     cleanup.add_argument("--apply", action="store_true", help="實際刪除；未指定時只列出，不寫入任何東西")
-    audit = groups.add_parser("audit", help="唯讀查詢派工時間軸與證據完整性", description="核對派工證據、團隊寫回後的來源與 Claude 實作模型回報")
+    audit = groups.add_parser("audit", help="唯讀查詢派工時間軸與證據完整性", description="核對派工證據、整合 Run 的驗收與決定、寫回後的來源與 Claude 實作模型回報")
     audit.add_argument("run_id")
     audit.add_argument("--json", action="store_true", help="輸出結構化稽核資料")
     models = groups.add_parser("models", help="列出模型目錄與帳號偵測結果（唯讀）")

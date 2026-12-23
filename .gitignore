@@ -405,3 +405,4 @@
 !/tests/v2/test_import_release.py
 !/tests/v2/test_joint_final_status.py
 !/mah/time_display.py
+!/tests/v2/test_audit_integration.py

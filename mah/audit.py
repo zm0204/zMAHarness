@@ -168,19 +168,26 @@ def _capture_counts(directory):
     return counts if any(value is not None for value in counts.values()) else None
 
 
-def _team_writeback(db, joint):
-    from .safe_apply import _status
-    if not joint or joint.get("version") != 2:
+def _integration(db, joint, card, grant):
+    """Follow the original approval, never a task name alone."""
+    if not joint or joint.get("version") not in (1, 2):
         return None
-    rows = db.execute("""SELECT r.run_id, d.receipt_sha256, c.content_json FROM runs r
-                         JOIN grants g USING(grant_id) JOIN cards c USING(card_id)
-                         JOIN deliveries d USING(run_id) WHERE g.approval_evidence=?""",
-                      ("derived:" + joint["joint_grant_id"],))
-    for rid, sha, card in rows:
-        task = json.loads(card)["delivery_scope"]["joint_task"]
-        if (task["kind"] == "integration" and task["joint_card_sha256"] == joint["joint_card_sha256"]
-                and (_status(db, rid) or {}).get("phase") == "applied"):
-            return rid, sha
+    team = joint["version"] == 2
+    parent = joint.get("joint_grant_id", grant["grant_id"])
+    sha = joint.get("joint_card_sha256", card["content_sha256"])
+    rows = db.execute("""SELECT r.run_id, d.receipt_sha256, c.content_json, g.approval_evidence,
+                                r.acceptance_status, d.delivery_id
+                         FROM runs r JOIN grants g USING(grant_id) JOIN cards c USING(card_id)
+                         JOIN deliveries d USING(run_id) WHERE c.task_key=? ORDER BY r.rowid DESC""",
+                      (joint["task_id"],))
+    for rid, receipt, raw, evidence, status, delivery in rows:
+        task = (json.loads(raw).get("delivery_scope") or {}).get("joint_task") or {}
+        if (task.get("integrated") and task.get("version") == joint["version"]
+                and task.get("joint_card_sha256") == sha and task.get("joint_grant_id") == parent
+                and (not team or (task.get("kind") == "integration" and evidence == "derived:" + parent))):
+            view = project(_events(db, delivery))
+            return dict(run_id=rid, receipt_sha256=receipt, acceptance_status=status,
+                        verified=view["verified"], accepted=view["accepted"])
 
 
 def _matches_writeback(root, writeback):
@@ -220,7 +227,7 @@ def audit_run(database, run_id):
         observed, run = run, {key: run[key] for key in run.keys() if key not in ("launched_at", "model_requested")}
         grant = db.execute("SELECT grant_id, card_id, status, approved_at, approved_via, used_dispatches, "
                            "max_dispatches, expires_at FROM grants WHERE grant_id=?", (run["grant_id"],)).fetchone()
-        card_row = grant and db.execute("SELECT card_id, created_at, status, content_json FROM cards WHERE card_id=?",
+        card_row = grant and db.execute("SELECT card_id, created_at, status, content_json, content_sha256 FROM cards WHERE card_id=?",
                                         (grant["card_id"],)).fetchone()
         card = {k: card_row[k] for k in ("card_id", "created_at", "status")} if card_row else None
         joint_task = None
@@ -238,7 +245,16 @@ def audit_run(database, run_id):
         events = _events(db, delivery["delivery_id"]) if delivery else []
         from .task_archive import for_run
         archived = for_run(db, run_id)
-        writeback = None if archived else _team_writeback(db, joint_task)
+        from .safe_apply import _status
+        integration = _integration(db, joint_task, card_row, grant)
+        writeback = None
+        linked = {}
+        if integration:
+            rid = integration["run_id"]
+            if rid != run_id:
+                linked["integration"] = integration
+            if not archived and (_status(db, rid) or {}).get("phase") == "applied":
+                writeback = rid, integration["receipt_sha256"]
 
     directory = database.parent.resolve() / "runs" / run_id
     integrity = dict(archive=None, source=None, result=None)
@@ -248,7 +264,7 @@ def audit_run(database, run_id):
             key: projection[key] for key in ("seq", "check_id", "verified", "verified_at", "validity", "gate", "accepted")
         }
     if archived:
-        return archived | dict(run=run, card=card, grant=dict(grant), delivery=delivery, integrity=integrity,
+        return archived | linked | dict(run=run, card=card, grant=dict(grant), delivery=delivery, integrity=integrity,
                                timeline=_timeline(card, grant, run_events, events), capture_counts=None)
     if delivery:
         sealed = SealedDelivery(run_id, directory / "delivery" / run_id, delivery["receipt_sha256"])
@@ -268,7 +284,7 @@ def audit_run(database, run_id):
         report["source_note"] = "專案另有變動或無法核對本次寫回成果。"
     optional = dict(worker_report=reported(directory, observed), failure=failure(directory, observed),
                     model_info=model_view(directory, observed), usage=usage(directory, observed))
-    return report | {key: value for key, value in optional.items() if value is not None} | display(
+    return report | linked | {key: value for key, value in optional.items() if value is not None} | display(
         database, joint_task or {})
 
 
@@ -277,8 +293,15 @@ def format_audit(report):
     worker = "合成 Worker" if run["adapter"] == "fake" else run["adapter"]
     lines = [f"派工 {run['run_id']}（{worker}／{run['template']}）",
              f"帳本紀錄的狀態：派工 {run['state']}，驗收 {run['acceptance_status']}"]
+    final = report.get("integration")
+    if final:
+        lines[-1] = f"帳本紀錄的狀態：派工 {run['state']}"
     if run["state_reason"]:
         lines[-1] += f"（派工原因 {run['state_reason']}）"
+    if final:
+        verified = "通過" if final["verified"] else "未通過或尚未驗收"
+        lines.append(f"整合 Run {final['run_id']}　獨立驗收 {verified}，作者決定 {final['accepted']}"
+                     f"（{final['acceptance_status']}）")
     if report.get("cleanup"):
         lines.append(report["message"])
     if report.get("failure"):
@@ -299,7 +322,8 @@ def format_audit(report):
     if run["parent_run_id"]:
         lines.append(f"上游派工：{run['parent_run_id']}")
     if delivery:
-        lines.append(f"  交付有效性 {delivery['validity']}，閘門 {delivery['gate'].upper()}，決定 {delivery['accepted']}")
+        decision = "" if final else f"，決定 {delivery['accepted']}"
+        lines.append(f"  交付有效性 {delivery['validity']}，閘門 {delivery['gate'].upper()}{decision}")
     checks = [f"{INTEGRITY_LABELS[key]}{INTEGRITY_STATUS[value]}" for key, value in report["integrity"].items()
               if value is not None]
     lines.append("本次即時檢查：" + ("，".join(checks) if checks else "尚無可檢查的封存或唯讀結果"))
