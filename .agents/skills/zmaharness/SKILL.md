@@ -197,5 +197,7 @@ T4 與 T5 可用 `mah route --task delegate_implement --mode worktree` 檢查具
 `--via codex_prompt` 代表「主控對話內核准」，適用任何主控。這筆紀錄由主控寫入，CLI 無法替使用者把關，因此只在使用者明確同意後執行。
 本機設定 `approval.mode = "manual_cli"` 時，主控不得執行 `grant approve`；CLI 會以結束碼 10 拒絕 `codex_prompt`。
 請把完整的 `python -B -m mah grant approve <card_id> --sha <完整 SHA-256> --via manual_cli` 交給使用者在自己的互動終端機執行並親手輸入確認碼，使用者回報完成後再派工。
+核准後依 `next_step` 接續，保留 `grant_id`。卡片全文見 `card show`，完整授權見 `grant show`。
 收到使用者同意協作的回覆後，才讀取 [references/dispatch.md](references/dispatch.md) 並照著執行。
 拒絕或只選切換主控時不讀取。
+清理前先用 `mah cleanup` 查看 `controller_changes` 與總數 `controller_change_count`。清單最多列 20 筆，主控副本有變動仍可清理。請先保存需要的檔案。

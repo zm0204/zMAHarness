@@ -53,14 +53,14 @@ def _team_commands(groups):
     prepare.add_argument("--controller-file", action="append", required=True, help="主控負責修改的既有檔案，可重複")
     prepare.add_argument("--shared-file", action="append", default=[], help="共用唯讀檔案，可重複")
     prepare.add_argument("--acceptance-only-file", action="append", default=[],
-                         help="只供主控與整合驗收讀取的既有檔案，Worker 看不到，不得兼作自測，可重複。"
+                         help="只供主控與整合驗收讀取的既有檔案，Worker 看不到，不得兼作自測，可重複。可見檔案連續三行相同會提示行號。"
                               "可以提到可見檔案和規格用詞，獨有的內容不能寫進任務、指示、發言或匯入資料")
     prepare.add_argument("--workers-file", type=Path, required=True,
                          help="兩筆 Worker JSON，各含 participant、write_scope，可指定 depends、max_rounds、"
-                              "adapter、model、effort、timeout_seconds。預設為離線替身，"
+                              "adapter、model、effort、timeout_seconds。dev_tests 每項可用 start_round 指定起始輪次。預設為離線替身，"
                               "claude-print 自己讀寫檔案，codex-exec 是提案式，修改由 mah 套用。每輪完整提示上限 256 KiB，超限不啟動")
     prepare.add_argument("--ttl-minutes", type=int, default=120, help="授權有效分鐘數，預設 120")
-    action("status", "唯讀查看團隊卡、輪次、CLI 回報模型與自測建議")
+    action("status", "唯讀查看團隊卡、輪次、CLI 回報模型、自測建議與整合前的自述提醒")
     dispatch = action("dispatch", "派指定輪次，重跑時沿用原卡。回傳巢狀過深仍記錄失敗與用量。錯誤訊息先替換匯入引用再截短")
     dispatch.add_argument("--worker", required=True, choices=("worker-1", "worker-2"), help="本輪負責人")
     dispatch.add_argument("--round", type=int, required=True, help="這位 Worker 的輪次，從 1 開始")
@@ -90,7 +90,7 @@ def _team_commands(groups):
     for cmd in (integrate, handoff):
         cmd.add_argument("--confirm-controller-sha256", help="檢閱主控檔案差異後，提供 takeover 的確認雜湊")
     action("accept", "按原計畫獨立驗收整合候選，過期後重驗同一份候選")
-    report = action("report", "顯示團隊報告、增刪行數、匯入引用提醒、每輪模型回報與自述、雜湊及修補檔路徑")
+    report = action("report", "顯示團隊報告（時間附出報告電腦的 UTC 時差）、增刪行數、匯入引用提醒、每輪模型回報與自述、雜湊及修補檔路徑")
     report.add_argument("--self-tests-file", type=Path,
                         help="選填開發自測 JSON，按 controller、worker-1、worker-2 列出 [{test_id, status}]")
     for name, label in (("apply", "作者明確「採納並套用」後寫回"), ("reject", "記錄作者拒絕，不寫回")):
@@ -154,7 +154,7 @@ def parser():
     joint_prepare.add_argument("--worker-timeout", type=int, metavar="SECONDS",
                                help=f"Worker 逾時秒數（1～{TEMPLATE_TIMEOUTS[DELEGATE_TEMPLATE]}，"
                                     "真實 Worker 預設 180，離線替身預設 60）")
-    for action, text in (("status", "目前狀態與下一步"), ("accept-worker", "主控驗收 Worker 的部分，收件自述與新封存結果會遮蔽敏感值"),
+    for action, text in (("status", "目前狀態與下一步，結案後只列結果及稽核指令"), ("accept-worker", "主控驗收 Worker 的部分，收件自述與新封存結果會遮蔽敏感值"),
                          ("integrate", "封存並由 mah 確定性整合，過安全閘門"),
                          ("accept", "依核准時凍結的計畫做獨立驗收，過期後可重驗"), ("recover", "寫回中斷時復原")):
         detail = text + ("，含 CLI 回報模型" if action in ("status", "accept-worker") else "")
@@ -167,7 +167,7 @@ def parser():
                                 help="必須與核准卡相同，預設為離線替身")
     joint_dispatch.add_argument("--edits-file", type=Path,
                                 help="離線替身 Worker 的修改內容 JSON：{相對路徑: 文字}")
-    joint_report = joint.add_parser("report", description="顯示驗收、匯入引用提醒與 CLI 回報模型，都不影響採納", help="產生交給使用者決定的報告")
+    joint_report = joint.add_parser("report", description="顯示驗收時間與 UTC 時差、匯入引用提醒及 CLI 回報模型", help="產生交給使用者決定的報告")
     joint_report.add_argument("--task-id", required=True, help="出卡時的共同開發任務代號")
     joint_report.add_argument("--summary-file", type=Path, help="選填，報告摘要 JSON")
     for action, text in (("apply", "使用者明確「採納並套用」後寫回"), ("reject", "使用者拒絕，不寫回")):
@@ -201,7 +201,7 @@ def parser():
     prepare.add_argument("--run-id")
     prepare.add_argument("--timeout", type=int, default=TEMPLATE_TIMEOUTS[DELEGATE_TEMPLATE])
     prepare.add_argument("--ttl-minutes", type=int)
-    check = groups.add_parser("preflight", help="出卡前的唯讀可行性檢查")
+    check = groups.add_parser("preflight", description="逐項列出檢查結果。未檢查或無法確認的額度不代表可用，不呼叫模型。", help="出卡前的唯讀可行性檢查")
     check.add_argument("--repo", type=Path, required=True)
     check.add_argument("--adapter", choices=dispatchable_names(), default=DEFAULTS["defaults"]["review"]["adapter"])
     check.add_argument("--model", help="選填；指定時一併檢查 Adapter 是否接受這個模型 ID")
@@ -214,7 +214,7 @@ def parser():
     show.add_argument("--json", action="store_true", help="供主控讀取帳本中的卡片與核准雜湊")
     card.add_parser("reject").add_argument("card_id")
     grant = groups.add_parser("grant").add_subparsers(dest="action", required=True)
-    approve = grant.add_parser("approve", allow_abbrev=False)
+    approve = grant.add_parser("approve", allow_abbrev=False, description="核准後列出代號、雜湊、期限與下一步。全文請用 card show。")
     approve.add_argument("card_id")
     approve.add_argument("--sha", required=True)
     approve.add_argument("--via", required=True, choices=("manual_cli", "codex_prompt"))
@@ -269,10 +269,11 @@ def parser():
             command.add_argument('--output', type=Path, required=True)
         if action == 'override':
             command.add_argument('--decision-file', type=Path, required=True)
-    cleanup = groups.add_parser("cleanup", allow_abbrev=False, help="列出（預設）或刪除過期的 Run 目錄與 Disposable Worktree")
+    cleanup = groups.add_parser("cleanup", allow_abbrev=False,
+                                description="預覽主控副本的變動路徑（最多 20 筆）及保留原因。副本變動仍可清理。", help="列出（預設）或刪除過期的 Run 目錄與 Disposable Worktree")
     cleanup.add_argument("--older-than-days", type=int, help="預設為 privacy.retain_run_dirs_days")
     cleanup.add_argument("--apply", action="store_true", help="實際刪除；未指定時只列出，不寫入任何東西")
-    audit = groups.add_parser("audit", help="唯讀查詢派工時間軸與證據完整性", description="核對派工證據、團隊寫回後的來源與 Claude 實作模型回報，查看已遮蔽的提案筆數與副本位置")
+    audit = groups.add_parser("audit", help="唯讀查詢派工時間軸與證據完整性", description="核對派工證據、整合 Run 的驗收與決定、寫回後的來源與 Claude 實作模型回報，查看已遮蔽的提案筆數與副本位置")
     audit.add_argument("run_id")
     audit.add_argument("--json", action="store_true", help="輸出結構化稽核資料")
     models = groups.add_parser("models", help="列出模型目錄與帳號偵測結果（唯讀）")
@@ -581,7 +582,21 @@ def approve(ledger, args, mode):
         _confirm(prompt, "APPROVE", card["card_id"])
         evidence = "interactive_terminal_confirmation"
     grant_id = ledger.approve(args.card_id, args.sha, via=args.via, evidence=evidence)
-    output(grant_view(ledger.get_grant(grant_id), args.config))
+    from .time_display import display_time
+
+    grant = ledger.get_grant(grant_id)
+    scope = json.loads(grant["dispatch_scope_json"] or "{}")
+    joint = ((scope or {}).get("delivery_scope") or {}).get("joint_task") or {}
+    step = f"mah dispatch --grant {grant_id} --help"
+    if joint:
+        if joint.get("version") == 2:
+            step = f"mah team status --task-id {joint['task_id']} --controller-id <主控代號>"
+        else:
+            step = f"mah joint status --task-id {joint['task_id']}"
+    output(dict(grant_id=grant_id, card_id=grant["card_id"], content_sha256=grant["content_sha256"],
+                expires_at=grant["expires_at"], expires_at_local=display_time(grant["expires_at"]),
+                next_step=_command_hint(step, args.config),
+                show_card=_command_hint("mah card show " + grant["card_id"], args.config)))
 
 
 def dispatch_run(manager, config, args):
@@ -791,11 +806,18 @@ def _command_hint(text, config_path):
     path = str(config_path)
     quoted = "'" + path.replace("'", "''") + "'" if os.name == "nt" else shlex.quote(path)
     prefix = f"python -B -m mah --config {quoted} "
-    return re.sub(r"mah (?=(?:team|joint|grant|audit|card|isolation)\b)", lambda _: prefix, text)
+    return re.sub(r"mah (?=(?:team|joint|grant|audit|card|isolation|dispatch)\b)", lambda _: prefix, text)
 
 
 def _team_output(result, config_path):
-    """Format only command hints. Leave evidence and participant text untouched."""
+    """Add local labels and format commands without altering the signed payloads."""
+    from .time_display import display_time
+
+    if isinstance(result, dict):
+        for row in (result, result.get("integration") or {}):
+            for key in ("expires_at", "grant_expires_at", "acceptance_expires_at", "verified_at"):
+                if isinstance(row.get(key), str):
+                    row[key + "_local"] = display_time(row[key])
     if config_path is not None and isinstance(result, dict):
         def format_hints(row, keys):
             for key in keys:

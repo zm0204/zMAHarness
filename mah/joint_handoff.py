@@ -280,7 +280,7 @@ def takeover(manager, storage, task_id, *, controller, lease=None, intent=None, 
         return result
 
 
-def _terminal(db, tid, saved):
+def _terminal(db, tid, saved, *, detail=False):
     """List and anonymous status read the ledger only, without scanning or repairing a workspace."""
     from . import joint_service, safe_apply
 
@@ -296,6 +296,8 @@ def _terminal(db, tid, saved):
                 and scope["snapshot"]["run_id"] == rid):
             step = joint_service._writeback_step(accepted.lower(), safe_apply._status(db, rid))
             if step != "recover_apply":
+                if detail:
+                    return dict(next=step, integration_run_id=rid, next_instruction=f"請用 mah audit {rid} 查看整合與決定。")
                 return step
 
 
@@ -433,8 +435,9 @@ def _command(manager, storage, args, invoke):
             db.execute("BEGIN")
             head, _, saved = _journal(db, tid)
             if head:
-                return dict(task_id=tid, controller=head.controller_id, epoch=head.handoff_epoch,
-                            next=_terminal(db, tid, saved) or "takeover") | _references(manager.database, db, saved)
+                outcome = _terminal(db, tid, saved, detail=True)
+                return (dict(task_id=tid, controller=head.controller_id, epoch=head.handoff_epoch)
+                        | (outcome or dict(next="takeover")) | _references(manager.database, db, saved))
         return invoke()
     reading = action == "status"
     with nullcontext() if reading else _writer(manager, tid):
@@ -474,7 +477,7 @@ def _command(manager, storage, args, invoke):
                 closed = _closed(db, head, saved)
                 if closed:
                     require(action == "status", "Action blocked. Writeback has stopped")
-                    return closed
+                    return closed | _terminal(db, tid, saved, detail=True)
                 result = _takeover(manager, storage, head, events, saved, args.controller, args.lease,
                                    restore=action == "report")
                 if action == "status":
@@ -484,6 +487,8 @@ def _command(manager, storage, args, invoke):
                     from . import joint_service
 
                     status = invoke()
+                    if "integration_run_id" in status and status["next"] == result["next"]:
+                        return status
                     joint = joint_service._scope(manager, status["card_id"])["joint_task"]
                     if result["next"] not in ("accept", "clock_error"):
                         status.pop("next_instruction", None)

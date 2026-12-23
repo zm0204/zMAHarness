@@ -354,6 +354,44 @@ def _children(tree, folder="."):
     return {Path(key).name for key in tree if key != "." and Path(key).parent == Path(folder)}
 
 
+def _review_files(review, tree, prefix, item, team):
+    """Identify foreign paths before the full archive verifiers reject the layout."""
+    trees = team_stage.TREES if team else ("controller", "candidate")
+    patches = team_stage.PATCHES if team else candidate_review.PATCHES
+    expected = {team_stage.RECEIPT if team else candidate_review.RECEIPT, "SEALED",
+                *candidate_review.CONTROLS, *patches.values()}
+    for role in trees:
+        name = role + ".manifest.json"
+        expected.add(name)
+        expected.update(role + "/" + path for path in candidate_review._document(review, name)["files"])
+    for role in team_stage.WORKERS if team else ("worker",):
+        receipt = candidate_review._document(review / role, "delivery.receipt.json")
+        expected.update(role + "/" + path for path in (*receipt["files"], "delivery.receipt.json", "SEALED"))
+    if team and "confirmations" in item:
+        for row in item["confirmations"]:
+            role = row["participant"]
+            require(role in team_stage.WORKERS, "foreign_confirmation")
+            base = "confirmations/" + role + "/"
+            expected.add(base + "snapshot.receipt.json")
+            snapshot = candidate_review._document(review, base + "snapshot.receipt.json")
+            expected.update(base + "workspace/" + path for path in snapshot["modes"])
+    task_files.known(task_files.files(tree, prefix), expected, prefix)
+
+
+def _controller_changes(task, tree, binding, reference):
+    workspace = binding.workspace.relative_to(task)
+    if reference is None:
+        reference = dw._load(binding, allow_missing=True)[2]["files"]
+    current = task_files.files(tree, workspace)
+    changed = current.symmetric_difference(reference)
+    for name in current.intersection(reference):
+        expected = reference[name]
+        size = tree[(workspace / name).as_posix()][2]
+        if size != expected["bytes"] or dw._hash(task_files.read(binding.workspace, name)) != expected["sha256"]:
+            changed.add(name)
+    return dict(controller_changes=sorted(changed)[:20], controller_change_count=len(changed))
+
+
 def _reviews(task, tree, cards, team, controller):
     """A randomized preflight folder alone is not evidence of ownership."""
     tid = cards[0][0]["task_key"]
@@ -362,13 +400,17 @@ def _reviews(task, tree, cards, team, controller):
     folder = "reviews" if team else "review-archive"
     name = team_stage.RECEIPT if team else candidate_review.RECEIPT
     candidates = {}
+    reference = None
+    latest = None
     for key in _children(tree, folder):
         base = task / folder / key
         if not team and key == tid:
             review = base
         else:
-            require(re.fullmatch("[a-f0-9]{32}", key) and
-                    _children(tree, base.relative_to(task)) == {tid}, "unknown_review")
+            prefix = base.relative_to(task)
+            require(re.fullmatch("[a-f0-9]{32}", key), "無法確認審查目錄 " + prefix.as_posix())
+            task_files.known(_children(tree, prefix), {tid}, prefix)
+            require(_children(tree, prefix) == {tid}, "缺少審查紀錄 " + prefix.as_posix())
             review = base / tid
         raw = dw._read(review, name, 32 * 1024 * 1024, check_streams=True)
         item = json.loads(raw)
@@ -376,6 +418,8 @@ def _reviews(task, tree, cards, team, controller):
                 and item["controller_run_id"] == controller.run_id, "foreign_review")
         # A failed preflight may have sealed a candidate before a card could be issued.
         sha = pinned.get(review, dw._hash(raw))
+        prefix = review.relative_to(task)
+        _review_files(review, tree, prefix, item, team)
         if team:
             team_stage.verify_team_candidate(team_stage.SealedTeamCandidate(review, sha))
         else:
@@ -383,7 +427,12 @@ def _reviews(task, tree, cards, team, controller):
                                                                               review, sha))
         manifest = candidate_review._document(review, "candidate.manifest.json")
         candidates[dw._digest(manifest)] = manifest["files"]
-    return candidates
+        # Prefer the integration card. Without one use the most recent verified preflight seal.
+        order = (review in pinned, tree[(prefix / "SEALED").as_posix()][3], key)
+        if latest is None or order > latest:
+            latest = order
+            reference = candidate_review._document(review, "controller.manifest.json")["files"]
+    return candidates, reference
 
 
 def _ownership(db, manager, roots, trees, bindings, record, cards):
@@ -412,9 +461,9 @@ def _ownership(db, manager, roots, trees, bindings, record, cards):
             "SELECT 1 FROM deliveries WHERE run_id=? AND delivery_id=?",
             (record["integration_run_id"], item["delivery_id"])).fetchone(), "foreign_decision")
     for folder in ("work", "integration", "integrated-work"):
-        require(_children(tree, folder) <= {b.run_id for b in bindings if b.worktree_root == task / folder},
-                "unbound_workspace")
-    candidates = _reviews(task, tree, cards, team, bindings[0])
+        task_files.known(_children(tree, folder), {b.run_id for b in bindings if b.worktree_root == task / folder},
+                         folder)
+    candidates, reference = _reviews(task, tree, cards, team, bindings[0])
     inventories = dict(zip(roots, trees))
     accepted = {}
     record["snapshot_extra_files"] = 0
@@ -499,6 +548,7 @@ def _ownership(db, manager, roots, trees, bindings, record, cards):
                         name = f"{label}-{i}"
                         if name in inventory:
                             task_files.read(root, name, entry[field]["sha256"])
+    return reference
 
 
 def _reports(db, manager, record, saved=None):
@@ -533,7 +583,7 @@ def _reports(db, manager, record, saved=None):
     return documents
 
 
-def _plan(db, manager, tid, now, days):
+def _plan(db, manager, tid, now, days, *, preview=None):
     saved = task_archive.lookup(db, tid)
     require(not saved or saved["cleanup"] == "pending", "already_cleaned")
     team, cards = _bindings(db, tid)
@@ -552,7 +602,9 @@ def _plan(db, manager, tid, now, days):
         if "snapshot_extra_files" in saved:
             record["snapshot_extra_files"] = saved["snapshot_extra_files"]
     else:
-        _ownership(db, manager, roots, trees, bindings, record, cards)
+        reference = _ownership(db, manager, roots, trees, bindings, record, cards)
+        if preview is not None:
+            preview.update(_controller_changes(roots[0], trees[0], bindings[0], reference))
     task_archive.attach(record, _reports(db, manager, record, saved))
     return record, roots, trees
 
@@ -612,7 +664,7 @@ def process(manager, tasks, *, now, days, apply):
         try:
             with closing(connect_read_only(manager.database)) as db:
                 db.execute("BEGIN")
-                record, roots, trees = _plan(db, manager, tid, now, days)
+                record, roots, trees = _plan(db, manager, tid, now, days, preview=entry)
             entry.update(stage=record["stage"], last_event_at=record["last_event_at"],
                          run_ids=[r["run_id"] for r in record["runs"]],
                          snapshot_extra_files=record.get("snapshot_extra_files", 0),

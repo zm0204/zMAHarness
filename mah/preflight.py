@@ -125,7 +125,7 @@ def common_checks(repo, config_path=None):
 
 
 def adapter_checks(config, adapter, repo_root=None, *, quota_state=None, check_codex_quota=True,
-                   model=None, providers=None):
+                   model=None, providers=None, checks=None):
     """Read-only per-adapter checks: enabled, executable lookup & location, subscription login, and codex quota."""
     reasons = []
     enabled = adapter_enabled(config, adapter) if config is not None else False
@@ -140,12 +140,16 @@ def adapter_checks(config, adapter, repo_root=None, *, quota_state=None, check_c
         reasons.append(executable_missing_reason(adapter) or f"找不到 {adapter} 的 Worker 執行檔，請安裝或檢查本機設定。")
     elif executable is not None:
         roots = (repo_root, config.values["paths"]["worktree_root"], config.database.parent / "runs")
-        if inside_roots(executable, roots):
+        unsafe = inside_roots(executable, roots)
+        if checks is not None:
+            checks["執行檔位置"] = "未通過" if unsafe else "通過"
+        if unsafe:
             reasons.append(EXECUTABLE_INSIDE_PROJECT.format(path=Path(executable).resolve()))
         elif adapter == "codex-exec" and not check_codex_quota:
             reasons.extend(codex_login_reasons(executable))
         else:
-            reasons.extend(login_reasons(adapter, executable, cwd=query_cwd(config), quota_state=quota_state))
+            details = {"checks": checks} if checks is not None else {}
+            reasons.extend(login_reasons(adapter, executable, cwd=query_cwd(config), quota_state=quota_state, **details))
 
     provider_checks = None
     pcheck = preflight_check(adapter)
@@ -185,18 +189,30 @@ def preflight(repo, adapter, config_path=None, model=None):
 
     common = common_checks(repo, config_path)
     reasons.extend(common.reasons)
+    checks = {"Git 專案": "通過" if common.repo_root else "未通過",
+              "設定檔": "通過" if common.config_found and common.config is not None else "未通過",
+              "沙盒重新導向": "已偵測到" if common.sandbox_redirect_detected else "未偵測到",
+              "執行檔位置": "未檢查", "訂閱登入": "未檢查", "剩餘額度": "未檢查",
+              "模型代號": "未指定" if model is None else ("通過" if valid_model else "未通過"),
+              "實際模型呼叫": "未執行"}
     checked = adapter_checks(
         common.config,
         adapter,
         common.repo_root,
-        model=model if valid_model else None,
+        model=model if valid_model else None, checks=checks,
     )
+    checks["轉接器啟用"] = "未檢查" if common.config is None else ("通過" if checked.enabled else "未通過")
+    checks["執行檔"] = {None: "未檢查", True: "通過", False: "未通過"}[checked.executable_found]
     reasons.extend(checked.reasons)
     billing = None
     billing_notice = None
     if model is not None and adapter != "openai-api":
         billing = "subscription"
+    if checked.provider_checks is not None:
+        checks["供應商設定"] = "未通過" if checked.provider_checks.reasons else "通過"
     if checked.provider_checks is not None and (model is None or valid_model):
+        for name, provider in checked.provider_checks.by_provider.items():
+            checks["供應商 " + name] = "未通過" if provider.reasons else "通過"
         for p_report in checked.provider_checks.by_provider.values():
             reasons.extend(p_report.reasons)
         if valid_model and len(checked.provider_checks.by_provider) == 1:
@@ -205,6 +221,7 @@ def preflight(repo, adapter, config_path=None, model=None):
             billing_notice = p_report.billing_notice
 
     report = {
+        "checks": checks,
         "repo_root": common.repo_root,
         "config_path": str(common.config_path),
         "config_found": common.config_found,

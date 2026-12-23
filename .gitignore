@@ -406,3 +406,9 @@
 !/tests/v2/test_imported_output.py
 !/mah/import_echo.py
 !/tests/v2/test_import_release.py
+!/tests/v2/test_joint_final_status.py
+!/mah/time_display.py
+!/tests/v2/test_audit_integration.py
+!/tests/v2/test_cleanup_preview.py
+!/tests/v2/test_deferred_tests.py
+!/tests/v2/test_visible_overlap.py

@@ -95,6 +95,9 @@ class JointOutputTests(unittest.TestCase):
                        "--report-sha256", report["report_sha256"])
         self.assertEqual(applied["phase"], "applied")
         self.assertEqual(applied["next"], "done")
+        final = call("status")
+        self.assertNotIn("joint", final)
+        self.assertIn("audit " + rid, final["next_instruction"])
 
     def test_non_utf8_logs_do_not_bypass_archived_evidence_checks(self):
         case = self.fixture(test_joint_review.JointReviewTests)

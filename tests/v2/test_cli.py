@@ -116,7 +116,9 @@ class CliTests(unittest.TestCase):
                     allowed_targets=[{"adapter": "agy-print", "model": "gemini-3.8-flash-low", "effort_max": "low"}],
                 )
                 approved = self.check(0, "grant", "approve", template, "--sha", digest, "--via", "codex_prompt")
-                self.assertEqual(json.loads(approved.stdout)["dispatch_scope"]["timeout_seconds"], timeout)
+                grant_id = json.loads(approved.stdout)["grant_id"]
+                shown = json.loads(self.check(0, "grant", "show", grant_id).stdout)
+                self.assertEqual(shown["dispatch_scope"]["timeout_seconds"], timeout)
 
     def test_agy_worktree_card_create_exits_17_without_card_or_grant(self):
         from mah.adapters.registry import AGY_WORKTREE_REFUSED
@@ -156,6 +158,8 @@ class CliTests(unittest.TestCase):
         args = ("grant", "approve", "demo-1", "--via", "codex_prompt")
         self.check(10, *args, "--sha", digest[:16])
         grant = json.loads(self.check(0, *args, "--sha", digest).stdout)
+        self.assertEqual(grant["content_sha256"], digest)
+        grant = json.loads(self.check(0, "grant", "show", grant["grant_id"]).stdout)
         self.assertEqual((grant["approved_via"], grant["approval_evidence"], grant["status"],
                           grant["max_dispatches"], grant["used_dispatches"]),
                          ("codex_prompt", "對話內核准", "ACTIVE", 1, 0))
@@ -176,7 +180,11 @@ class CliTests(unittest.TestCase):
         grant = self.approve()
         grant_id = grant["grant_id"]
         view = json.loads(self.check(0, "grant", "show", grant_id).stdout)
-        self.assertEqual(view, grant)
+        self.assertNotIn("dispatch_scope", grant)
+        self.assertNotIn("allowed_targets", grant)
+        self.assertIn("card show demo-1", grant["show_card"])
+        self.assertEqual({k: view[k] for k in ("grant_id", "content_sha256", "expires_at", "card_id")},
+                         {k: grant[k] for k in ("grant_id", "content_sha256", "expires_at", "card_id")})
         self.assertEqual(view["approval_evidence"], "interactive_terminal_confirmation")
         self.assertEqual(view["approved_via"], "manual_cli")
         self.assertEqual(view["card_id"], "demo-1")

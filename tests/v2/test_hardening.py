@@ -214,6 +214,7 @@ class ApprovalModeTests(Scratch):
         approved = self.cli(config, *args, "--via", "manual_cli", console="confirm")
         self.assertEqual(approved.returncode, 0, approved.stderr)
         grant = json.loads(approved.stdout[approved.stdout.index("\n{") + 1:])
+        grant = json.loads(self.cli(config, "grant", "show", grant["grant_id"]).stdout)
         self.assertEqual((grant["approved_via"], grant["approval_evidence"]),
                          ("manual_cli", "interactive_terminal_confirmation"))
 
@@ -671,7 +672,7 @@ class LoginStatusTests(Scratch):
         with patch("mah.login_status._status", side_effect=subprocess.TimeoutExpired(["codex"], 20)):
             self.assertIn("TimeoutExpired", login_status.codex_login_reasons(Path("codex.exe"))[0])
 
-    def test_preflight_report_carries_login_reason_without_new_fields(self):
+    def test_preflight_report_carries_login_reason_and_checks(self):
         repo = git_repo(self.root / "repo", {"a.txt": "a\n"})
         native = self.root / "bin" / ("claude.exe" if os.name == "nt" else "claude")
         native.parent.mkdir()
@@ -688,6 +689,8 @@ class LoginStatusTests(Scratch):
         self.assertEqual(len(report["reasons"]), 1)
         self.assertIn("claude auth login", report["reasons"][0])
         self.assertNotIn("login", set(report))
+        self.assertEqual(report["checks"]["訂閱登入"], "未通過")
+        self.assertEqual(report["checks"]["剩餘額度"], "未檢查")
 
 
 # The real account/rateLimits/read reply shape from codex-cli 0.169.0 (identifiers removed).
@@ -825,7 +828,7 @@ class CodexQuotaTests(Scratch):
             self.assertNotIn("reset_usage", text, source)
 
     @unittest.skipUnless(os.name == "nt", "codex must resolve to a native .exe on Windows")
-    def test_preflight_report_carries_quota_reason_without_new_fields(self):
+    def test_preflight_report_carries_quota_reason_and_checks(self):
         repo = git_repo(self.root / "repo", {"a.txt": "a\n"})
         native = self.root / "bin" / "codex.exe"
         native.parent.mkdir()
@@ -839,10 +842,12 @@ class CodexQuotaTests(Scratch):
             report = preflight(repo, "codex-exec", config)
         self.assertFalse(report["ok"])
         reason, = report["reasons"]
+        self.assertEqual(report["checks"]["訂閱登入"], "通過")
+        self.assertEqual(report["checks"]["剩餘額度"], "已用完")
         self.assertTrue(reason.startswith("ChatGPT 額度已用完，重設時間 "))
         self.assertEqual(set(report), {"repo_root", "config_path", "config_found", "adapter", "adapter_enabled",
                                        "adapter_executable_found", "sandbox_redirect_detected",
-                                       "needs_unsandboxed_dispatch", "ok", "reasons"})
+                                       "needs_unsandboxed_dispatch", "ok", "reasons", "checks"})
         for reply in (None, {"id": 2, "result": {"ordinaryUsageAllowed": True}}):
             with self.subTest(reply=reply), patch("mah.login_status._status", return_value=signed_in), \
                     patch("mah.login_status._quota_reply", return_value=reply):

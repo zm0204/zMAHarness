@@ -431,6 +431,8 @@ def _guidance(manager, parent, controller_id, state, runs, discussion, *, db, no
         if pending:
             state.update(can_integrate=False, integration_reason="controller_edit")
             return dict(stage="developing", next="controller_edit", next_step="mah team status" + flags, **pending)
+        if any(post.get("review_statement") for post in discussion["processed"].values()):
+            result["message"] = result.get("message", "") + "整合前請核對各輪 Worker 自述的風險或未解問題。"
     if not head:
         return result
     command = result["next_step"]
@@ -445,7 +447,7 @@ def _guidance(manager, parent, controller_id, state, runs, discussion, *, db, no
         if review:
             result.update(next="review_controller_changes",
                           next_step=command + " --confirm-controller-sha256 <已檢閱的完整雜湊>",
-                          message="請逐檔檢閱差異，確認後才可填入 controller_review_sha256 整合", **review)
+                          message=result.get("message", "") + "請逐檔檢閱差異，確認後才可填入 controller_review_sha256 整合", **review)
             return result
     labels = {"status": "inspect", "accept-worker": "accept_worker", "decide": "await_user_decision",
               "post": "resolve_dispute", "recover": "recover_apply"}
@@ -492,8 +494,8 @@ def _dispatch_step(flags, spec, worker):
 
 
 def _recommend_round(worker):
-    return worker["can_dispatch"] and (not worker.get("dev_tests") or worker["stale"]
-                                       or worker.get("dev_test_reminder"))
+    due = any(test["status"] != "deferred" for test in worker.get("dev_tests", ()))
+    return worker["can_dispatch"] and (not due or worker["stale"] or worker.get("dev_test_reminder"))
 
 
 def _next(state, runs, discussion, team, flags, *, leased):
@@ -571,7 +573,7 @@ def _next(state, runs, discussion, team, flags, *, leased):
             return step("mah team status" + flags, message=f"請先查看 {role} 的自測結果。{advice}")
     if state["can_integrate"]:
         note = {"message": "整合前請先檢閱程式，自測不算驗收。"} if any(
-            w.get("dev_tests") for w in state["workers"].values()) else {}
+            t["status"] != "deferred" for w in state["workers"].values() for t in w.get("dev_tests", ())) else {}
         return step("mah team integrate" + flags, **note)
     for spec in team["workers"]:
         role = spec["participant"]

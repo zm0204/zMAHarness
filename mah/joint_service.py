@@ -227,10 +227,23 @@ def stable_read(manager, read):
 
 
 def status(manager, storage, task_id, *, include_checkpoint=False):
-    if isinstance(manager.ledger, _StatusLedger):
-        return _status(manager, storage, task_id, include_checkpoint)
     reader = status_reader(manager)
-    return stable_read(reader, lambda: _status(reader, storage, task_id, include_checkpoint))
+    if isinstance(manager.ledger, _StatusLedger):
+        result = _status(reader, storage, task_id, include_checkpoint)
+    else:
+        result = stable_read(reader, lambda: _status(reader, storage, task_id, include_checkpoint))
+    # Handoff observation needs the full evidence even when the public view is final.
+    if include_checkpoint or result.get("next") not in ("done", "rejected", "expired_unapplied", "writeback_stopped"):
+        return result
+    if not result.get("integration"):
+        return result
+    run = result["integration"]["run_id"]
+    hint = result.get("next_instruction", "") + f"請用 mah audit {run} 查看整合與決定。"
+    final = dict(task_id=task_id, card_id=result["card_id"], next=result["next"], applied=result["applied"],
+                 integration_run_id=run, next_instruction=hint)
+    if "imports" in result:
+        final.update(import_context.display(reader.database, result))
+    return final
 
 
 def _status(manager, storage, task_id, include_checkpoint):
