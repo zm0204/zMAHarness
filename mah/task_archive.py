@@ -3,7 +3,19 @@ import json
 from pathlib import Path
 
 from . import import_context, joint_report
-from .ledger import LedgerError, digest
+from .ledger import LedgerError, digest, dump
+
+
+def documents(record):
+    if not record or not record["document"]:
+        return []
+    return [*record.get("previous_documents", []), record["document"]]
+
+
+def attach(record, reports):
+    record["document"] = reports[-1] if reports else None
+    if reports:
+        record.update(report_sha256=reports[-1]["report_sha256"], previous_documents=reports[:-1])
 
 
 def lookup(db, task_id):
@@ -15,6 +27,13 @@ def lookup(db, task_id):
     if row["task_id"] != task_id or digest(row["receipt"]) != row["sha256"]:
         raise LedgerError(20, "請核對任務代號與清理紀錄")
     result = json.loads(row["receipt"])
+    if "previous_documents" not in result:
+        extra = db.execute("SELECT value FROM schema_meta WHERE key=?", ("task.reports." + task_id,)).fetchone()
+        if extra:
+            supplement = json.loads(extra[0])
+            attach(result, supplement["documents"])
+            if digest(dump(result)) != supplement["receipt_sha256"]:
+                raise LedgerError(20, "請核對歷史報告與清理紀錄")
     pending = row["manifest"] is not None
     note = "詳細內容清理中，請接續 mah cleanup --apply" if pending else "詳細內容已清理，保留帳本與作者決定"
     return result | dict(cleanup="pending" if pending else "cleaned", next_step=note, message=note)
@@ -35,14 +54,19 @@ def for_run(db, run_id):
 
 def display(record, database, *, report=False):
     result = record.copy()
-    document = result.pop("document")
-    if report and document:
-        receipt = joint_report.verify_report(document)
-        if receipt.get("imports") != record.get("imports"):
-            raise LedgerError(20, "報告與匯入參考資料不符")
-        if document["report_sha256"] != result["report_sha256"]:
+    result.pop("document")
+    result.pop("previous_documents", None)
+    if report and record["document"]:
+        history = []
+        for document in documents(record):
+            receipt = joint_report.verify_report(document)
+            if receipt.get("imports") != record.get("imports"):
+                raise LedgerError(20, "報告與匯入參考資料不符")
+            history.append(dict(text=document["text"], report_sha256=document["report_sha256"]))
+        if history[-1]["report_sha256"] != result["report_sha256"]:
             raise LedgerError(20, "報告與清理紀錄不符")
-        result.update(text=document["text"], blockers=document["receipt"]["blockers"])
+        result.update(**history[-1], reports=history, archived=True, blockers=record["document"]["receipt"]["blockers"],
+                      next_step="歷史報告僅供查閱，不能再採納。" + result["next_step"])
     return result | import_context.display(database, record)
 
 
@@ -66,7 +90,7 @@ def decided_report(manager, db, task_id, version, card_sha=None):
             return None
         if not record["report_sha256"]:
             return None
-        document = task_cleanup._report(db, manager, record)
+        document = task_cleanup._reports(db, manager, record)[-1]
         return dict(text=document["text"], report_sha256=record["report_sha256"], archived=True,
                     next_step="任務已結束，這份歷史報告僅供查閱，不能再採納") | import_context.display(manager.database, record)
 

@@ -20,7 +20,7 @@ from test_import_context import ImportContextCase, NOTE, OLD
 from test_team_dev_tests import DevelopmentCase, ONE
 
 
-class RetentionTests(ImportContextCase):
+class RetentionCase(ImportContextCase):
     def clean_at(self, ref, instant):
         self.clock.return_value = instant
         return json.loads(self.cli("import", "cleanup", ref[:32], "--task-finished-at", OLD, "--apply"))
@@ -80,6 +80,8 @@ class RetentionTests(ImportContextCase):
         self.assert_private()
         self.assertNotIn(NOTE.encode(), self.db.read_bytes())
 
+
+class RetentionTests(RetentionCase):
     def test_apply_then_retire_task_before_review(self):
         ref = self.reported()
         self.call("apply", *self.decision)

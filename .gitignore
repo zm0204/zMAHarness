@@ -363,6 +363,7 @@
 !/mah/task_files.py
 !/mah/isolated_staging.py
 !/tests/v2/test_task_cleanup.py
+!/tests/v2/test_cleanup_reports.py
 !/tests/v2/test_provider_capabilities.py
 !/tests/v2/test_provider_usage.py
 !/tests/v2/test_task_retention.py

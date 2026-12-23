@@ -463,22 +463,36 @@ def _ownership(db, manager, roots, trees, bindings, record, cards):
                             task_files.read(root, name, entry[field]["sha256"])
 
 
-def _report(db, manager, record):
-    sha = record["report_sha256"]
-    if sha is None:
-        require(record["stage"] not in ("completed", "rolled_back", "aborted"), "missing_report_pin")
-        return None
+def _reports(db, manager, record, saved=None):
+    """Reconcile every publication in event order, including superseded acceptances."""
     rid = record["integration_run_id"]
-    pin = delivery_ledger._latest_joint_report(db, rid)
-    require(valid_id(SHA256, sha) and pin and pin["report_sha256"] == sha, "report_pin_mismatch")
-    document = json.loads(dw._read(manager._directory(rid) / "joint", sha + ".json", 32 * 1024 * 1024,
-                                   check_streams=True))
-    receipt = joint_report.verify_report(document)
-    require(receipt.get("imports") == record.get("imports"), "report_imports_mismatch")
-    require(document["report_sha256"] == sha and receipt["acceptance_sha256"] == record["decision"]["acceptance_sha256"]
-            and all(pin[k] == receipt[k] for k in ("acceptance_sha256", "subject_sha256", "plan_sha256", "gate_sha256")),
-            "report_mismatch")
-    return document
+    pins = task_files.pins(db, rid)
+    decision_sha = record["report_sha256"]
+    if decision_sha:
+        require(pins and pins[-1]["report_sha256"] == decision_sha, "決定與最後發布的報告不符")
+    else:
+        require(record["stage"] not in ("completed", "rolled_back", "aborted"), "missing_report_pin")
+    existing = {doc["report_sha256"]: doc for doc in task_archive.documents(saved)}
+    documents = []
+    for pin in pins:
+        sha = pin["report_sha256"]
+        require(valid_id(SHA256, sha), "報告雜湊無效")
+        document = existing.pop(sha, None)
+        if document is None:
+            document = json.loads(task_files.read(manager._directory(rid), "joint/" + sha + ".json"))
+        receipt = joint_report.verify_report(document)
+        require(receipt.get("imports") == record.get("imports"), "報告與匯入參考資料不符")
+        require(document["report_sha256"] == sha and
+                all(pin[k] == receipt[k] for k in ("acceptance_sha256", "subject_sha256", "plan_sha256", "gate_sha256"))
+                and pin["verification_receipt_sha256"] == receipt["acceptance"]["verification_receipt_sha256"]
+                and ("discussion_head" not in pin or pin["discussion_head"] == receipt["summary"]["discussion"]["head"]),
+                "報告與發布紀錄不符 " + sha)
+        documents.append(document)
+    require(not existing, "歷史報告缺少發布紀錄")
+    if decision_sha:
+        require(documents[-1]["receipt"]["acceptance_sha256"] == record["decision"]["acceptance_sha256"],
+                "報告與決定的驗收資料不符")
+    return documents
 
 
 def _plan(db, manager, tid, now, days):
@@ -491,7 +505,7 @@ def _plan(db, manager, tid, now, days):
     trees = [inspect_tree(path) for path in roots]
     require(not any(dw._git_alias(Path(key).name) for tree in trees for key in tree), "nested_repository")
     if saved:
-        require(all(saved[k] == v for k, v in record.items()), "task_changed")
+        require(all(saved[k] == v for k, v in record.items() if k != "report_sha256"), "task_changed")
         prior = json.loads(db.execute("SELECT manifest FROM task_retirements WHERE task_id=?", (tid,)).fetchone()[0])
         require(len(prior) == len(trees), "tree_changed")
         for old, tree in zip(prior, trees):
@@ -499,10 +513,9 @@ def _plan(db, manager, tid, now, days):
                 require(old.get(key) == identity, "清理清單已變動 " + key)
         if "snapshot_extra_files" in saved:
             record["snapshot_extra_files"] = saved["snapshot_extra_files"]
-        record["document"] = saved["document"]
     else:
         _ownership(db, manager, roots, trees, bindings, record, cards)
-        record["document"] = _report(db, manager, record)
+    task_archive.attach(record, _reports(db, manager, record, saved))
     return record, roots, trees
 
 
@@ -537,7 +550,15 @@ def _apply(manager, tid, now, days, expected):
             db.execute("""CREATE TABLE IF NOT EXISTS task_retirements (
                        task_id TEXT PRIMARY KEY, receipt TEXT NOT NULL, sha256 TEXT NOT NULL, manifest TEXT)""")
             raw = dump(record)
-            db.execute("INSERT OR IGNORE INTO task_retirements VALUES (?,?,?,?)", (tid, raw, digest(raw), dump(trees)))
+            inserted = db.execute("INSERT OR IGNORE INTO task_retirements VALUES (?,?,?,?)",
+                                  (tid, raw, digest(raw), dump(trees))).rowcount
+            if not inserted:
+                # A pre-upgrade interruption may have saved only the decision. Append
+                # missing publications without changing that original receipt.
+                prior = task_archive.lookup(db, tid)
+                if task_archive.documents(prior) != task_archive.documents(record):
+                    db.execute("INSERT INTO schema_meta VALUES (?,?)", ("task.reports." + tid,
+                               dump(dict(documents=task_archive.documents(record), receipt_sha256=digest(raw)))))
         # A failure from here leaves the committed receipt and the original inventory for retry.
         with transaction(manager.database) as db:
             require(_plan(db, manager, tid, now, days)[0] == record, "task_changed")

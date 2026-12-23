@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 
-from . import delegate_workspace as dw, delivery_artifact, delivery_ledger, joint_report
+from . import delegate_workspace as dw, delivery_artifact, delivery_ledger
 from .delivery_service import DeliveryService
 from .ledger import SHA256, valid_id
 from .retention_files import require
@@ -134,9 +134,6 @@ def run_files(db, manager, binding, inventory, accepted):
         sha = pin["report_sha256"]
         require(valid_id(SHA256, sha), "report_pin_mismatch")
         name = "joint/" + sha + ".json"
-        report = json.loads(read(root, name))
-        joint_report.verify_report(report)
-        require(report["report_sha256"] == sha, "報告雜湊不符 " + name)
         names.add(name)
     known(actual, names)
 
