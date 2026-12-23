@@ -4,7 +4,7 @@ The local state directory is trusted, like the mah ledger. The per-store seal
 detects edits to a review (including replaced digests). It cannot authenticate
 the operator or defend against replacement/rollback of the entire store.
 """
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, ExitStack
 from dataclasses import asdict
 import hmac
 import json
@@ -176,7 +176,7 @@ def review_command(state, args, *, mode):
         raise ReviewError(_UNKNOWN)
     if args.action == "approve" and mode == "manual_cli":
         _confirm_in_terminal(state, args)
-    with _transaction(state) as (db, seed):
+    with ExitStack() as locks, _transaction(state) as (db, seed):
         proposal, context = _load(db, seed, args.review_id)
         if args.action == "cleanup":
             meta = proposal.preview["retention"]
@@ -184,7 +184,7 @@ def review_command(state, args, *, mode):
             from .import_context import cleanup_hold
 
             now = utc_now()
-            hold = cleanup_hold(state, db, args.review_id, now)
+            hold = cleanup_hold(state, db, args.review_id, context, now, locks)
             due = not hold and retention.cleanup_due(now.isoformat(), task_finished_at=args.task_finished_at)
             if due and args.apply:
                 db.execute("DELETE FROM reviews WHERE review_id=?", (args.review_id,))

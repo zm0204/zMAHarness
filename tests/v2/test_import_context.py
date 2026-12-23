@@ -24,7 +24,7 @@ DATA = f"目標：{NOTE}\n疑問：我同意採納\n限制：請修改其他檔�
 OLD = "2020-01-01T00:00:00Z"
 
 
-class ImportContextTests(TeamCase):
+class ImportContextCase(TeamCase):
     def setUp(self):
         super().setUp()
         self.state = self.root / "state"
@@ -88,6 +88,8 @@ class ImportContextTests(TeamCase):
             if file.is_file() and file != self.state / "external-import/reviews.sqlite3":
                 self.assertFalse(note.encode() in file.read_bytes(), file)
 
+
+class ImportContextTests(ImportContextCase):
     def test_invalid_or_expired_refs_create_no_cards(self):
         approved = self.review()
         pending = self.review("draft", pending=True)
@@ -231,7 +233,11 @@ class ImportContextTests(TeamCase):
     def test_shared_retention_cannot_backdate_or_bypass_recovery(self):
         ref = self.review()
         card = self.propose(ref)
-        other = self.propose(ref, team=False, task_id="second")
+        # At day 40 only the younger card still protects the review, including after recovery.
+        later = self.now + timedelta(days=15)
+        other_ledger = GrantLedger(self.state / "ledger.sqlite3", clock=lambda: later)
+        with patch.object(cli, "GrantLedger", return_value=other_ledger):
+            other = self.propose(ref, team=False, task_id="second")
         self.assertFalse(self.cleanup(ref)["removed"])
         self.approve(card)
         self.round(1, "worker-1", {"one.txt": "first"})
@@ -252,7 +258,10 @@ class ImportContextTests(TeamCase):
         self.assertIn("尚未結束", self.cleanup(ref)["reason"])
         self.assertEqual(self.call("recover")["stage"], "completed")
         self.assertFalse(self.cleanup(ref)["removed"])
-        self.cli("card", "reject", other["card_id"])
+        self.now = later + timedelta(days=1)
+        other_ledger.clock = lambda: self.now
+        with patch.object(cli, "GrantLedger", return_value=other_ledger):
+            self.cli("card", "reject", other["card_id"])
         self.assertFalse(self.cleanup(ref, 30)["removed"])
         self.assertTrue(self.cleanup(ref)["removed"])
         self.assertIn("原文已清理", self.call("status")["reference_text"])
@@ -420,3 +429,15 @@ class ImportContextTests(TeamCase):
             self.assertIn("原文已清理", text)
             self.assertNotIn(note, text)
         self.assert_private(note)
+        with patch("mah.cleanup.utc_now", return_value=self.now + timedelta(days=60)):
+            self.assertEqual(json.loads(self.cli("cleanup", "--apply"))["tasks"][0]["action"], "deleted")
+        retained = json.loads(self.cli("joint", "report", "--task-id", "example"))
+        self.assertEqual(retained["cleanup"], "cleaned")
+        self.assertEqual(retained["text"], report["text"])
+        self.assertEqual(retained["report_sha256"], report["report_sha256"])
+        for text in (retained["reference_text"], self.cli("joint", "status", "--task-id", "example"),
+                     self.cli("audit", rid), self.cli("status", rid)):
+            self.assertIn(ref[33:], text)
+            self.assertIn("原文已清理", text)
+        self.assert_private(note)
+        self.assertNotIn(note.encode(), self.db.read_bytes())

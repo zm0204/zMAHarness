@@ -1642,6 +1642,10 @@ def _run_offline_writer(manager, *, run_id, workspace, task_sha256, timeout_seco
             manager.mark_write_submission_unknown(run_id, tree_empty=True)
             return
         if returncode != 0:
+            # The contained runner confirmed an empty tree. Keep that proof even without a result.
+            _publish(run_dir / "process.receipt.json", dw.canonical(dict(
+                run_id=run_id, task_sha256=task_sha256, invocation_sha256=invocation_hash,
+                tree_empty=True, containment=containment, capture_complete=False)))
             manager.record_write_exit(run_id, returncode, "exited", "worker_exited_nonzero")
             return
         if len(stdout) > contained_runner.MAX_LOG_BYTES:

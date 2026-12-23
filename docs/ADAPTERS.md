@@ -224,6 +224,6 @@ Windows 上的 T4、T5 委派實作各完成一次實機驗收與採納。主控
 
 ### 開源前修補階段延後的待辦
 
-- **清理指令（已完成）。** `mah cleanup`（[`mah/cleanup.py`](../mah/cleanup.py)）預設只列出，`--apply` 才刪除已結束 Run 的目錄與經過驗證的 Disposable Worktree，天數取自 `privacy.retain_run_dirs_days`（0 代表停用 `--apply`）。不做自動清理；條件見 README 的「舊資料清理」。
+- **清理指令（已完成）。** `mah cleanup`（[`mah/cleanup.py`](../mah/cleanup.py)）預設只列出，`--apply` 才刪除已結束 Run 的目錄與經過驗證的 Disposable Worktree，天數取自 `privacy.retain_run_dirs_days`（0 代表停用 `--apply`）。團隊與單一 Worker 的共同開發按任務清理，詳見 README 的「舊資料清理」。隔離自測的暫存副本有獨立鎖，異常中斷後可於下次自測、收件或套用清理時回收。帶回的自測輸出會遮蔽這次的暫存路徑與家目錄，降低意外揭露風險，無法防止刻意編碼。引用的匯入原文另用 `mah import cleanup` 清理，須符合原有條件且距所有引用任務結束的最後相關事件嚴格超過 30 天。仍待核准的卡片只保護到建卡後第 30 天（含）。
 - **卡片綁定快照 HEAD（已完成）。** 卡片可以帶選填欄位 `snapshot_head`（40 或 64 位小寫十六進位，格式錯誤時出卡以結束碼 2 拒絕）。核准時併入 Grant 範圍；`RunManager.claim_launch` 在轉 `LAUNCHING` 之前比對 Disposable Worktree 的 HEAD，不符或用在 Context-Bundle 時以結束碼 10 拒絕，Run 仍在 `PREPARED`，由 `dispatch` 取消並退回額度，Worker 不會啟動。卡片和 Grant 只有一方帶這個鍵時也以 10 拒絕。舊卡與舊 Grant 兩邊都沒有這個鍵，內容雜湊與比對結果不變。
 - **收據雜湊鏈沒有金鑰。** 屬於同一 Windows 帳號下的已知限制，見 [DISCLAIMER.md](../DISCLAIMER.md)。

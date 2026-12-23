@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from . import candidate_review, collaboration, delegate_workspace as dw, delivery_artifact, delivery_ledger
 from . import import_context, joint_report, joint_service, run_manager, safe_apply, shared_discussion, team_delivery
-from . import team_dev_tests, team_discussion, team_handoff, team_plan, team_posts, team_stage
+from . import isolated_staging, task_archive, team_dev_tests, team_discussion, team_handoff, team_plan, team_posts, team_stage
 from .db import connect_read_only, transaction
 from .delegate_card import delegate_card_view
 from .delegate_prepare import check_t5_cooldown, check_write_version, claude_write_adapter
@@ -83,6 +83,8 @@ def _find(manager, task_id, controller_id, *, lease=None, read=False, db=None):
                      and team_handoff.grant_digest(found) == packet["grant_sha256"],
                      "交接紀錄與原團隊卡或授權不符，請檢查帳本")
             _check_controller(db, task_id, origin)
+        if not read:
+            task_archive.block(task_archive.lookup(db, task_id))
         return found
 
 
@@ -261,6 +263,9 @@ def progress(manager, task_id, controller_id):
 def status(manager, task_id, controller_id, *, lease=None):
     with _snapshot(manager.database) as db:
         parent = _find(manager, task_id, controller_id, lease=lease, read=True, db=db)
+        archived = task_archive.lookup(db, task_id)
+        if archived and parent:
+            return task_archive.display(archived, manager.database)
         return _status(manager, db, parent, controller_id, timestamp(manager.ledger.clock()))
 
 
@@ -646,9 +651,14 @@ def _round_card(manager, parent, spec, state, number, instructions):
         _require(child["grant_status"] == "ACTIVE", "這張輪次卡已失效，請核對團隊授權")
         _require(not waiting, "先用 mah team accept-worker 處理留言 " + "、".join(waiting))
         data = _restore_discussion(ledger, parent, joint)
-        task = team_plan._round_bytes(team, spec, number, joint["inputs"], joint["instructions"], data,
-                                      joint.get("dev_feedback", ""))
-        return child, task
+        args = (team, spec, number, joint["inputs"], joint["instructions"], data)
+        if "dev_feedback" in joint:  # Preserve the exact bytes of older signed cards.
+            return child, team_plan._round_bytes(*args, joint["dev_feedback"])
+        tests = []
+        if spec.get("dev_tests"):
+            with _snapshot(manager.database) as db:
+                tests = team_dev_tests.results(db, spec, state["latest"], complete=True, output=True)
+        return child, team_plan._round_task(*args, tests)
     reason = state["reason"]
     if reason:
         raise LedgerError(12 if reason == "insufficient_time" else 10,
@@ -778,6 +788,7 @@ def _round_evidence(manager, result, sealed, receipt):
 def accept_worker(manager, task_id, controller_id, *, run_id, close_reason=None, lease=None):
     with _writer(manager, task_id):
         parent = _parent(manager, task_id, controller_id, lease=lease, action="accept-worker")
+        isolated_staging.sweep(manager.root / ".isolated-staging", apply=True)
         _state(manager, parent)
         child = next((c for c in _children(manager, parent) if c["run"] and c["run"]["run_id"] == run_id
                       and c["card"]["delivery_scope"]["joint_task"]["kind"] == "round"), None)
@@ -936,11 +947,16 @@ def _existing_report(manager, grant_id, run_id, self_tests):
 
 def report(manager, task_id, controller_id, *, self_tests=None, lease=None):
     with _writer(manager, task_id):
-        if self_tests is None:
-            with _snapshot(manager.database) as db:
+        with _snapshot(manager.database) as db:
+            archived = task_archive.lookup(db, task_id)
+            if archived:
+                _require(_find(manager, task_id, controller_id, lease=lease, read=True, db=db), "找不到團隊卡")
+                team_handoff.identity(db, task_id, controller_id, lease, read=False)
+                return task_archive.display(archived, manager.database, report=True)
+            if self_tests is None:
                 original = _find(manager, task_id, controller_id, lease=lease, db=db)
                 if original and original["team"].get("imports"):
-                    saved = import_context.archived(manager, db, task_id, 2, original["sha"])
+                    saved = task_archive.decided_report(manager, db, task_id, 2, original["sha"])
                     if saved:
                         return saved
         parent = _parent(manager, task_id, controller_id, lease=lease, action="show-report")

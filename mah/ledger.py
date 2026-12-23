@@ -387,6 +387,10 @@ def event(db, run_id, now, previous, state, detail=None, *, actor="mah"):
     )
 
 
+def _record_end(db, card_id, now):
+    db.execute("INSERT INTO schema_meta VALUES (?,?)", ("card.ended." + card_id, now))
+
+
 class GrantLedger:
     """Persist the core authorization checks before any worker may be started."""
 
@@ -537,13 +541,6 @@ class GrantLedger:
         with closing(connect(self.database)) as db:
             return db.execute("SELECT * FROM cards WHERE card_id = ?", (card_id,)).fetchone()
 
-    @staticmethod
-    def _end_imports(db, card_id, now):
-        card = db.execute("SELECT content_json, content_sha256 FROM cards WHERE card_id=?", (card_id,)).fetchone()
-        joint = json.loads(card[0]).get("delivery_scope", {}).get("joint_task", {})
-        if joint.get("imports"):
-            db.execute("INSERT OR IGNORE INTO schema_meta VALUES (?,?)", ("import.end." + card[1], now))
-
     def reject_card(self, card_id):
         with transaction(self.database) as db:
             if not db.execute(
@@ -551,7 +548,7 @@ class GrantLedger:
                 (card_id,),
             ).rowcount:
                 raise LedgerError(2, "Card is not pending")
-            self._end_imports(db, card_id, timestamp(self.clock()))
+            _record_end(db, card_id, timestamp(self.clock()))
 
     def _approval_card(self, db, card_id, content_sha256, via, *, window=False):
         allowed = ("windows_gui",) if window else ("manual_cli", "codex_prompt")
@@ -651,6 +648,7 @@ class GrantLedger:
                 check_deadline()
             if reject:
                 db.execute("UPDATE cards SET status = 'REJECTED' WHERE card_id = ?", (card_id,))
+                _record_end(db, card_id, timestamp(self.clock()))
                 return None
             content = json.loads(card["content_json"])
             scope = None
@@ -709,7 +707,7 @@ class GrantLedger:
             ).rowcount:
                 raise LedgerError(12, "Grant is not active")
             card_id = db.execute("SELECT card_id FROM grants WHERE grant_id=?", (grant_id,)).fetchone()[0]
-            self._end_imports(db, card_id, now)
+            _record_end(db, card_id, now)
             self._cancel_inactive_teams(db, now)
 
     def get_run(self, run_id):

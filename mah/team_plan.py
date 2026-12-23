@@ -140,6 +140,18 @@ def _round_bytes(team, worker, number, inputs, instructions, discussion_data, fe
 _FEEDBACK_HEADER_BYTES = len("\n【mah#00000】 自測結果\n".encode())
 
 
+def _round_task(team, worker, number, inputs, instructions, section, tests):
+    """Issue and resume with the same budget. Only the digest binds temporary output."""
+    args = (team, worker, number, inputs, instructions, section)
+    task = _round_bytes(*args)
+    limit = team["max_task_bytes"] - import_context.overhead(team)
+    if tests:
+        available = limit - len(task) - _FEEDBACK_HEADER_BYTES
+        task = _round_bytes(*args, team_posts.feedback(tests, available))
+    _require(len(task) <= limit, "輪次任務超過位元組上限，請縮短指示或討論", 16)
+    return task
+
+
 def _feedback_reserve(worker):
     tests = worker.get("dev_tests")
     if not tests:
@@ -559,21 +571,14 @@ def _expected(db, parent, status, card_id, snapshot, workspace, request, *, disc
                      discussion=_discussion(request.get("discussion")))
         tests = team_dev_tests.results(db, worker, state["latest"], complete=True, output=True)
         if issued_sha is not None and joint["discussion"] is not None:
-            if tests:
+            if tests and "dev_feedback" in request:  # Older issued cards included the actual output.
                 joint["dev_feedback"] = request["dev_feedback"]
             # After issuance the saved card and Grant bind the digest, without storing discussion text.
             _require(valid_id(SHA256, issued_sha), "輪次任務雜湊無效，請重新出卡")
             task_sha = issued_sha
         else:
             section = _section(joint["discussion"], discussion_data)
-            args = (team, worker, joint["round"], joint["inputs"], joint["instructions"], section)
-            task = _round_bytes(*args)
-            if tests:
-                available = team["max_task_bytes"] - len(task) - _FEEDBACK_HEADER_BYTES - import_context.overhead(team)
-                joint["dev_feedback"] = team_posts.feedback(tests, available)
-                task = _round_bytes(*args, joint["dev_feedback"])
-            _require(len(task) + import_context.overhead(team) <= team["max_task_bytes"],
-                     "輪次任務超過位元組上限，請縮短指示或討論", 16)
+            task = _round_task(team, worker, joint["round"], joint["inputs"], joint["instructions"], section, tests)
             check_write_task(task, team["max_task_bytes"])
             task_sha = sha256(task).hexdigest()
         writes, plan, timeout = worker["write_scope"], [], worker["timeout_seconds"]

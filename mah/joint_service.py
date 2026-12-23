@@ -114,6 +114,9 @@ def prepare(manager, storage, repo, *, task_id, task, controller_files, worker_f
             acceptance_plan, ttl_minutes=120, timeout_seconds=None, worker_adapter="fake", worker_model=None,
             worker_effort=None, config=None, import_refs=None):
     """Reserve the pair, then create (but never approve) the joint card."""
+    from . import task_archive
+    with closing(connect_read_only(manager.database)) as db:
+        task_archive.block(task_archive.lookup(db, task_id))
     controller_files, worker_files, shared = list(controller_files), list(worker_files), list(shared)
     check_state_path(manager.database.parent, [*controller_files, *worker_files, *shared], joint=task_id)
     plan = normalize_plan(acceptance_plan)
@@ -220,6 +223,11 @@ def status(manager, storage, task_id, *, include_checkpoint=False):
 
 
 def _status(manager, storage, task_id, include_checkpoint):
+    from . import task_archive
+    with closing(connect_read_only(manager.database)) as db:
+        archived = task_archive.lookup(db, task_id)
+        if archived and archived["kind"] == "joint":
+            return task_archive.display(archived, manager.database)
     state = _load(storage, task_id)
     joint = collaboration.inspect_joint_task(manager, storage, card_id=state["card_id"])
     now = timestamp(_now(manager))
