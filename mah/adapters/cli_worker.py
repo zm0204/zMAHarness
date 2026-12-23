@@ -642,7 +642,7 @@ class CliWorkerAdapter:
             capture_complete=complete, timed_out=termination == "timeout", rate_limited=False,
             cancelled=termination == "interrupted", partial=not complete, truncated=failure == "capture_truncated",
             command_violation=failure == "command_violation", agents=audit.agents, plugins=audit.plugins,
-            **audit.counts(), **audit.metrics())
+            **audit.counts(), **audit.metrics(), **audit.model_evidence())
         if not complete:
             if failure is not None:
                 capture["failure_reason"] = failure

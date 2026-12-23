@@ -569,6 +569,13 @@ class ClaudeWriteAudit:
         return dict(boundary_attempts=self.boundary_attempts, permission_denials=len(denials) if isinstance(denials, list)
                     else 0, tool_errors=self.tool_errors)
 
+    def model_evidence(self):
+        """Only CLI result metadata. Never infer an ID from init, prompts or Worker output."""
+        usage = (self.late or self.final or {}).get("modelUsage")
+        models = sorted(usage) if (isinstance(usage, dict) and len(usage) <= 64
+                                   and all(valid_id(TARGET_ID, key) for key in usage)) else []
+        return dict(models_observed=models, model_observed=models[0] if len(models) == 1 else None)
+
     def metrics(self):
         """Only numeric CLI result metadata. Never parse the Worker's text or structured output for billing."""
         final = self.late or self.final or {}

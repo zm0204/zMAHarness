@@ -189,12 +189,92 @@ class IsolationTests(unittest.TestCase):
         for text in (isolation.SOURCE, "Docker Hub", "43 MB", SETUP):
             self.assertIn(text, out)
         self.assertNotIn("準備過的紀錄", out)
-        self.call.assert_not_called()
+        self.assertIn("沒有指定的官方映像檔", out)
+        self.assertEqual([a[:2] for a in self.engine.calls], [["version", "--format"], ["image", "inspect"], ["image", "ls"]])
         self.assertFalse(self.state.exists())
         self.setup_image()
         self.engine.calls.clear()
-        self.assertIn("準備過的紀錄", self.cli("setup")[1])
-        self.assertEqual(self.engine.calls, [])
+        out = self.cli("setup")[1]
+        self.assertIn("準備過的紀錄", out)
+        self.assertIn("已經在這台電腦上，不會重複下載", out)
+        self.assertEqual([a[:2] for a in self.engine.calls], [["version", "--format"], ["image", "inspect"]])
+
+    def test_preview_unavailable(self):
+        for fault in ("version", "image"):
+            self.engine.faults = {fault: 1}
+            code, out, err = self.cli("setup")
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn("無法確認", out)
+            self.assertIn(SETUP, out)
+            self.assertFalse(self.state.exists())
+
+    def test_remove_preview_and_rebuild(self):
+        record, _, _ = self.setup_image()
+        source = self.engine.names[isolation.SOURCE]
+        self.call.reset_mock()
+        self.assertIn(record["image_id"], self.cli("remove")[1])
+        with self.assertRaises(SystemExit):
+            self.cli("remove", "--confirm")
+        self.call.assert_not_called()
+        self.assertEqual(record, self.record())
+        self.assertEqual(self.cli("remove", "--confirm-remove")[0], 0)
+        self.assertNotIn(record["image_id"], self.engine.images)
+        self.assertEqual(self.engine.names, {isolation.SOURCE: source})
+        self.assertIn(SETUP, self.fails("not_prepared", self.ready))
+        self.assertEqual(self.setup_image()[1:], (False, True))
+
+    def test_remove_only_this_state_and_resume_last_unlink(self):
+        other, _, _ = isolation.setup(self.root / "other")
+        record, _, _ = self.setup_image()
+        unlink = Path.unlink
+
+        def interrupt(path, **kwargs):
+            if path == self.folder / "removing.json":
+                raise KeyboardInterrupt
+            return unlink(path, **kwargs)
+
+        with patch.object(Path, "unlink", interrupt), self.assertRaises(KeyboardInterrupt):
+            isolation.remove(self.state, confirm=True)
+        self.assertTrue((self.folder / "removing.json").exists())
+        isolation.remove(self.state, confirm=True)
+        self.assertFalse((self.folder / "removing.json").exists())
+        self.assertEqual(self.engine.names[other["tag"]], other["image_id"])
+        self.assertEqual([a for a in self.engine.calls if a[:2] == ["image", "rm"]],
+                         [["image", "rm", "--no-prune", record["image_id"]]])
+
+    def test_remove_conflicts(self):
+        record, _, _ = self.setup_image()
+        image, tag = record["image_id"], record["tag"]
+        self.engine.containers["ancestor=" + image] = True
+        self.assertIn("仍有容器", self.cli("remove", "--confirm-remove")[2])
+        self.engine.containers.clear()
+        self.engine.names["another"] = image
+        self.assertIn("標籤", self.cli("remove", "--confirm-remove")[2])
+        self.engine.names[tag] = self.engine.add({})
+        self.assertIn("標籤", self.cli("remove", "--confirm-remove")[2])
+        self.assertEqual(self.record(), record)
+        self.assertFalse(any(a[:2] == ["image", "rm"] for a in self.engine.calls))
+
+    def test_remove_retries_before_and_after_docker(self):
+        record, _, _ = self.setup_image()
+        self.engine.faults = {"image rm": 1}
+        self.assertIn("無法確認移除", self.cli("remove", "--confirm-remove")[2])
+        self.assertEqual(self.record(), record)
+        self.engine.faults.clear()
+        unlink = Path.unlink
+
+        def interrupt(path, **kwargs):
+            if path == self.folder / "image.json":
+                raise KeyboardInterrupt
+            return unlink(path, **kwargs)
+
+        with patch.object(Path, "unlink", interrupt), self.assertRaises(KeyboardInterrupt):
+            isolation.remove(self.state, confirm=True)
+        self.assertNotIn(record["image_id"], self.engine.images)
+        self.assertEqual(self.record(), record)
+        self.assertIn("已移除", self.cli("remove", "--confirm-remove")[1])
+        self.assertFalse((self.folder / "removing.json").exists())
+        self.assertIn("沒有已準備", self.cli("remove", "--confirm-remove")[1])
 
     def test_setup_records_the_image_and_repeats_without_work(self):
         code, out, err = self.cli("setup", "--confirm-download")

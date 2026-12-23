@@ -63,15 +63,17 @@ def _team_card_text(card, joint, limits, analysis):
         f"【有效期限】核准後有效 {card['ttl_minutes']} 分鐘",
         f"【主控負責】{'、'.join(controller)}",
     ]
+    common = paths.difference(*(w["write_scope"] for w in workers))
+    lines.append("【兩位 Worker 共同唯讀】" + ("、".join(sorted(common)) or "無"))
     for worker in workers:
         depends = "、".join(worker["depends"])
         wait = f"須等 {depends} 的成果通過驗收" if depends else "不必等其他人"
-        readonly = sorted(paths.difference(worker["write_scope"]))
+        readonly = sorted(paths.difference(common, worker["write_scope"]))
         lines.extend([
             f"【{worker['participant']}】{worker['adapter']} · 模型 {worker['model']} · 思考程度 {worker['effort']}"
             f" · CLI 版本 {worker.get('cli_version', '不適用（離線替身）')}",
             f"負責修改　{'、'.join(worker['write_scope'])}",
-            f"可讀不可改　{'、'.join(readonly)}",
+            f"另可讀不可改　{'、'.join(readonly) or '無'}",
             f"{wait}，最多 {worker['max_rounds']} 輪，單輪逾時 {worker['timeout_seconds']} 秒",
         ])
         if worker.get("dev_tests"):

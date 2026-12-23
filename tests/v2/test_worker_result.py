@@ -147,6 +147,14 @@ class StreamAuditTests(unittest.TestCase):
     def final(self, **extra):
         return dict(type="result", subtype="success", is_error=False, structured_output=RESULT) | BILLING | extra
 
+    def test_only_result_metadata_supplies_model_ids(self):
+        for metadata in (None, {}, [], {"bad\nname": {}}):
+            final = self.final(modelUsage=metadata, model="not-evidence",
+                               structured_output={"modelUsage": {"untrusted": {}}})
+            self.assertEqual(self.feed(final).model_evidence(), dict(models_observed=[], model_observed=None))
+        actual = self.feed(self.final(modelUsage={"sonnet": {}})).model_evidence()
+        self.assertEqual(actual, dict(models_observed=["sonnet"], model_observed="sonnet"))
+
     def test_unreadable_line_still_fails_but_keeps_later_billing(self):
         audited = self.feed(b"oops", self.final())
         self.assertEqual((audited.failure, audited.bad_line[0]), ("stream_invalid", 1))
@@ -224,6 +232,16 @@ class ManagedWriteTests(unittest.TestCase):
                 self.assertEqual((report["verification_pending"], report["acceptance_status"]), (True, "PENDING"))
                 with self.assertRaises(LedgerError):
                     DeliveryService(self.f.manager).decide(self.f.run_id, self.f.root / "none.json", accepted=True)
+
+    def test_model_disagreement_is_informational(self):
+        report = self.run_worker(final=BILLING | dict(modelUsage={"different": {}}))
+        self.assertEqual((report["state"], report["gate"]), ("DELIVERED", "ready"))
+        state, data, text = self.views()
+        for view in (report, state, data):
+            info = view["model_info"]
+            self.assertEqual((info["requested"], info["observed"], info["mismatch"]), ("sonnet", ["different"], True))
+            self.assertIn(info["message"], text)
+        self.assertIn("提醒主控與作者", text)
 
     def test_completed_delivery_has_no_label(self):
         report = self.run_worker()

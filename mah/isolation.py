@@ -56,6 +56,9 @@ _TEXT = {
     "unsafe_mount_path": ("狀態資料夾的路徑含有逗號、引號或換行，不能掛進容器", "請把 state_dir 改到不含這些字元的路徑"),
     "cleanup_unconfirmed": ("無法確認測試容器已經移除", "請確認 Docker Desktop 運作正常，再執行一次 mah isolation check"),
     "storage": ("無法讀寫 mah 的狀態資料夾", "請確認資料夾權限和磁碟空間，再試一次"),
+    "in_use": ("仍有容器使用這份映像檔，未移除", "請等容器移除後再試"),
+    "remove_failed": ("無法確認移除完成，可能仍有容器使用", "請檢查 Docker 後重跑 mah isolation remove --confirm-remove"),
+    "tag_conflict": ("識別碼或標籤與紀錄不符，未移除", "請先核對映像檔與標籤"),
     "busy": ("另一個 mah isolation 指令正在執行", "請等它結束後再試一次"),
 }
 # Reasons that mean the environment is broken rather than not ready yet.
@@ -342,6 +345,7 @@ def setup(state, *, progress=lambda text: None):
                 pass  # Still recorded. The next setup or check retries it.
             raise
         atomic_write(folder / "image.json", dw.canonical(record))
+        (folder / "removing.json").unlink(missing_ok=True)
         _forget(folder)
         if previous:
             try:
@@ -351,15 +355,85 @@ def setup(state, *, progress=lambda text: None):
         return record, downloaded, True
 
 
+def _source_status(state):
+    """A failed inspect alone cannot distinguish an absent digest from a daemon error."""
+    try:
+        with TemporaryDirectory() as root:
+            docker = ir._Docker(Path(root), (Path(state),))
+            docker.require_linux()
+            if _has_source(docker):
+                return "官方映像檔已經在這台電腦上，不會重複下載。"
+            digests = docker.call(["image", "ls", "--digests", "--format", "{{.Digest}}", "python"])
+            if all(d == "<none>" or (_IMAGE_ID.fullmatch(d) and d != SOURCE_DIGEST)
+                   for d in digests.decode("ascii").split()):
+                return "這台電腦沒有指定的官方映像檔。"
+    except (ir._Blocked, OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+        pass
+    return "無法確認這台電腦是否已有官方映像檔。"
+
+
+def remove(state, *, confirm=False):
+    """Keep the original binding through a crash between Docker and local cleanup."""
+    with _explained():
+        folder = _folder(state)
+        marker = folder / "removing.json"
+        if not os.path.lexists(folder / "image.json"):
+            if confirm and os.path.lexists(marker):
+                # Interrupted after unlinking image.json. Never touch a replacement.
+                with _exclusive(state) as (folder, _):
+                    if not os.path.lexists(folder / "image.json"):
+                        marker.unlink(missing_ok=True)
+            return "這個狀態資料夾沒有已準備的本機映像檔。"
+        folder = dw._directory(folder)
+        dw._info(folder / "image.json", False)
+        if not confirm:
+            record = _record(folder)
+            return (f"只列出本機映像檔 {record['tag']}（{record['image_id']}），尚未移除。"
+                    "確認後請執行 mah isolation remove --confirm-remove。")
+        with _exclusive(state) as (folder, docker):
+            dw._info(folder / "image.json", False)
+            record = _record(folder)
+            tag, image = record["tag"], record["image_id"]
+            ir._require(record["source"] == SOURCE and record["source_digest"] == SOURCE_DIGEST, "source_outdated")
+            docker.require_linux()
+            found = _tagged(docker, tag)
+            if found is None:
+                ir._require(_read(marker, "record_invalid") == record, "image_missing")
+            else:
+                ir._require(found == image, "tag_conflict")
+                item, = decode_json(docker.call(["image", "inspect", image]))
+                ir._require(item["Id"] == image and item["RepoTags"] == [tag], "tag_conflict")
+                ir._require(item["Os"] == "linux" and not any((item["Config"] or {}).values()), "image_not_clean")
+                users = docker.call(["ps", "--all", "--quiet", "--filter", "ancestor=" + image])
+                ir._require(not users.strip(), "in_use")
+                ir._require(_tagged(docker, tag) == image, "tag_conflict")
+                atomic_write(marker, dw.canonical(record))
+                try:
+                    docker.call(["image", "rm", "--no-prune", image], timeout=60)
+                except ir._Blocked as exc:
+                    raise ir._Blocked("remove_failed") from exc
+                ir._require(_tagged(docker, tag) is None, "remove_failed")
+            (folder / "image.json").unlink()
+            marker.unlink(missing_ok=True)
+            return f"已移除本機映像檔 {tag}（{image}）。官方映像檔保留。需要時{_SETUP}。"
+
+
 def add_commands(groups):
-    actions = groups.add_parser("isolation", help="準備與檢查隔離自測環境").add_subparsers(dest="action", required=True)
-    prepare = actions.add_parser("setup", allow_abbrev=False, help="列出要下載的內容，加上確認參數才會準備環境")
+    actions = groups.add_parser("isolation", help="準備、檢查或移除隔離自測環境").add_subparsers(dest="action", required=True)
+    prepare = actions.add_parser("setup", allow_abbrev=False, help="唯讀查詢官方映像檔，加上確認參數才會準備環境",
+                                 description="預設只查詢官方映像檔並列出計畫，查不到也不下載或建立。")
     prepare.add_argument(CONFIRM, action="store_true", help="同意下載官方映像檔並建立本機映像檔")
+    clean = actions.add_parser("remove", allow_abbrev=False, help="列出或移除本狀態資料夾的本機映像檔",
+                               description="預設只列出。保留官方映像檔，使用中或標籤不符時不移除。")
+    clean.add_argument("--confirm-remove", action="store_true", help="確認移除這份本機映像檔")
     actions.add_parser("check", help="建立一個空容器，核對全部隔離條件後移除")
 
 
 def command(state, args, *, hint=str):
     """hint adds the caller's --config to every command shown to the user."""
+    if args.action == "remove":
+        print(hint(remove(state, confirm=args.confirm_remove)))
+        return 0
     if args.action == "check":
         result = check(state)
         print("隔離自測環境可以使用。已建立一個空容器，核對後移除。")
@@ -367,11 +441,13 @@ def command(state, args, *, hint=str):
         print(f"本機映像檔 {result['image_id']}")
         return 0
     if not args.confirm_download:
-        print(hint(f"""準備隔離自測環境會做這些事，這次只列出內容，沒有執行。
-- 下載官方 Python 映像檔 {SOURCE}
+        print(hint(f"""{_source_status(state)}
+這次只查詢，沒有下載或建立。確認後才會準備隔離自測環境。
+- 需要時下載官方 Python 映像檔 {SOURCE}
   來源是 Docker Hub，下載量{_DOWNLOAD}。已經下載過就不會再下載。
 - 用它的檔案建立一份沒有多餘設定的本機映像檔，過程不連網，也不安裝其他東西。
 - 建立一個空容器核對隔離條件，完成後移除。
+每個狀態資料夾的本機映像檔約 172 MB，可用 mah isolation remove 查看移除方式。
 兩份映像檔合計占用磁碟{_DISK}。Docker Desktop 必須正在執行，mah 不會自己打開它。
 同意的話，請執行 mah isolation setup {CONFIRM}"""))
         if (_folder(state) / "image.json").is_file():

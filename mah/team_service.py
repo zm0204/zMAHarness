@@ -826,7 +826,7 @@ def dispatch(manager, task_id, controller_id, *, worker, number, instructions, e
 
 
 def _reported(result):
-    return {key: result[key] for key in ("worker_report", "usage") if key in result}
+    return {key: result[key] for key in ("worker_report", "usage", "model_info") if key in result}
 
 
 def _check_worker(manager, result, *, statement=False):
@@ -860,6 +860,8 @@ def _check_worker(manager, result, *, statement=False):
                for change in receipt["changes"]] if sealed else []
     details = dict(patch_path=str(sealed.path / "artifact.patch") if sealed else None, changes=changes,
                    duration_seconds=elapsed if elapsed is not None else "未知", **usage)
+    if result["adapter"] == "claude-print":
+        details["model_info"] = worker_result.model_info(result["model_requested"], capture.get("models_observed"))
     report = worker_result.report_of(document)
     if report:
         details["worker_report"] = report

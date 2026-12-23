@@ -118,6 +118,20 @@ class DevelopmentTests(DevelopmentCase):
         self.assertEqual(result["dev_tests"], [TEST | dict(status="passed", reason=None)])
         self.assertIn(TEST["path"], self.engines[0].files)
 
+    def test_removed_environment_blocks_proposal(self):
+        from mah import isolation
+        from test_isolation import Images
+
+        state = self.root / "state"
+        with patch.object(ir.subprocess.run, "side_effect", Images()):
+            isolation.setup(state)
+            isolation.remove(state, confirm=True)
+        self.image.side_effect = PROVIDER
+        error = self.prepare(code=14)["error"]
+        self.assertIn("還沒有準備", error)
+        self.assertIn("isolation setup --confirm-download", error)
+        self.call("status", code=2)
+
     def test_environment_required_before_proposal(self):
         self.image.side_effect = LedgerError(10, "隔離環境尚未設定")
         error = self.prepare(code=10)["error"]

@@ -49,7 +49,7 @@ class ManagedTeam(unittest.TestCase):
                       template_payload=dict(changed_files=[PATHS[role]], commands_run=[], notes="")) | changes
         self.joint.settings.write_text(dump(dict(
             scenario="success", init={}, attempts=[], result=result, workspace=str(options["cwd"]), create=False,
-            version=self.joint.version, path=PATHS[role], edit=reply.get("edit", True), final=BILLING,
+            version=self.joint.version, path=PATHS[role], edit=reply.get("edit", True), final=BILLING | reply.get("metadata", {}),
             exit=reply.get("exit", 0))), encoding="utf-8")
         args[index:index + 1] = [sys.executable, "-I", "-B", str(f.script)]
         return subprocess.Popen(args, **options)
@@ -82,6 +82,35 @@ class ManagedTeam(unittest.TestCase):
 
 
 class PartialTeamTests(ManagedTeam):
+    def test_model_usage_through_receipt_audit_and_report(self):
+        self.start()
+        messages = []
+        for role, number, models, mismatch in (
+            ("worker-1", 1, ["sonnet"], False), ("worker-1", 2, ["different"], True),
+            ("worker-2", 1, [], False), ("worker-2", 2, ["alpha", "sonnet"], True),
+        ):
+            metadata = dict(modelUsage={key: {} for key in models}) if models else {}
+            sent = self.dispatch(role, number, metadata=metadata, edit=number == 1)
+            run = sent["run_id"]
+            received = self.command("accept-worker", "--run-id", run)
+            state = next(r for r in self.command("status")["runs"] if r["run_id"] == run)
+            audit = self.joint.cli("audit", run, "--json")
+            for view in (sent, received, state, audit):
+                info = view["model_info"]
+                self.assertEqual((info["requested"], info["observed"], info["mismatch"]), ("sonnet", models, mismatch))
+                self.assertEqual(info, sent["model_info"])
+            messages.append(info["message"])
+        self.assertIn("未回報", messages[2])
+        self.assertIn("多個", messages[3])
+        (self.controller / "api.txt").write_bytes(b"new\n")
+        self.command("integrate")
+        self.command("accept")
+        report = self.command("report")
+        for message in messages:
+            self.assertIn(message, report["text"])
+        self.assertEqual(report["blockers"], [])
+        self.assertEqual(report["report_sha256"], self.command("report")["report_sha256"])
+
     def test_partial_and_blocked_rounds_continue_to_an_adopted_report(self):
         self.start()
         first = self.dispatch("worker-1", 1, status="partial", changes=dict(blocked_reason="還缺 parse_events"))
@@ -245,6 +274,8 @@ class PartialJointTests(unittest.TestCase):
         self.assertIn("Worker 回報只完成一部分", report["text"])
         # The summary author can neither drop nor invent the label, and reopening is stable.
         summary = json.loads(json.dumps(report["receipt"]["summary"]))
+        self.assertIn("Claude CLI 回報模型 未回報", report["text"])
+        summary["worker"]["model_info"] = worker_result.model_info("sonnet", ["invented"])
         del summary["worker"]["worker_report"]
         self.assertEqual(joint.report(*j.args, summary=summary)["report_sha256"], report["report_sha256"])
         joint.apply(*j.args, decision_ref="final:accepted", reason="採納", report_sha256=report["report_sha256"])
