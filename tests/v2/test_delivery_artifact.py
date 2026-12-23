@@ -361,8 +361,8 @@ class DeliveryArtifactTests(unittest.TestCase):
         (self.snapshot.control.parent / 'task.md').write_bytes(b'different task\n')
         self.rejected('task')
 
-    def test_partial_failed_status_and_commands_rejected(self):
-        for status in ('partial', 'blocked', 'failed'):
+    def test_partial_and_blocked_seal_but_failed_unknown_status_and_commands_are_rejected(self):
+        for status in ('partial', 'blocked', 'failed', 'done', None):
             with self.subTest(status=status):
                 self.prepare()
                 self.execute()
@@ -370,7 +370,12 @@ class DeliveryArtifactTests(unittest.TestCase):
                 result['status'] = status
                 self.document('result.json', result)
                 self.bind()
-                self.rejected('completed')
+                if status in ('partial', 'blocked'):
+                    sealed = self.collect()
+                    da.verify_delivery(sealed)
+                    self.assertEqual(json.loads((sealed.path / 'evidence/result.json').read_bytes())['status'], status)
+                else:
+                    self.rejected('deliverable')
         self.prepare()
         self.execute()
         result = self.document('result.json')

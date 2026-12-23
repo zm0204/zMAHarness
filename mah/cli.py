@@ -501,7 +501,7 @@ def show_card(card, database=None):
         print("核准：依已確認的使用者決定執行 mah grant approve。")
 
 
-def grant_view(row):
+def grant_view(row, config_path=None):
     if row is None:
         raise LedgerError(2, "找不到 Grant")
     grant = dict(row)
@@ -511,6 +511,11 @@ def grant_view(row):
     grant["dispatch_scope"] = json.loads(scope) if scope is not None else None
     if grant.get("approval_evidence") == DESKTOP_APPROVAL_EVIDENCE:
         grant["approval_evidence"] = "對話內核准"
+    joint = ((grant["dispatch_scope"] or {}).get("delivery_scope") or {}).get("joint_task") or {}
+    if joint.get("version") == 2 and joint.get("kind") == "team":
+        grant["dispatch_note"] = _command_hint(
+            "這是團隊授權，used_dispatches 固定是 0。實際派工次數記在每一輪自己的授權，請用 "
+            f"mah team status --task-id {joint['task_id']} --controller-id <主控代號> 查看 used 與 remaining", config_path)
     return grant
 
 
@@ -565,7 +570,7 @@ def approve(ledger, args, mode):
         _confirm(prompt, "APPROVE", card["card_id"])
         evidence = "interactive_terminal_confirmation"
     grant_id = ledger.approve(args.card_id, args.sha, via=args.via, evidence=evidence)
-    output(grant_view(ledger.get_grant(grant_id)))
+    output(grant_view(ledger.get_grant(grant_id), args.config))
 
 
 def dispatch_run(manager, config, args):
@@ -658,7 +663,9 @@ def run_exit_code(run):
     if run["state"] == "SUBMISSION_UNKNOWN":
         return 21
     if run["state"] in ("FAILED", "FAILED_PRE_SUBMIT", "TIMED_OUT"):
-        return 30 if run["state_reason"] == "schema_invalid" else 20
+        from .worker_result import RESULT_REASONS
+
+        return 30 if run["state_reason"] == "schema_invalid" or run["state_reason"] in RESULT_REASONS else 20
     return 0 if run["state"] == "SUCCEEDED" else 30
 
 
@@ -786,6 +793,8 @@ def _team_output(result, config_path):
             format_hints(item, ("next_step",))
         for worker in result.get("workers", {}).values():
             format_hints(worker, ("message",))
+        for row in [*result.get("failures", []), *(r["failure"] for r in result.get("runs", []) if "failure" in r)]:
+            format_hints(row, ("message", "next_step"))
         if "packet" in result:
             from .team_handoff import StatusHint
 
@@ -1017,6 +1026,14 @@ def main(argv=None):
                 run = dispatch_run(manager, config, args)
             if args.template == DELEGATE_TEMPLATE and run["state"] == "FAILED" and run["state_reason"] == "timeout":
                 print("Worker 逾時，程序已全部結束；沒有交付，這次核准已用掉。", file=sys.stderr)
+            elif run.get("failure"):
+                from .worker_result import failure_text
+
+                print(_command_hint(f"{failure_text(run['failure'])}。請看 {run['failure']['next_step']}", args.config),
+                      file=sys.stderr)
+            elif run.get("worker_report"):
+                print(f"{run['worker_report']['label']}，請先核對。Worker 自述：{run['worker_report']['reason']}",
+                      file=sys.stderr)
             if args.template != DELEGATE_TEMPLATE:
                 try:
                     from .quota import refresh_routing_cache_best_effort
@@ -1104,11 +1121,11 @@ def main(argv=None):
             grant_id = review_window(ledger, args.card_id, args.sha)
             output(grant_view(ledger.get_grant(grant_id)))
         elif args.action == "list":
-            output([grant_view(row) for row in ledger.list_grants()])
+            output([grant_view(row, args.config) for row in ledger.list_grants()])
         else:
             if args.action == "close":
                 ledger.close(args.grant_id)
-            output(grant_view(ledger.get_grant(args.grant_id)))
+            output(grant_view(ledger.get_grant(args.grant_id), args.config))
         return 0
     except LedgerError as exc:
         if args.group == "team":

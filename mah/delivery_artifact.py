@@ -220,10 +220,11 @@ def _execution(run, snapshot, binding, authorization):
             or done.get("invocation_sha256") != binding.invocation_sha256):
         _fail("DONE chain mismatch")
     payload = result.get("template_payload")
-    if (result.get("schema_version") != "2.0" or result.get("status") != "completed"
+    # 'partial' and 'blocked' are labels for the controller. Every other check is the same for them.
+    if (result.get("schema_version") != "2.0" or result.get("status") not in ("completed", "partial", "blocked")
             or result.get("template") != "delegate-implement" or not isinstance(payload, dict)
             or payload.get("commands_run") != [] or not isinstance(payload.get("changed_files"), list)):
-        _fail("completed delegate result with no commands required")
+        _fail("deliverable delegate result with no commands required")
     changed = dw._paths(payload["changed_files"])
     return raw, changed, capture
 

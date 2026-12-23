@@ -11,6 +11,7 @@ from .delivery_artifact import SealedDelivery, verify_delivery
 from .delivery_ledger import DeliveryLedger, _events, project
 from .ledger import READ_ONLY_TEMPLATES, RUN_ID, LedgerError, valid_id
 from .run_manager import _read
+from .worker_result import failure, failure_text, reported, usage, usage_text
 
 
 CAPTURE_LABELS = dict(boundary_attempts="越界嘗試", permission_denials="權限拒絕", tool_errors="工具錯誤")
@@ -176,10 +177,10 @@ def audit_run(database, run_id):
         if not version or version[0] != "4":
             raise LedgerError(2, "帳本需要升級，請先用一般指令升級")
         run = db.execute("SELECT run_id, parent_run_id, template, adapter, state, state_reason, acceptance_status, "
-                         "result_sha256, grant_id FROM runs WHERE run_id=?", (run_id,)).fetchone()
+                         "result_sha256, grant_id, launched_at FROM runs WHERE run_id=?", (run_id,)).fetchone()
         if run is None or not valid_id(RUN_ID, run_id):
             raise LedgerError(2, f"找不到 Run {run_id}")
-        run = dict(run)
+        observed, run = run, {key: run[key] for key in run.keys() if key != "launched_at"}
         grant = db.execute("SELECT grant_id, card_id, status, approved_at, approved_via, used_dispatches, "
                            "max_dispatches, expires_at FROM grants WHERE grant_id=?", (run["grant_id"],)).fetchone()
         card_row = grant and db.execute("SELECT card_id, created_at, status, content_json FROM cards WHERE card_id=?",
@@ -220,9 +221,13 @@ def audit_run(database, run_id):
     elif run["template"] in READ_ONLY_TEMPLATES:
         integrity["result"] = _result_integrity(directory, run)
     from .import_context import display
-    return dict(run=run, card=dict(card) if card else None, grant=dict(grant) if grant else None, delivery=delivery,
-                timeline=_timeline(card, grant, run_events, events), integrity=integrity,
-                capture_counts=_capture_counts(directory)) | display(database, joint_task or {})
+    report = dict(run=run, card=dict(card) if card else None, grant=dict(grant) if grant else None, delivery=delivery,
+                  timeline=_timeline(card, grant, run_events, events), integrity=integrity,
+                  capture_counts=_capture_counts(directory))
+    optional = dict(worker_report=reported(directory, observed), failure=failure(directory, observed),
+                    usage=usage(directory, observed))
+    return report | {key: value for key, value in optional.items() if value is not None} | display(
+        database, joint_task or {})
 
 
 def format_audit(report):
@@ -234,6 +239,19 @@ def format_audit(report):
         lines[-1] += f"（派工原因 {run['state_reason']}）"
     if report.get("cleanup"):
         lines.append(report["message"])
+    if report.get("failure"):
+        why = report["failure"]
+        lines.append("失敗原因：" + failure_text(why))
+        if "output_path" in why:
+            lines.append(f"保留的 Worker 輸出（已遮蔽，只供查閱，不是成果）：{why['output_path']}")
+        elif "output_error" in why:
+            lines.append(why["output_error"])
+        else:
+            lines.append("這次沒有保留 Worker 輸出")
+    if report.get("worker_report"):
+        lines.append(f"{report['worker_report']['label']}，請先核對。Worker 自述：{report['worker_report']['reason']}")
+    if report.get("usage"):
+        lines.append(usage_text(report["usage"]))
     if run["parent_run_id"]:
         lines.append(f"上游派工：{run['parent_run_id']}")
     if delivery:

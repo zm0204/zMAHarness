@@ -576,10 +576,12 @@ class ClaudeWriteTests(unittest.TestCase):
                 self.assertTrue(self.evidence("capture.json")["command_violation"])
 
     def test_missing_or_invalid_structured_output_fails_even_with_valid_result_text(self):
-        for scenario in ("missing-structured", "invalid-structured", "later-invalid-structured"):
+        for scenario, reason in (("missing-structured", "result_missing"),
+                                 ("invalid-structured", "result_fields_mismatch"),
+                                 ("later-invalid-structured", "result_missing")):
             with self.subTest(scenario=scenario):
                 self.prepare(scenario=scenario)
-                self.assert_failed("schema_invalid")
+                self.assert_failed(reason)
 
     def test_nonempty_reported_commands_fail(self):
         self.prepare(payload={"commands_run": [dict(cmd="Bash", exit_code=0, summary="unexpected")]})

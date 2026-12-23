@@ -35,6 +35,7 @@ from .ledger import (DELEGATE_TEMPLATE, IDENTIFIER, RUN_ID, SHA256, LedgerError,
 from .model_detect import parse_cli_version
 from .run_manager import (WriteReleaseDenied, _publish, _publish_round_posts, _result_document,
                           _write_tree_is_empty, check_write_task)
+from .worker_result import DELIVERABLE, failure_text
 
 _MAX_TASK_BYTES = 32 * 1024
 _JOINT_PROFILE = "offline-joint-v1"
@@ -955,7 +956,7 @@ def _read_worker_result(manager, worker_run, *, worker_sealed=None, delivery_rec
     document = _result_document(raw, worker_run, manager.max_summary_chars)
     if document is None:
         return None, "Worker result does not match schema"
-    if document["status"] != "completed":
+    if document["status"] not in (DELIVERABLE if worker_run.get("template") == DELEGATE_TEMPLATE else ("completed",)):
         return None, f"Worker reported non-completed status: {document['status']}"
     payload = document["template_payload"]
     if payload.get("commands_run") != [] or not isinstance(payload.get("changed_files"), list):
@@ -1120,6 +1121,8 @@ def assess_joint_task(observation):
         elif run_state in ("FAILED", "FAILED_PRE_SUBMIT", "CANCELLED", "ABANDONED"):
             worker_state = "failed"
             reasons.append(f"Worker run ended without deliverable result ({run_state})")
+            if worker_run.get("failure"):
+                reasons.append(f"{failure_text(worker_run['failure'])}。請看 {worker_run['failure']['next_step']}")
         elif run_state in ("COLLECTING", "DELIVERED", "SUCCEEDED"):
             if acceptance in ("REJECTED", "DISCARDED"):
                 worker_state = "rejected"
@@ -1665,8 +1668,12 @@ def _run_offline_writer(manager, *, run_id, workspace, task_sha256, timeout_seco
             manager.record_exit(run_id, 0, malformed_output=True)
             return
         raw_result = dw.canonical(parsed)
-        if _result_document(raw_result, current_run, manager.max_summary_chars) is None:
+        document = _result_document(raw_result, current_run, manager.max_summary_chars)
+        if document is None:
             manager.record_exit(run_id, 0, malformed_output=True)
+            return
+        if document["status"] == "failed":
+            manager.record_write_exit(run_id, 0, "exited", "worker_failed")
             return
         result_hash = dw._hash(raw_result)
         capture = {

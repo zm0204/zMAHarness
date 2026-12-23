@@ -21,7 +21,7 @@
 
 ## 步驟
 
-1. 寫任務檔，以及整合後要跑的獨立驗收計畫 JSON：
+1. 寫任務檔，以及整合後要跑的獨立驗收計畫 JSON。直接執行的專案測試檔請用 `--shared-file` 列為共用唯讀，不能由主控或 Worker 修改，由它去呼叫開發中的程式。使用 pytest 或 unittest 自動探索時，請核對出卡提醒及實際測試檔的唯讀範圍。
 
    ```json
    [{"test_id": "unit", "argv": ["python", "-m", "pytest", "-q"], "cwd_relative": "."}]
@@ -35,7 +35,7 @@
 
    檔案參數都可以重複。只有使用者明確要求真實 Worker 時，才在上述準備指令加上 `--worker-adapter claude-print --worker-model <模型 ID> --worker-effort <思考程度>`。此時會檢查本機設定、執行檔與 Claude CLI 版本，不派工。
 
-   可加 `--worker-timeout 300` 指定 Worker 逾時秒數。只接受正整數，上限依 `delegate-implement` 模板（目前 2700 秒）。`claude-print` 預設 180 秒，離線替身預設 60 秒。逾時在出卡時凍結，派工時不能更改。
+   可加 `--worker-timeout 300` 指定 Worker 逾時秒數。只接受正整數，上限依 `delegate-implement` 模板（目前 2700 秒）。`claude-print` 預設 180 秒，離線替身預設 60 秒。逾時在出卡時凍結，派工時不能更改。寫入派工在放行前，剩餘授權時間須足夠涵蓋一次完整逾時。執行以逾時或授權到期較早者為限。
 
    設定檔 `[approval]` 的 `grant_ttl_minutes` 是授權期限上限。`prepare` 預設 120 分鐘，從核准時起算。可加 `--ttl-minutes 60` 指定分鐘數。若上限低於 120，需明確指定不超過上限的正整數。
 
@@ -59,7 +59,7 @@
    python -B -m mah joint dispatch --task-id <任務識別碼> --task-file <任務檔> --worker-adapter claude-print
    ```
 
-   `dispatch` 會等到 Worker 結束，期間沒有輸出。主控可以放到背景執行，同時在 `controller_workspace` 修改自己的部分。等待原指令完成，勿重複派工。再查看 `status` 的 `next`。若 Worker 嘗試越界、回報失敗或結果不符格式，停止並檢查 `joint.reasons`，不得繼續整合。
+   `dispatch` 會等到 Worker 結束，期間沒有輸出。主控可以放到背景執行，同時在 `controller_workspace` 修改自己的部分。等待原指令完成，勿重複派工。再查看 `status` 的 `next`。若 Worker 嘗試越界、回報失敗或結果不符格式，停止並檢查 `joint.reasons`，依 `next_instruction` 用 `mah audit <run_id>` 查看原因，不得繼續整合。Worker 回報 `partial` 或 `blocked` 但有改檔時照常收件，`joint.worker_run.worker_report` 和 `review_reminder` 會提醒先核對缺少的部分，報告也會列出。能不能採納仍看獨立驗收和作者的決定。
 
 4. 主控在 `controller_workspace` 完成自己的修改，然後依序執行：
 
@@ -75,7 +75,7 @@
    - `report` 的 `patch_path` 可直接開啟整合修補檔。`changes` 列出每個檔案的路徑、增加行數和刪除行數。把修補檔路徑和行數一起交給作者檢閱，保留報告本文原樣。
 
    `report` 可以加 `--summary-file summary.json`，提供雙方目標、修改、開發自測、風險、異議與未知事項。見下方[摘要檔範例](#摘要檔範例)。
-   Worker 用時從啟動算到交付完成，包含等待收件與檢查的時間。本機整合用時採帳本的啟動與結束時間。整體用時從 Worker 啟動算到整合交付，包含等待。主控沒有獨立 Run。只有 Claude CLI 最後的成功結果提供可信數字時，才列出 Worker 用量或費用。缺少資料的欄位保留「未知」。
+   Worker 用時從啟動算到交付完成，包含等待收件與檢查的時間。本機整合用時採帳本的啟動與結束時間。整體用時從 Worker 啟動算到整合交付，包含等待。主控沒有獨立 Run。報告只在 Claude CLI 的最後結果提供可信數字時，才列出 Worker 用量或費用。失敗的派工沒有報告，請從 `status` 或 `mah audit` 查看。缺少資料的欄位保留「未知」。
 
    **獨立驗收自通過起有效 30 分鐘。** 重新出報告不會延長效期。驗收過期後如要採納，`next` 回到 `accept` 時，直接執行以下兩步。
 

@@ -17,6 +17,7 @@ from uuid import uuid4
 from . import candidate_review, collaboration, delegate_workspace as dw, delivery_artifact, delivery_ledger
 from . import import_context, joint_report, joint_service, run_manager, safe_apply, shared_discussion, team_delivery
 from . import isolated_staging, task_archive, team_dev_tests, team_discussion, team_handoff, team_plan, team_posts, team_stage
+from . import worker_result
 from .db import connect_read_only, transaction
 from .delegate_card import delegate_card_view
 from .delegate_prepare import check_t5_cooldown, check_write_version, claude_write_adapter
@@ -287,10 +288,16 @@ def _status(manager, db, parent, controller_id, now):
     for child in _children(manager, parent, db=db):
         scope = child["card"]["delivery_scope"]
         joint, run = scope["joint_task"], child["run"]
-        runs.append(dict(kind=joint["kind"], participant=joint.get("participant"), round=joint.get("round"),
-                         run_id=scope["snapshot"]["run_id"], card_id=child["card"]["card_id"],
-                         state=run["state"] if run else "unreserved", grant_status=child["grant_status"], gate=child["gate"],
-                         reason=run["state_reason"] if run else None))
+        row = dict(kind=joint["kind"], participant=joint.get("participant"), round=joint.get("round"),
+                   run_id=scope["snapshot"]["run_id"], card_id=child["card"]["card_id"],
+                   state=run["state"] if run else "unreserved", grant_status=child["grant_status"], gate=child["gate"],
+                   reason=run["state_reason"] if run else None)
+        if run:
+            row.update(worker_result.annotate(manager.root / run["run_id"], run, datetime.fromisoformat(now)))
+        runs.append(row)
+    usage = worker_result.total_usage(row["usage"] for row in runs if "usage" in row)
+    if usage:
+        state["usage"] = usage
     for spec in parent["team"]["workers"]:
         worker = state["workers"][spec["participant"]]
         worker["depends"] = spec["depends"]
@@ -323,9 +330,15 @@ def _stopped(manager, db, parent, controller_id, state, rows):
             continue
         pending.append(dict(run_id=rid, next_step=f"mah team accept-worker{flags} --run-id {rid}"))
     team_dev_tests.progress(db, parent["team"], state)
-    why = team_plan.REASONS[state["stop_reason"]]
+    if state["failed_runs"]:
+        state["failures"] = _failures(manager, parent, state["failed_runs"], db)
+    why = _stop_text(state)
     if not pending:
-        return dict(stage="stopped", next="inspect", next_step=why, message=why)
+        if state["stop_reason"] == "failed":
+            why += _close_hint(parent)
+        # After a transfer every next_step is a command that can be run as printed.
+        step = "mah team status" + flags if parent["head"] else why
+        return dict(stage="stopped", next="inspect", next_step=step, message=why)
     return dict(stage="stopped", next="accept_worker", next_step=pending[0]["next_step"], closeout=pending,
                 message=why + "。請等原 Run 結束再收尾，證據不足時保留待查，成果不會被整合。")
 
@@ -340,6 +353,13 @@ def _approved_status(proposal, state, runs, discussion):
         proposal["review_reminder"] = "請先收件並查看 Worker 自述的風險和未解問題。"
     if flagged:
         proposal["review_reminder"] = "繼續前請先看 Worker 自述的風險或未解問題，核對收件結果。" + "、".join(flagged)
+    # Every labelled round stays visible in runs. Only remind about each Worker's latest finished one.
+    latest = {row["participant"]: row for row in runs if row["kind"] == "round"
+              and row["state"] in ("COLLECTING", "DELIVERED", "SUCCEEDED", "FAILED")}
+    labelled = [f"{row['participant']} 第 {row['round']} 輪，{row['worker_report']['label']}"
+                for row in latest.values() if "worker_report" in row]
+    if labelled:
+        proposal["review_reminder"] = "、".join(labelled) + "，請先核對缺少的部分。" + proposal.get("review_reminder", "")
     return proposal | state | dict(runs=runs, discussion=discussion)
 
 
@@ -368,6 +388,8 @@ def _guidance(manager, parent, controller_id, state, runs, discussion, *, db, no
     """One command projection for status, takeover, and all command receipts."""
     head = parent["head"]
     flags = _flags(parent["team"]["task_id"], controller_id, head)
+    if state["failed_runs"]:
+        state["failures"] = _failures(manager, parent, state["failed_runs"], db)
     result = {}
     pending = team_dev_tests.progress(db, parent["team"], state)
     if pending and not state["stopped"] and not discussion["unprocessed"]:
@@ -384,6 +406,10 @@ def _guidance(manager, parent, controller_id, state, runs, discussion, *, db, no
         result = _delivery_progress(manager, parent, state, discussion, flags, db=db, now=now)
     if not result:
         result = _next(state, runs, discussion, parent["team"], flags, leased=bool(head))
+    if state["stop_reason"] == "failed" and result["stage"] in ("stopped", "gate_blocked", "acceptance_failed"):
+        # A command in next_step must stay runnable as printed.
+        key = "message" if result["next_step"].startswith("mah ") else "next_step"
+        result[key] += _close_hint(parent)
     if result["next_step"].startswith("mah team integrate ") and not state["integration_run_id"]:
         if head and checkpoint is None:
             with team_handoff._checked():
@@ -416,6 +442,37 @@ def _guidance(manager, parent, controller_id, state, runs, discussion, *, db, no
     return result
 
 
+def _failures(manager, parent, failed_runs, db):
+    """Name the participant, the cause and the place to look for every Run that stopped the team."""
+    rows = []
+    for child in _children(manager, parent, db=db):
+        run = child["run"]
+        if not run or run["run_id"] not in failed_runs:
+            continue
+        joint = child["card"]["delivery_scope"]["joint_task"]
+        view = worker_result.failure(manager.root / run["run_id"], run)
+        if view is None:
+            reason = "gate_blocked" if child["gate"] == "blocked" else run["state"].lower()
+            view = dict(reason=reason, problems=[], next_step=f"mah audit {run['run_id']}", description={
+                "gate_blocked": "交付沒有通過閘門，或已失效"}.get(reason, "執行狀態不明，或驗收沒有通過"))
+        who = "整合" if joint["kind"] == "integration" else f"{joint['participant']} 第 {joint['round']} 輪"
+        rows.append(view | dict(run_id=run["run_id"], participant=joint.get("participant"), round=joint.get("round"),
+                                message=f"{who}：{worker_result.failure_text(view)}，請看 {view['next_step']}"))
+    return rows
+
+
+def _stop_text(state):
+    text = team_plan.REASONS[state["stop_reason"]]
+    if state["failed_runs"]:
+        text += "。" + "；".join(item["message"] for item in state["failures"])
+        text += "。需繼續時請作者換新任務代號重新出卡"
+    return text
+
+
+def _close_hint(parent):
+    return f"。這份授權不會再使用，作者同意後可執行 mah grant close {parent['grant_id']} 關閉"
+
+
 def _dispatch_step(flags, spec, worker):
     edits = " --edits-file <修改檔.json>" if spec["adapter"] == "fake" else ""
     return f"mah team dispatch{flags} --worker {spec['participant']} --round {worker['used'] + 1}{edits}"
@@ -426,10 +483,7 @@ def _next(state, runs, discussion, team, flags, *, leased):
         return dict(stage=stage, next_step=text, **extra)
 
     if state["stopped"]:
-        why = team_plan.REASONS[state["stop_reason"]]
-        if state["failed_runs"]:
-            why += "（" + "、".join(state["failed_runs"]) + "）。請作者核對紀錄，需繼續時換新任務代號重新出卡"
-        return step(why, "stopped")
+        return step(_stop_text(state), "stopped")
     running = [r for r in runs if r["state"] in ("RUNNING", "LAUNCHING", "SUBMISSION_UNKNOWN")]
     parallel = team_plan.parallel_rounds(team)
 
@@ -767,14 +821,21 @@ def dispatch(manager, task_id, controller_id, *, worker, number, instructions, e
         result = _collect(manager, snapshot.run_id)
         _check_worker(manager, result)
         return dict(run_id=snapshot.run_id, state=result["state"], reason=result["state_reason"],
-                    gate=result["gate"], worker=worker, round=number) | progress(manager, task_id, controller_id)
+                    gate=result["gate"], worker=worker, round=number) | _reported(result) | progress(
+                        manager, task_id, controller_id)
+
+
+def _reported(result):
+    return {key: result[key] for key in ("worker_report", "usage") if key in result}
 
 
 def _check_worker(manager, result, *, statement=False):
     run_id = result["run_id"]
     no_change = result["state"] == "FAILED" and result["state_reason"] == "no_change"
+    why = result.get("failure")
     _require(no_change or (result["state"] in ("DELIVERED", "SUCCEEDED") and result["gate"] == "ready"),
-             f"Run {run_id} {result['state']} {result['state_reason']}，請查看執行紀錄，不可重派", 30)
+             f"Run {run_id} {result['state']}，" + (worker_result.failure_text(why) if why else str(result["state_reason"]))
+             + f"。請用 mah audit {run_id} 查看原因，不可重派", 30)
     sealed = receipt = None
     if not no_change:
         view, sealed, receipt = DeliveryService(manager)._observe(result["delivery"]["delivery_id"])
@@ -799,8 +860,11 @@ def _check_worker(manager, result, *, statement=False):
                for change in receipt["changes"]] if sealed else []
     details = dict(patch_path=str(sealed.path / "artifact.patch") if sealed else None, changes=changes,
                    duration_seconds=elapsed if elapsed is not None else "未知", **usage)
-    return no_change, details, dict(source="Worker 自述", summary=document["summary"], risks=[notes] if notes else [],
-                                    open_questions=document["open_questions"],
+    report = worker_result.report_of(document)
+    if report:
+        details["worker_report"] = report
+    return no_change, details, dict(source="Worker 自述", status=document["status"], summary=document["summary"],
+                                    risks=[notes] if notes else [], open_questions=document["open_questions"],
                                     boundary_attempts=usage["boundary_attempts"]), receipt
 
 
@@ -833,8 +897,8 @@ def _archive_result(manager, task_id, controller_id, result):
     _require(no_change or (result["delivery"] and result["gate"] != "pending"), "封存或閘門尚未完成，保留待查")
     notice = "已收尾，本輪未改檔" if no_change else "已封存"
     return dict(run_id=result["run_id"], state=result["state"], gate=result["gate"], archived=not no_change,
-                no_change=no_change, notice=notice + "，團隊已停下，這份成果不會被整合") | progress(
-                    manager, task_id, controller_id)
+                no_change=no_change, notice=notice + "，團隊已停下，這份成果不會被整合") | _reported(
+                    result) | progress(manager, task_id, controller_id)
 
 
 def accept_worker(manager, task_id, controller_id, *, run_id, close_reason=None, lease=None):
@@ -866,7 +930,8 @@ def accept_worker(manager, task_id, controller_id, *, run_id, close_reason=None,
                 joint_service._verify(manager, _root(manager, task_id), task_id, run_id,
                                       task_sha256=child["card"]["task_sha256"], plan=[])
             posts = _process_posts(manager.ledger, parent, run_id, manager,
-                                   bool(statement["risks"] or statement["open_questions"]))
+                                   bool(statement["risks"] or statement["open_questions"]
+                                        or statement["status"] != "completed"))
         joint = child["card"]["delivery_scope"]["joint_task"]
         role = joint["participant"]
         spec = next(w for w in parent["team"]["workers"] if w["participant"] == role)

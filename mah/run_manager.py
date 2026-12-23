@@ -22,6 +22,7 @@ from .ledger import (READ_ONLY_TEMPLATES, BUSY_QUERY, RUN_ID, SHA256, SNAPSHOT_H
                      LedgerError, _approved_scope, _team_kind, dump, event, execution_busy, grant_failure, path_identity,
                      require_dispatch_scope, timestamp, valid_id)
 from .process_identity import probe_process
+from .worker_result import annotate
 
 RESULT_STATES = {"RUNNING", "TIMED_OUT", "SUBMISSION_UNKNOWN", "COLLECTING"}
 # States a resolve call may recover a Worker result from; that result takes priority over the action.
@@ -1114,7 +1115,8 @@ class RunManager:
             if process_status == "missing" and state == "SUBMISSION_UNKNOWN":
                 process_status, process = self._last_process(db, run, "LAUNCHING")
             summary["process_evidence"] = {"status": process_status, "recorded": process}
-        return summary
+        # Labels, failure explanations and usage are read from local evidence, never stored in the ledger.
+        return summary | annotate(self.root / run["run_id"], run, self.ledger.clock())
 
     def status(self, run_id=None):
         with closing(connect(self.database)) as db:
@@ -1242,7 +1244,8 @@ class RunManager:
         if completion != "verified":
             return self._summary(db, run)
         result = _result_document(data, run, self.max_summary_chars)
-        if result is None or result["status"] in ("blocked", "failed"):
+        delegate = run["template"] == "delegate-implement"
+        if result is None or result["status"] in (("failed",) if delegate else ("blocked", "failed")):
             reason = "schema_invalid" if result is None else "worker_" + result["status"]
             return self._summary(db, self._change(db, run, "FAILED", reason=reason, result_sha256=digest))
         if verified_sha256 is not None:
@@ -1250,7 +1253,7 @@ class RunManager:
                 raise LedgerError(30, "Verifier evidence does not match the result")
             if verification_failure is not None:
                 run = self._change(db, run, "FAILED", reason=verification_failure, result_sha256=digest)
-            elif result["status"] == "completed":
+            elif result["status"] == "completed" or delegate:
                 run = self._change(db, run, "SUCCEEDED", reason="result_verified", result_sha256=digest)
             else:
                 raise LedgerError(30, "Verifier evidence does not match a completed result")

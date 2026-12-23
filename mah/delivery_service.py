@@ -20,6 +20,7 @@ from .delivery_protocol import runner, validator
 from .ledger import SHA256, LedgerError, event, path_identity, timestamp, valid_id
 from .process_identity import probe_process
 from .run_manager import _publish, _result_document
+from .worker_result import annotate
 
 
 def digest(value):
@@ -335,8 +336,10 @@ class DeliveryService:
     def result(self, run_id):
         delivery_id = self._find(run_id)
         view = self.show(delivery_id) if delivery_id else None
-        return dict(self.ledger.get_run(run_id)) | dict(delivery=view, execution_complete=view is not None,
-            gate=view['gate'] if view else 'pending', verification_pending=not view or not view['verified'])
+        run = dict(self.ledger.get_run(run_id))
+        return run | dict(delivery=view, execution_complete=view is not None, gate=view['gate'] if view else 'pending',
+            verification_pending=not view or not view['verified']) | annotate(
+                self.manager.root / run_id, run, self.ledger.clock())
 
     @contextmanager
     def collect_lock(self, run_id, *, probe=False):

@@ -252,6 +252,29 @@ class ParallelTests(TeamCase):
                                                       (rid,))], ["sealed", "check_started", "check_finished"])
         return rid
 
+    def failure_then_archive(self, **kwargs):
+        self.stopped_pair(**kwargs)
+        waiting = self.call("status")
+        item, = waiting["failures"]
+        self.assertEqual((item["participant"], item["round"]), (ONE, 1))
+        # The peer still has to be archived, so closing the grant is not suggested yet.
+        self.assertNotIn("grant close", waiting["message"])
+        self.assertEqual(self.call("takeover")["message"], waiting["message"])
+        self.archive("failed")
+        done = self.call("status")
+        self.assertIn(f"grant close {done['grant_id']}", done["message"])
+        self.assertEqual(self.call("takeover")["message"], done["message"])
+        for state in (waiting, done):
+            self.assertIn(f"audit {item['run_id']}", state["message"])
+        return done
+
+    def test_stopped_team_names_the_failure_and_closes_the_grant_last(self):
+        self.failure_then_archive(transfer=False, mode="interrupt")
+
+    def test_stopped_transferred_team_keeps_a_runnable_next_step(self):
+        done = self.failure_then_archive()
+        self.assertEqual(self.cli(*shlex.split(done["next_step"])[1:])["message"], done["message"])
+
     def test_stopped_handoff_archives_and_releases_execution_slot(self):
         self.stopped_pair()
         self.archive("failed")

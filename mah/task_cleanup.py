@@ -20,6 +20,7 @@ from .ledger import (EXECUTION_TERMINAL_STATES, IDENTIFIER, RUN_ID, SHA256, _app
                      digest, dump, timestamp, valid_id)
 from .retention_files import inspect_tree, present, remove_tree, require
 from .task_retention import retention_elapsed
+from .worker_result import OUTPUT_FILE
 
 
 def _joint(card):
@@ -436,7 +437,7 @@ def _ownership(db, manager, roots, trees, bindings, record, cards):
         known = {"snapshot", "task.md", "invocation.json", "capture.json", "process.receipt.json",
                  "termination.receipt.json", "result.json", "DONE", "tree-empty", "posts.json", "collector",
                  "delivery", "checks", "verification", "joint", ".collect.lock", ".pending", "verify.json",
-                 "claude.prompt.txt"}
+                 "claude.prompt.txt", OUTPUT_FILE}
         extra = _children(inventory) - known
         require(not extra, "unknown_run_entry: " + ", ".join(sorted(extra)))
 

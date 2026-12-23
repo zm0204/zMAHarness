@@ -37,6 +37,7 @@ _CATEGORIES = {None: "無", "finding_high": "高風險或嚴重發現", "core_fa
                "checker_error": "檢查器錯誤", "artifact_invalid": "交付無效", "stale": "來源已變動"}
 _VALIDITY = {"valid": "有效", "invalid": "無效", "discarded": "已捨棄", "stale": "已失效"}
 _METRICS = ("duration_seconds", "total_tokens", "cost_usd")
+_REPORTED = {"partial": "Worker 回報只完成一部分", "blocked": "Worker 回報無法進行"}
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 
 
@@ -249,7 +250,9 @@ def _team_participants(subject, summary):
             _require(_text(part["adapter"]) and type(rounds) is list and 1 <= len(rounds) <= 3, "無效的輪次紀錄")
             latest = None
             for number, row in enumerate(rounds, start=1):
-                _fields(row, "run_id", "round", "changed", *_METRICS, optional=("dev_tests",))
+                _fields(row, "run_id", "round", "changed", *_METRICS, optional=("dev_tests", "worker_report"))
+                if "worker_report" in row:
+                    _worker_report(row["worker_report"], "worker_report")
                 if "dev_tests" in row:
                     tests = row["dev_tests"]
                     _require(row["changed"] and type(tests) is list and 1 <= len(tests) <= 5, "無效的隔離自測")
@@ -321,6 +324,17 @@ def _discussion_blockers(discussion):
     return blockers
 
 
+def _worker_report(row, path):
+    """A non-completed Worker's own statement. It is displayed, and never decides adoption."""
+    _fields(row, "status", "label", "reason")
+    _require(row["status"] in tuple(_REPORTED) and row["label"] == _REPORTED[row["status"]] and _text(row["reason"]),
+             f"{path} 預期 Worker 的完成狀態與原因")
+
+
+def _render_report(row):
+    return f"{row['label']}，採納前請先核對。Worker 自述　{row['reason']!r}"
+
+
 def _strings(items):
     return type(items) is list and all(_text(s) for s in items)
 
@@ -371,10 +385,12 @@ def validate_summary(row):
     for role in ("controller", "worker"):
         part, path = row[role], "summary." + role
         # Older sealed reports have no duration basis. Rebuild their original text unchanged.
-        optional = (*_METRICS, "duration_basis") if role == "worker" else _METRICS
+        optional = (*_METRICS, "duration_basis", "worker_report") if role == "worker" else _METRICS
         _summary_fields(part, path, "goal", "changes", "self_tests", optional=optional)
         if "duration_basis" in part:
             _require(part["duration_basis"] == "launch_to_delivery", f"{path}.duration_basis 預期 launch_to_delivery")
+        if "worker_report" in part:
+            _worker_report(part["worker_report"], path + ".worker_report")
         _summary_text(part["goal"], path + ".goal")
         _summary_list(part["changes"], path + ".changes")
         _require(type(part["self_tests"]) is list, f"{path}.self_tests 預期測試物件清單，可為 []")
@@ -546,6 +562,8 @@ def _render_team(r):
         for row in part.get("rounds", ()):
             change = "有改檔" if row["changed"] else "未改檔（確認輪）"
             lines.append(f"  第 {row['round']} 輪　{change}　{_usage(row)}")
+            if "worker_report" in row:
+                lines.append("    " + _render_report(row["worker_report"]))
             if row.get("dev_tests"):
                 lines.append("    mah 在隔離容器執行（不算驗收）")
                 for test in row["dev_tests"]:
@@ -620,6 +638,8 @@ def _render(r, gate_issues):
         lines.extend(["開發自測（不列入驗收）　" + ("、".join(tests) or "無紀錄"), _usage(part)])
         if part.get("duration_basis") == "launch_to_delivery":
             lines.append("Worker 用時從啟動算到交付完成，包含等待收件與檢查的時間。")
+        if "worker_report" in part:
+            lines.append(_render_report(part["worker_report"]))
 
     if "integration" in summary:
         lines.extend(["", "【本機整合】", _usage(summary["integration"])])

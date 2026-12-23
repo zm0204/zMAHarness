@@ -403,6 +403,20 @@ def _round_event(text):
     return event, ("{" + ",".join(posts) + "}").encode()
 
 
+def _billing_event(line):
+    """Recover only the billing fields of an otherwise unreadable final event."""
+    fields = {}
+    try:
+        for key, raw in _raw_members(line.decode("utf-8-sig").strip(" \r\n\t")):
+            if key in ("type", "usage", "total_cost_usd"):
+                if key in fields:
+                    return None
+                fields[key] = _json(raw)
+    except (ValueError, RecursionError, UnicodeError):
+        return None
+    return fields if fields.get("type") == "result" else None
+
+
 class ClaudeWriteAudit:
     """Audit complete JSON lines while the contained Worker is still running."""
 
@@ -420,25 +434,66 @@ class ClaudeWriteAudit:
         self.boundary_results = {}
         self.tool_errors = 0
         self.final = None
+        # Kept for diagnosis and billing only. None of these can turn a failure into a result.
+        self.stopped = False
+        self.line_number = 0
+        self.bad_line = None
+        self.late = None
+        self.last_attempt = None
 
     def feed(self, data, *, eof=False):
         lines = (self.pending + data).split(b"\n")
         self.pending = b"" if eof else lines.pop()
         for line in lines:
-            if line.strip() and self.failure is None:
+            self.line_number += 1
+            if not line.strip():
+                continue
+            if self.failure is None and not self.stopped:
                 self._event(line)
+            else:
+                self.after_stop(line)
 
-    def _event(self, line):
+    def _parse(self, line):
+        """Return (event, posts, error). Errors name a position, never the content."""
         try:
             text = line.decode("utf-8-sig")
-            if self.team_round:
-                event, posts = _round_event(text)
-            else:
-                event, posts = _json(text), None
-        except (ValueError, RecursionError, UnicodeError):
-            event = None
+            event, posts = _round_event(text) if self.team_round else (_json(text), None)
+        except json.JSONDecodeError as exc:
+            return None, None, f"不是有效的 JSON（第 {exc.pos + 1} 個字元）"
+        except UnicodeError:
+            return None, None, "不是有效的 UTF-8"
+        except RecursionError:
+            return None, None, "JSON 巢狀太深"
+        except ValueError:
+            return None, None, "JSON 結構不完整、欄位重複或數值無效"
         if not isinstance(event, dict):
-            self.failure = "schema_invalid" if self.initialized else "claude_profile_mismatch"
+            return None, None, "不是 JSON 物件"
+        return event, posts, None
+
+    def after_stop(self, line):
+        """Read output the CLI had already written when the Run was decided to fail.
+
+        A result event supplies billing. After an unreadable line, readable tool events are still
+        audited so that a violation is reported as such. Nothing here can clear a failure.
+        """
+        event, posts, _ = self._parse(line)
+        if event is None:
+            event = _billing_event(line)
+        elif self.failure == "stream_invalid":
+            for block in self._tool_blocks(event):
+                self._audit_tool(block)
+                if self.failure != "stream_invalid":
+                    break
+        if event is not None and event.get("type") == "result":
+            self.late = event
+            self.posts_raw = posts if posts is not None else self.posts_raw
+
+    def _event(self, line):
+        event, posts, error = self._parse(line)
+        if event is None:
+            self.failure = "stream_invalid" if self.initialized else "claude_profile_mismatch"
+            self.bad_line = (self.line_number, error, line)
+            self.late = _billing_event(line)
             return
         if event.get("type") == "system" and event.get("subtype") == "init":
             tools = event.get("tools")
@@ -493,7 +548,9 @@ class ClaudeWriteAudit:
         name = block.get("name")
         if block["type"] != "tool_use" or name not in WRITE_AUDIT_TOOLS:
             self.failure = "command_violation"
-        elif name in WRITE_TOOLS:
+        elif name not in WRITE_TOOLS:
+            self.last_attempt = block.get("input")
+        else:
             inputs = block.get("input")
             if _outside_workspace(self.workspace, inputs.get("file_path") if isinstance(inputs, dict) else None):
                 self.boundary_attempts += 1
@@ -514,7 +571,7 @@ class ClaudeWriteAudit:
 
     def metrics(self):
         """Only numeric CLI result metadata. Never parse the Worker's text or structured output for billing."""
-        final = self.final or {}
+        final = self.late or self.final or {}
         usage = final.get("usage")
         metrics = {}
         if isinstance(usage, dict):
@@ -530,11 +587,21 @@ class ClaudeWriteAudit:
             metrics["cost_usd"] = cost
         return metrics
 
-    def result_bytes(self):
-        if not self.final or self.final.get("subtype") != "success" or self.final.get("is_error") is not False:
-            return b""
-        data = self.final.get("structured_output")
-        try:
-            return _bytes(data) if isinstance(data, dict) else b""
-        except (ValueError, RecursionError, UnicodeError):
-            return b""
+    def structured_result(self):
+        """The CLI's structured result, or None with the CLI's own reason when it reported an error."""
+        if not self.final:
+            return None, None
+        subtype = self.final.get("subtype")
+        if subtype != "success" or self.final.get("is_error") is not False:
+            return None, subtype if isinstance(subtype, str) else "unknown"
+        return self.final.get("structured_output"), None
+
+    def diagnostic_output(self):
+        """What the Worker returned, for the masked copy of a failed Run. Never a result."""
+        final = (self.final or {}) | (self.late or {})
+        output = dict(posts=self.posts_raw if self.team_round else None, bad_line=self.bad_line)
+        for source, value in (("structured_output", final.get("structured_output")), ("result_text", final.get("result")),
+                              ("structured_output_attempt", self.last_attempt)):
+            if value not in (None, ""):
+                return output | dict(source=source, content=value)
+        return output
