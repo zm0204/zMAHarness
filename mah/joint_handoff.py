@@ -36,8 +36,29 @@ def add_commands(joint):
             parser.add_argument("--lease", help="交接後推進時必填，取自 takeover")
 
 
+class Busy(LedgerError):
+    """The lock stayed taken. holder is the label its current owner left, if any."""
+
+    def __init__(self, message, holder):
+        super().__init__(30, message)
+        self.holder = holder
+
+
+def _label(path, doing=None):
+    """A display-only note beside the lock. It never decides who may continue."""
+    try:
+        if doing is not None:
+            if doing or path.exists():
+                path.write_text(doing, encoding="utf-8")
+            return
+        text = path.read_text(encoding="utf-8")
+        return text if len(text) <= 80 and text.isprintable() else ""
+    except (OSError, ValueError):
+        return ""
+
+
 @contextmanager
-def _writer(manager, task_id, *, wait=0):
+def _writer(manager, task_id, *, wait=0, doing=""):
     """Hold across validation AND service writes (which use their own SQLite connections)."""
     from . import delegate_workspace as dw
 
@@ -46,8 +67,11 @@ def _writer(manager, task_id, *, wait=0):
     root = dw._outside(manager.database.parent / "joint-locks")
     root.mkdir(mode=0o700, exist_ok=True)
     path = root / ("writer-" + task_id.casefold() + ".lock")
-    if os.path.lexists(path):
-        dw._info(path)
+    # Older versions lock at the end of the file. Never write into the lock file itself.
+    note = path.with_suffix(".holder")
+    for name in (path, note):
+        if os.path.lexists(name):
+            dw._info(name)
     with path.open("a+b") as handle:
         deadline = monotonic() + wait
         while True:
@@ -61,12 +85,16 @@ def _writer(manager, task_id, *, wait=0):
                 break
             except OSError as exc:
                 if not wait:
-                    raise LedgerError(30, "Joint task is busy. Inspect status before continuing") from exc
+                    raise Busy("Joint task is busy. Inspect status before continuing", _label(note)) from exc
                 remaining = deadline - monotonic()
                 if remaining <= 0:
-                    raise LedgerError(30, f"等候團隊任務鎖已達 {wait} 秒，其他操作尚未結束，請查詢狀態後接續") from exc
+                    raise Busy(f"等候任務鎖已達 {wait} 秒，其他操作尚未結束，請查詢狀態後接續", _label(note)) from exc
                 sleep(min(0.05, remaining))
-        yield
+        _label(note, doing)
+        try:
+            yield
+        finally:
+            _label(note, "")
 
 
 def _key(task_id):

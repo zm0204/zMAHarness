@@ -18,7 +18,7 @@
 
 任務檔寫明目標、三方分工、相依、限制和驗收條件。只列可分享的資訊。路徑相對於專案根目錄，只能修改既有 UTF-8 文字檔。`--controller-file` 可重複，共用唯讀檔逐一加 `--shared-file`，分工和共用範圍不可重疊。
 
-團隊出卡可重複加 `--acceptance-only-file tests/test_final.py`。既有檔案隨卡片凍結，主控、整合預跑與獨立驗收看得到，兩位 Worker 和隔離自測看不到。不可兼作共用、自測或修改檔案。請勿在可見檔案、任務、指示或討論中透露檔名與內容。指定後下一輪只帶自測代號與狀態。
+團隊出卡可重複加 `--acceptance-only-file tests/test_final.py`。既有檔案隨卡片凍結，主控、整合預跑與獨立驗收看得到，兩位 Worker 和隔離自測看不到。不可兼作共用、自測或修改檔案。指示、主控發言或匯入資料若含只有驗收檔才有的文字，mah 會擋下並指出是哪一段。可見檔案、核准的任務原文和已收件的成果不算。任務原文若含驗收檔的檔名或整行內容，出卡就會拒絕。只含引號內的文字時列在 `warnings`，請作者核准前確認那是規格用詞。Worker 留言湊巧相同不會被擋。指定後下一輪只帶自測代號與狀態。
 
 `task.md`
 
@@ -125,6 +125,8 @@ python -B -m mah team status --task-id sample --controller-id lead
 ```
 
 每輪收件後，主控先開啟 `patch_path` 看差異、在隔離副本自己跑測試，再看 `worker_statement` 的風險與未解問題，決定是否需要下一輪。 `received: true` 只表示收件。增刪行數見 `changes`，未改檔時沒有差異檔或封存交付。用量、費用與越界次數缺資料時顯示「未知」。
+
+團隊指令遇到同一任務正在做短暫檢查時，最多等 30 秒。等不到會說明是哪個操作還沒結束，這次什麼都沒做，可以直接重送同一個指令。若是 `dispatch` 的收尾檢查等不到，Worker 已經執行完，請依訊息用 `accept-worker` 接續，不可重派。`status` 不必等。
 
 `dispatch` 會等到 Worker 結束，中間沒有輸出。卡上寫明「可以同時執行」時，可在背景分別送出兩個 `mah team dispatch`，每位 Worker 各一個。誰先完成，就先用該次的 `run_id` 執行 `accept-worker`。另一位執行期間仍可處理留言、裁決、記錄作者決定和派已收件者的下一輪。每輪只看出卡時的討論。兩人皆完成並通過收件後才可整合。本例有相依，請依序執行。主控同時在 `controller_workspace` 實作自己的部分，勿直接改原專案。查看 `worker_statement` 的摘要、風險、待確認事項與越界次數，這些是 Worker 自述。另查 `posts` 的處理結果和 `status` 的 `discussion`。
 
@@ -261,6 +263,8 @@ python -B -m mah team status --task-id sample --controller-id lead
 python -B -m mah team integrate --task-id sample --controller-id lead
 python -B -m mah team accept --task-id sample --controller-id lead
 ```
+
+Worker 負責的檔案若含匯入原文，報告會在該段列出檔名和引用代號。請作者確認要不要保留，這是提醒，不影響能不能採納。模型名稱只在系列不同、回報多個或完整名稱不符時提醒。
 
 團隊報告按分工列出整合後各檔案的增刪行數。逐輪列出的風險和未解問題是 Worker 自述，已遮蔽並限制長度，不算驗收。
 

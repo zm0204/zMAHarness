@@ -4,7 +4,7 @@ The original team card and controller row never change. Every writer checks
 the journal under the task lock. Only the already claimed Worker outlives
 that lock, and it may publish execution evidence, not advance the team.
 """
-from contextlib import ExitStack, closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager
 from copy import copy
 from time import monotonic, sleep
 from types import SimpleNamespace
@@ -103,16 +103,32 @@ def recheck(db, parent, controller_id):
                        "Controller fenced")
 
 
+DISPATCH_WAIT_SECONDS = 30
+_NOTHING_DONE = "這次什麼都沒做，可以先用 mah team status 查進度，再直接重送同一個指令"
+
+
 @contextmanager
-def publication_lock(manager, task_id, lease):
-    # A first transfer always takes BOTH locks. Preserve concurrent rulings
-    # during a pre-transfer launch. Leased publications also take the task lock.
-    lock = journal._writer(manager, task_id) if lease is not None else nullcontext()
-    with lock, service._board_writer(manager, task_id):
+def command_lock(manager, task_id, doing, *, task=True, board=False, extra=(), advice=_NOTHING_DONE):
+    """Wait out a short check on the same task, always in the order task, board, extra.
+
+    All locks share one limit. Nothing is read or written before the last one is held.
+    """
+    names = [task_id] * task + ["posts-" + digest(task_id)[:48]] * board + list(extra)
+    limit = DISPATCH_WAIT_SECONDS
+    deadline = monotonic() + limit
+    with ExitStack() as held:
+        for name in names:
+            try:
+                held.enter_context(journal._writer(manager, name, wait=max(0, deadline - monotonic()), doing=doing))
+            except journal.Busy as exc:
+                raise LedgerError(30, f"等候任務鎖已達 {limit} 秒，{exc.holder or '另一個操作'}還沒結束。{advice}") from exc
         yield
 
 
-DISPATCH_WAIT_SECONDS = 30
+def publication_lock(manager, task_id, lease, doing):
+    # A first transfer always takes BOTH locks. Preserve concurrent rulings
+    # during a pre-transfer launch. Leased publications also take the task lock.
+    return command_lock(manager, task_id, doing, task=lease is not None, board=True)
 
 
 class _ExitPending(LedgerError):
@@ -122,8 +138,9 @@ class _ExitPending(LedgerError):
 class DispatchLock(ExitStack):
     """A per-launch manager view for the two existing writer adapters."""
 
-    def __init__(self, manager, task_id, controller_id, lease):
+    def __init__(self, manager, task_id, controller_id, lease, doing):
         super().__init__()
+        self.doing = doing
         # dispatch requires the adapter to be bound to that exact manager.
         # Keep the two callbacks local to this launch, even for concurrent tasks.
         self.manager = manager
@@ -136,7 +153,7 @@ class DispatchLock(ExitStack):
         self.released = False
 
     def __enter__(self):
-        self.enter_context(journal._writer(self.manager, self.task_id, wait=DISPATCH_WAIT_SECONDS))
+        self.enter_context(command_lock(self.manager, self.task_id, self.doing))
         return self
 
     def mark_write_releasing(self, run_id, process):
@@ -153,19 +170,23 @@ class DispatchLock(ExitStack):
 
     def resume(self):
         if self.released:
-            self.enter_context(journal._writer(self.manager, self.task_id, wait=DISPATCH_WAIT_SECONDS))
+            self.enter_context(command_lock(self.manager, self.task_id, self.doing + "的收尾檢查", advice=(
+                "Worker 已執行完，收尾檢查還沒做。請用 mah team status 查進度，依提示用 accept-worker 接續原 Run，不可重派")))
             self.released = False
-            deadline = monotonic() + DISPATCH_WAIT_SECONDS
-            while True:
-                try:
-                    service._parent(self.manager, self.task_id, self.controller_id, lease=self.lease, action="collect")
-                    return
-                except _ExitPending:
-                    # Exit is recorded before reacquiring the lock. Reopen the read snapshot
-                    # and repeat all lease and evidence checks after the sibling commits.
-                    if monotonic() >= deadline:
-                        raise
-                    sleep(0.05)
+            settled_parent(self.manager, self.task_id, self.controller_id, lease=self.lease, action="collect")
+
+
+def settled_parent(manager, task_id, controller_id, *, lease, action):
+    """Exit is recorded without the task lock. Reopen the read snapshot and repeat
+    all lease and evidence checks until a sibling that has just ended commits its exit."""
+    deadline = monotonic() + DISPATCH_WAIT_SECONDS
+    while True:
+        try:
+            return service._parent(manager, task_id, controller_id, lease=lease, action=action)
+        except _ExitPending:
+            if monotonic() >= deadline:
+                raise
+            sleep(0.05)
 
 
 _FINISHED = {"done", "rejected", "expired_unapplied", "writeback_stopped"}
@@ -457,7 +478,7 @@ def _result(head):
 
 
 def transfer(manager, task_id, controller_id, *, to, operation_id, lease=None, confirmation=None):
-    with (_checked(), journal._writer(manager, task_id), service._board_writer(manager, task_id),
+    with (_checked(), command_lock(manager, task_id, "主控交接", board=True),
           transaction(manager.database) as db):
         head, events, saved, last = _history(db, task_id)
         if _replay(head, last, controller_id, lease, to, operation_id, confirmation):
@@ -482,7 +503,7 @@ def transfer(manager, task_id, controller_id, *, to, operation_id, lease=None, c
 
 
 def takeover(manager, task_id, controller_id, *, lease=None):
-    with (_checked(), journal._writer(manager, task_id), service._board_writer(manager, task_id),
+    with (_checked(), command_lock(manager, task_id, "接手核對", board=True),
           transaction(manager.database) as db):
         parent = service._find(manager, task_id, controller_id, lease=lease, read=True, db=db)
         packet.require(parent and parent["grant_id"], "No approved team recorded")

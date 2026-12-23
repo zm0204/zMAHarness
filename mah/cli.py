@@ -53,7 +53,8 @@ def _team_commands(groups):
     prepare.add_argument("--controller-file", action="append", required=True, help="主控負責修改的既有檔案，可重複")
     prepare.add_argument("--shared-file", action="append", default=[], help="共用唯讀檔案，可重複")
     prepare.add_argument("--acceptance-only-file", action="append", default=[],
-                         help="只供主控與整合驗收讀取的既有檔案，Worker 看不到，不得兼作自測，可重複")
+                         help="只供主控與整合驗收讀取的既有檔案，Worker 看不到，不得兼作自測，可重複。"
+                              "可以提到可見檔案和規格用詞，獨有的內容不能寫進任務、指示、發言或匯入資料")
     prepare.add_argument("--workers-file", type=Path, required=True,
                          help="兩筆 Worker JSON，各含 participant、write_scope，可指定 depends、max_rounds、"
                               "adapter、model、effort、timeout_seconds。預設為離線替身，"
@@ -70,7 +71,7 @@ def _team_commands(groups):
     dispatch.add_argument("--posts-file", type=Path, help="離線替身的 posts 欄位原文")
     retry = action("cleanup-containers", "只重試移除這一輪已登記的自測容器")
     retry.add_argument("--run-id", required=True, help="待清容器的 Worker Run 代號")
-    accept = action("accept-worker", "收件並核對範圍與封存，列出自測秒數，顯示 CLI 回報模型與差異提醒")
+    accept = action("accept-worker", "收件並核對範圍與封存，列出自測秒數，顯示 CLI 回報模型與差異提醒。任務忙碌時最多等 30 秒")
     accept.add_argument("--run-id", required=True, help="dispatch 回傳的 Run 代號")
     accept.add_argument("--close-reason", help="已查看不合格留言，記錄結案理由，不代為發布")
     post = action("post", "發布主控訊息或技術裁決")
@@ -89,7 +90,7 @@ def _team_commands(groups):
     for cmd in (integrate, handoff):
         cmd.add_argument("--confirm-controller-sha256", help="檢閱主控檔案差異後，提供 takeover 的確認雜湊")
     action("accept", "按原計畫獨立驗收整合候選，過期後重驗同一份候選")
-    report = action("report", "顯示團隊報告、增刪行數、每輪模型回報與自述、雜湊及修補檔路徑")
+    report = action("report", "顯示團隊報告、增刪行數、匯入引用提醒、每輪模型回報與自述、雜湊及修補檔路徑")
     report.add_argument("--self-tests-file", type=Path,
                         help="選填開發自測 JSON，按 controller、worker-1、worker-2 列出 [{test_id, status}]")
     for name, label in (("apply", "作者明確「採納並套用」後寫回"), ("reject", "記錄作者拒絕，不寫回")):
@@ -166,7 +167,7 @@ def parser():
                                 help="必須與核准卡相同，預設為離線替身")
     joint_dispatch.add_argument("--edits-file", type=Path,
                                 help="離線替身 Worker 的修改內容 JSON：{相對路徑: 文字}")
-    joint_report = joint.add_parser("report", description="顯示驗收與 CLI 回報模型，名稱不同只提醒", help="產生交給使用者決定的報告")
+    joint_report = joint.add_parser("report", description="顯示驗收、匯入引用提醒與 CLI 回報模型，都不影響採納", help="產生交給使用者決定的報告")
     joint_report.add_argument("--task-id", required=True, help="出卡時的共同開發任務代號")
     joint_report.add_argument("--summary-file", type=Path, help="選填，報告摘要 JSON")
     for action, text in (("apply", "使用者明確「採納並套用」後寫回"), ("reject", "使用者拒絕，不寫回")):

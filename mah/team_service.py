@@ -24,7 +24,7 @@ from .delegate_card import delegate_card_view
 from .delegate_prepare import check_t5_cooldown, check_write_version, write_adapter
 from .delivery_service import DeliveryService
 from .handoff_packet import identifier
-from .joint_handoff import _lease, _writer
+from .joint_handoff import _lease
 from .ledger import (DELEGATE_TEMPLATE, IDENTIFIER, LedgerError, _approved_scope, digest, dump,
                      path_identity, timestamp, valid_id)
 from .preflight import require_unsandboxed_dispatch
@@ -188,7 +188,7 @@ def _prepare_workers(manager, repo, task, workers, config, existing):
 
 def prepare(manager, repo, *, task_id, controller_id, task, controller_files, shared, workers, plan,
             ttl_minutes, config, lease=None, import_refs=None, acceptance_only=()):
-    with _writer(manager, task_id):
+    with team_handoff.command_lock(manager, task_id, "出卡"):
         ledger = manager.ledger
         _validate_controller(task_id, controller_id)
         _require(1 <= ttl_minutes <= ledger.limits.ttl_minutes, "請核對有效期間", 2)
@@ -233,6 +233,10 @@ def prepare(manager, repo, *, task_id, controller_id, task, controller_files, sh
             existing = _find(manager, task_id, controller_id)
         _discussion_init(ledger, task_id, existing["sha"], controller_id)
         proposal = _proposal(manager, existing)
+        if existing["card_status"] == "PROPOSED":
+            conflicts = team_plan.check_private(existing["team"], existing["card"]["repo_root"])
+            if conflicts:
+                proposal["warnings"] = proposal.get("warnings", []) + conflicts["warnings"]
         if existing["grant_id"]:
             proposal.update(progress(manager, task_id, controller_id))
         return proposal
@@ -806,13 +810,16 @@ def _round_card(manager, parent, spec, state, number, instructions):
 
 
 def dispatch(manager, task_id, controller_id, *, worker, number, instructions, edits, config, posts=None, lease=None):
-    with team_handoff.DispatchLock(manager, task_id, controller_id, lease) as lock:
+    with team_handoff.DispatchLock(manager, task_id, controller_id, lease, f"{worker} 第 {number} 輪派工") as lock:
         parent = _parent(manager, task_id, controller_id, lease=lease, action="dispatch")
+        entries = []
         if "imports" in parent["team"]:
-            import_context.resolve(manager.database, parent["team"]["imports"])
-        team_plan.protect(parent["team"], parent["repo_root"], instructions)
+            import_context.resolve(manager.database, parent["team"]["imports"], entries=entries)
         manager.ledger.clear_inactive_teams()
-        state = _state(manager, parent)["workers"][worker]
+        team_state = _state(manager, parent)
+        state = team_state["workers"][worker]
+        team_plan.protect(parent["team"], parent["repo_root"], instructions + "\n" + import_context.plain(entries),
+                          rounds=(manager.root, team_state["integration_inputs"]))
         spec = next(w for w in parent["team"]["workers"] if w["participant"] == worker)
         if spec["adapter"] == "fake":
             _require(posts is None or len(posts) <= 1024 * 1024, "請將離線留言輸入限制在 1 MiB 以內", 16)
@@ -823,15 +830,12 @@ def dispatch(manager, task_id, controller_id, *, worker, number, instructions, e
         else:
             _require(edits is None and posts is None, f"{spec['adapter']} 不接受離線修改或留言", 2)
         # Release the publication lock before launching. A ruling can arrive while a Worker runs.
-        with _board_writer(manager, task_id, wait=team_handoff.DISPATCH_WAIT_SECONDS):
+        with team_handoff.command_lock(manager, task_id, f"{worker} 第 {number} 輪派工", task=False, board=True):
             child, task = _round_card(manager, parent, spec, state, number, instructions)
         card = child["card"]
         scope = card["delivery_scope"]
         snapshot = team_plan._binding(scope)
         if task is not None:
-            if parent["team"].get("acceptance_only"):
-                expanded = import_context.worker_task(manager.database, scope["joint_task"], task)
-                team_plan.protect(parent["team"], parent["repo_root"], expanded.decode())
             inputs = scope["joint_task"]["inputs"]
             _require(dw._hash(task) == card["task_sha256"] and snapshot.runs_root == manager.root
                      and inputs == state["inputs"] == dw.check_snapshot(snapshot).get("overlay_sources", []),
@@ -942,8 +946,8 @@ def _archive_result(manager, task_id, controller_id, result):
 
 
 def accept_worker(manager, task_id, controller_id, *, run_id, close_reason=None, lease=None):
-    with _writer(manager, task_id):
-        parent = _parent(manager, task_id, controller_id, lease=lease, action="accept-worker")
+    with team_handoff.command_lock(manager, task_id, "主控收件"):
+        parent = team_handoff.settled_parent(manager, task_id, controller_id, lease=lease, action="accept-worker")
         isolated_staging.sweep(manager.root / ".isolated-staging", apply=True)
         child = next((c for c in _children(manager, parent) if c["run"] and c["run"]["run_id"] == run_id
                       and c["card"]["delivery_scope"]["joint_task"]["kind"] == "round"), None)
@@ -994,12 +998,8 @@ def accept_worker(manager, task_id, controller_id, *, run_id, close_reason=None,
     return response | progress(manager, task_id, controller_id)
 
 
-def _board_writer(manager, task_id, *, wait=0):
-    return _writer(manager, "posts-" + digest(task_id)[:48], wait=wait)
-
-
 def integrate(manager, task_id, controller_id, *, lease=None, confirmation=None):
-    with _writer(manager, task_id), _board_writer(manager, task_id):
+    with team_handoff.command_lock(manager, task_id, "整合", board=True):
         parent = _parent(manager, task_id, controller_id, lease=lease, action="integrate")
         manager.ledger.clear_inactive_teams()
         state = _state(manager, parent)
@@ -1055,7 +1055,7 @@ def _test_logs(manager, task_id, run_id, tests):
 
 
 def accept(manager, task_id, controller_id, *, lease=None):
-    with _writer(manager, task_id):
+    with team_handoff.command_lock(manager, task_id, "獨立驗收"):
         parent = _parent(manager, task_id, controller_id, lease=lease, action="accept")
         run_id = team_delivery._run_id(manager, parent["grant_id"])
         current = progress(manager, task_id, controller_id)
@@ -1115,7 +1115,7 @@ def _existing_report(manager, grant_id, run_id, self_tests):
 
 
 def report(manager, task_id, controller_id, *, self_tests=None, lease=None):
-    with _writer(manager, task_id):
+    with team_handoff.command_lock(manager, task_id, "出報告"):
         with _snapshot(manager.database) as db:
             archived = task_archive.lookup(db, task_id)
             if archived:
@@ -1144,8 +1144,11 @@ def report(manager, task_id, controller_id, *, self_tests=None, lease=None):
             blockers=document["receipt"]["blockers"])
 
 
+_FINISH = dict(apply="寫回", reject="記錄拒絕", recover="復原寫回")
+
+
 def _finish(manager, task_id, controller_id, action, *, lease=None, **kwargs):
-    with _writer(manager, task_id):
+    with team_handoff.command_lock(manager, task_id, _FINISH[action]):
         parent = _parent(manager, task_id, controller_id, lease=lease, action=action, decision=kwargs)
         replay = parent.get("decision_replay")
         if replay:
@@ -1201,7 +1204,7 @@ def _check_body(body, decision):
 
 
 def post(manager, task_id, controller_id, *, request_id, body, decision=False, manual=False, confirm=None, lease=None):
-    with team_handoff.publication_lock(manager, task_id, lease):
+    with team_handoff.publication_lock(manager, task_id, lease, "記錄作者決定" if decision else "主控發言"):
         parent = _parent(manager, task_id, controller_id, lease=lease, action="decide" if decision else "post")
         state = _state(manager, parent)
         _require(not state["integration_run_id"], "整合已開始，請查看整合 Run")
@@ -1279,19 +1282,11 @@ def _board(ledger, parent, db=None):
 
 
 def _round_instructions(instructions):
-    return ("規格沒寫清楚、需要自行選擇做法時，請用 ambiguity 提出問題，在 notes 寫明目前先採用的做法。\n"
-            + _legacy_instructions(instructions))
+    return team_posts.AMBIGUITY_GUIDE + _legacy_instructions(instructions)
 
 
 def _legacy_instructions(instructions):
-    return (
-        f"結果可省略 posts，也可附最多 {team_posts.MAX_POSTS} 則公開留言。每則都要有 kind、parent"
-        "（本輪討論可見的 ref）、summary（至多 512 字），可附 detail（至多 2048 字）。"
-        "沒有可引用的 ref 就省略 posts。一般訊息用 message，可加 to 指定 controller、worker-1 或 "
-        "worker-2，進度用 progress。技術異議用 technical，需求歧義用 ambiguity。"
-        "對未決爭議表態用 position，parent 指向該爭議。不要附私人對話、推理過程或憑證。\n"
-        + instructions
-    )
+    return team_posts.GUIDE + instructions
 
 
 def _render(board, participant, count, budget):
@@ -1361,7 +1356,11 @@ def _publish(ledger, parent, controller_id, body, *, request_id, decision=False)
     if isinstance(body, dict) and body.get("kind") == "contract" and "approval_ref" not in body:
         body = body | dict(approval_ref=team_discussion.TASK_APPROVAL)
     _check_body(body, decision)
-    team_plan.protect(parent["team"], parent["repo_root"], "\n".join(map(str, body.values())))
+    if parent["team"].get("acceptance_only"):
+        # Kinds, references and participants are fixed labels, not text written by the controller.
+        text = "\n".join(str(v) for k, v in body.items() if k not in ("kind", "parent", "to", "readers"))
+        accepted = team_plan.team_status(ledger, parent["grant_id"])["integration_inputs"]
+        team_plan.protect(parent["team"], parent["repo_root"], text, rounds=(ledger.database.parent / "runs", accepted))
     if decision:
         if not request_id or request_id != body.get("approval_ref"):
             raise LedgerError(2, "請指定與作者這次決定相符的識別碼")
@@ -1484,11 +1483,10 @@ def _record_posts(db, ledger, parent, run_id, manager, review_statement):
         batch = team_posts.Batch(issues=issues)
     else:
         batch = team_posts.read_posts(snapshot.discussion, worker, at, output, **joint["discussion"])
-    if batch.posts and team_plan.mentions_private(
-            team_plan.private_inputs(parent["team"], parent["repo_root"]), dump(batch.posts)):
-        batch = team_posts.Batch(issues=(team_posts.Notice(0, "acceptance_only"),))
     refs = []
     if batch.posts:
+        # A Worker never sees the acceptance files. Matching words are a coincidence, not a disclosure.
+        team_plan.private_inputs(parent["team"], parent["repo_root"])
         receipt = store.post_worker(worker, run_id, batch.posts, expected=snapshot.head, db=db)
         refs = list(receipt.refs)
     result = dict(status=batch.status, refs=refs, issues=[asdict(n) for n in batch.issues],

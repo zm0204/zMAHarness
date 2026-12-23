@@ -18,7 +18,7 @@ from .adapters.claude_print import CLAUDE_EFFORTS
 from .adapters.codex_exec import CODEX_EFFORTS
 from .adapters.registry import PROPOSAL_PROFILE, WRITE_PROFILES, refused_model_reason
 from .db import connect_read_only, transaction
-from .delivery_artifact import DeliveryLimits
+from .delivery_artifact import DeliveryLimits, SealedDelivery, verify_delivery
 from .ledger import (DELEGATE_TEMPLATE, DESKTOP_APPROVAL_EVIDENCE, EFFORT_LEVELS,
                      IDENTIFIER, RUN_ID, SHA256, TARGET_ID, TEMPLATE_TIMEOUTS,
                      LedgerError, _approved_scope, bound_scope, digest, dump, path_identity, timestamp,
@@ -110,38 +110,115 @@ def worker_paths(team):
                   + [p for w in team["workers"] for p in w["write_scope"]])
 
 
-def private_inputs(team, repo, *, check_visible=False):
-    """Recheck the complete approved source before using the smaller Worker snapshot."""
-    if not team.get("acceptance_only"):
-        return {}
+def _approved_files(team, repo):
     source, blobs, _ = dw._source(Path(repo).resolve(), _all_paths(team), {}, dw.SnapshotLimits())
     _require(dw._digest(source) == team["baseline"], "來源已變動，請重新出卡")
-    private = {path: blobs[path] for path in team["acceptance_only"]}
-    if check_visible:
-        names = {Path(p).name.casefold() for p in private}
-        contents = {data for data in private.values() if data.strip()}
-        for path in worker_paths(team):
-            text = blobs[path].decode("utf-8", "replace").casefold()
-            _require(blobs[path] not in contents and Path(path).name.casefold() not in names
-                     and not any(name in text for name in names),
-                     "可見檔案提及獨立驗收檔名或複製其內容，請先分開", 2)
-    return private
+    return ({path: blobs[path] for path in team["acceptance_only"]},
+            {path: blobs[path] for path in worker_paths(team)})
 
 
-def mentions_private(files, text):
-    text = text.casefold()
-    for path, raw in files.items():
-        content = raw.decode("utf-8", "replace").casefold().strip()
-        if (Path(path).name.casefold() in text or (content and content in text)
-                or any(m[1] in text for m in re.finditer(r"""["']([^"'\r\n]{8,})["']""", content))
-                or any(len(line.strip()) >= 12 and line.strip() in text for line in content.splitlines())):
-            return True
-    return False
+def private_inputs(team, repo):
+    """Recheck the complete approved source before using the smaller Worker snapshot."""
+    return _approved_files(team, repo)[0] if team.get("acceptance_only") else {}
 
 
-def protect(team, repo, text, *, check_visible=False):
-    _require(not mentions_private(private_inputs(team, repo, check_visible=check_visible), text),
-             "給 Worker 的文字含獨立驗收檔名或內容，請移除後再試", 2)
+def _plain(raw):
+    text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+    return "\n".join(text.splitlines())
+
+
+def _private_names(private, visible):
+    """A base name that a visible file also has only identifies the hidden file by its full path."""
+    shared = {Path(p).name.casefold() for p in visible}
+    return [p if Path(p).name.casefold() in shared else Path(p).name for p in private]
+
+
+def _names(name, text):
+    # The name inside a longer one, such as check.py in precheck.py, is another file.
+    return re.search(rf"(?<![a-z0-9_])(?<![a-z0-9_]-){re.escape(name.casefold())}(?![a-z0-9_])",
+                     text.replace("\\", "/").casefold())
+
+
+def _passages(raw):
+    """Quoted literals can be ordinary words. Whole lines and longer contents are certain copies."""
+    content = _plain(raw).strip()
+    yield content, len(content) >= 12
+    for line in map(str.strip, content.splitlines()):
+        if len(line) >= 12:
+            yield line, True
+    for match in re.finditer(r"""["']([^"'\r\n]{8,})["']""", content):
+        yield match[1], False
+
+
+def _exposed(private, visible, known, text):
+    """Passages of text that nothing but an acceptance file contains, as {passage: certain}."""
+    text = _plain(text)
+    found = {name: True for name in _private_names(private, visible) if _names(name, text)}
+    folded, known = text.casefold(), "\n".join(map(_plain, [*visible, *visible.values(), *known])).casefold()
+    for raw in private.values():
+        for passage, certain in _passages(raw):
+            key = passage.casefold()
+            if key.strip() and key in folded and key not in known:
+                found[passage] = certain or found.get(passage, False)
+    return found
+
+
+def _quote(passages):
+    """Name up to three passages. A literal inside a listed line adds nothing."""
+    chosen = []
+    for passage in sorted(passages, key=len, reverse=True):
+        if len(chosen) < 3 and not any(passage in other for other in chosen):
+            chosen.append(passage)
+    lines = [" ".join(passage.split()) for passage in chosen]
+    return "、".join("「" + (line if len(line) <= 120 else line[:120] + "…") + "」" for line in lines)
+
+
+def _card_text(team):
+    """Text on the card that reaches the Workers in addition to the files."""
+    return [team["task"], *(t["test_id"] for w in team["workers"] for t in w.get("dev_tests", ()))]
+
+
+def check_private(team, repo):
+    """Report conflicts with the proposal, before the author can approve it."""
+    if not team.get("acceptance_only"):
+        return {}
+    private, visible = _approved_files(team, repo)
+    names = _private_names(private, visible)
+    contents = {data for data in private.values() if data.strip()}
+    for path, raw in visible.items():
+        name = next((name for name in names if _names(name, _plain(raw))), None)
+        _require(name is None, f"可見檔案 {path} 提及獨立驗收檔名「{name}」，請先分開", 2)
+        _require(raw not in contents, f"可見檔案 {path} 與獨立驗收檔內容相同，請先分開", 2)
+    found = _exposed(private, visible, (), "\n".join(_card_text(team)))
+    certain = [passage for passage, sure in found.items() if sure]
+    if certain:
+        raise LedgerError(2, f"任務原文或自測代號含只有獨立驗收檔才有的{_quote(certain)}，請移除後再出卡")
+    if found:
+        return {"warnings": [f"任務原文含獨立驗收檔引號內的文字{_quote(found)}。兩位 Worker 都會看到，"
+                             "請作者確認這是規格用詞，不是驗收答案。"]}
+    return {}
+
+
+def _accepted(rounds):
+    """What the Workers have already written and had accepted is no longer unique to the acceptance files."""
+    root, inputs = rounds
+    for pin in inputs:
+        folder = root / pin["run_id"] / "delivery" / pin["run_id"]
+        receipt = verify_delivery(SealedDelivery(pin["run_id"], folder, pin["receipt_sha256"]))
+        for change in receipt["changes"]:
+            if change["action"] != "delete":
+                yield dw._read(folder / "candidate", change["path"], change["after_bytes"], check_streams=True)
+
+
+def protect(team, repo, text, *, rounds):
+    """Check only what the controller or an imported reference adds. rounds is (runs_root, accepted inputs)."""
+    if not team.get("acceptance_only"):
+        return
+    private, visible = _approved_files(team, repo)
+    found = _exposed(private, visible, [*_card_text(team), team_posts.GUIDE, team_posts.AMBIGUITY_GUIDE,
+                                        *_accepted(rounds)], text)
+    if found:
+        raise LedgerError(2, f"給 Worker 的文字含只有獨立驗收檔才有的{_quote(found)}，請移除或改寫後再試")
 
 
 def _instructions(text):
@@ -265,7 +342,7 @@ def _team_card(card_id, repo, task_id, ttl, task, controller, shared, workers, b
         team_dev_tests.validate(worker, worker_paths(team), team["integration_acceptance_plan"])
     if acceptance_only:
         team["worker_baseline"] = collaboration._baseline(Path(repo).resolve(), worker_paths(team))
-        protect(team, Path(repo), team["task"], check_visible=True)
+        check_private(team, repo)
     members = [team["controller"] | {"participant": "controller"}, *workers]
     try:
         jobs = tuple(team_graph.Job(m["participant"], m["participant"], team_graph.digest(m),
@@ -339,6 +416,10 @@ def propose_team(ledger, *, controller, task_id, task, workers, integration_acce
              "主控只能修改負責的既有檔案，請將其餘任務檔案列為唯讀")
     _require(collaboration._baseline(controller.repo, paths) == receipt["source_manifest_sha256"],
              "共同基準已變更，請重新準備快照")
+    if imports and team.get("acceptance_only"):
+        entries = []
+        import_context.resolve(ledger.database, imports, entries=entries)
+        protect(team, controller.repo, import_context.plain(entries), rounds=(controller.runs_root, ()))
     enabled = any(w.get("dev_tests") for w in card["delivery_scope"]["joint_task"]["workers"])
     if enabled:
         if manager is None:
@@ -654,7 +735,8 @@ def _expected(db, parent, status, card_id, snapshot, workspace, request, *, disc
         else:
             section = _section(joint["discussion"], discussion_data)
             task = _round_task(team, worker, joint["round"], joint["inputs"], joint["instructions"], section, tests)
-            protect(team, parent["repo_root"], task.decode())
+            protect(team, parent["repo_root"], joint["instructions"],
+                    rounds=(snapshot.runs_root, status["integration_inputs"]))
             check_write_task(task, team["max_task_bytes"])
             task_sha = sha256(task).hexdigest()
         writes, plan, timeout = worker["write_scope"], [], worker["timeout_seconds"]
