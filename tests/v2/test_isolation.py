@@ -520,6 +520,22 @@ class IsolationTests(unittest.TestCase):
                 self.assertEqual(self.ready(), record["image_id"])
                 (self.folder / "image.json").unlink()
 
+    def test_partial_pending_identity_keeps_evidence_and_allows_check(self):
+        record, _, _ = self.setup_image()
+        for tag, image in ((record["tag"], "sha256:" + "8" * 64),
+                           ("mah-isolation:" + uuid4().hex, record["image_id"])):
+            isolation._remember(self.folder, tag=tag, image_id=image)
+            with redirect_stderr(StringIO()) as warning:
+                self.check()
+            self.assertIn("只有", warning.getvalue())
+            path = self.folder / ("retained-" + tag.split(":")[1] + ".json")
+            kept = json.loads(path.read_bytes())
+            self.assertEqual((kept["tag"], kept["image_id"]), (tag, image))
+            self.assertIn(kept["reason"], warning.getvalue())
+            self.check()
+            self.assertEqual(self.ready(), record["image_id"])
+        self.assertFalse(any(args[:2] == ["image", "rm"] for args in self.engine.calls))
+
     def test_missing_image_inspection_preserves_pending_identity(self):
         self.setup_image()
         image = "sha256:" + "8" * 64

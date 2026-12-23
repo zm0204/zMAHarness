@@ -121,8 +121,11 @@ Worker 只有 `Read` 與 `Edit` 工具，不能執行指令，只能在可拋棄
 - **Run 卡住時**：`mah cleanup` 不會碰未結束的 Run。若 Run 卡住（例如所有派工都以結束碼 13 被拒），執行 `mah resolve <run_id> --mark-failed --reason "<原因>"` 結束它，Run 會變成 `FAILED`，Grant 不退回；不要手動刪除未結束 Run 的收據檔，否則它無法正常收集。
 - **codex-exec 一律以結束碼 17 拒絕，訊息提到 system Codex configuration 或 Windows Codex policy**：`C:\ProgramData\OpenAI\Codex\config.toml`、`requirements.toml` 或登錄檔 `HKLM\SOFTWARE\Policies\OpenAI\Codex` 的 `RequirementsPath` 存在時，Codex 會套用這些系統層設定，`--ignore-user-config` 擋不住，可能改變模型供應商、模型目錄或工具，所以 zMAHarness 一律拒絕。若這些檔案是你自己建立的，移除或改名後重試；若由公司管理，請不要繞過，改用其他 Worker。
 - **隔離自測環境**：選用，需要正在執行的 Docker Desktop，使用 Linux 容器。`mah isolation setup` 唯讀查詢官方映像檔，查不到會顯示「無法確認」，加上 `--confirm-download` 才會下載官方 Python 映像檔（約 43 MB）並建立一份沒有多餘設定的本機映像檔，重複執行不會重複下載。`mah isolation check` 建立一個空容器，核對斷網、唯讀、權限與資源上限後移除，並說明能不能用、該怎麼辦。環境不能用時不會改成在主機上跑測試。目前只有 `mah team` 會用到，在 Worker 設定列出 `dev_tests` 才會執行。
-- **移除自測環境**　每個狀態資料夾另占約 172 MB。`mah isolation remove` 只列出紀錄，加上 `--confirm-remove` 才移除識別碼和唯一標籤都相符的本機映像檔。使用中會停下，官方映像檔保留。若中斷，請用同一設定重跑確認指令。需要時再執行 `mah isolation setup --confirm-download`。
+- **移除自測環境**　每個狀態資料夾另占約 172 MB。`mah isolation remove` 只列出紀錄，加上 `--confirm-remove` 才移除識別碼和唯一標籤都相符的本機映像檔。使用中會停下，官方映像檔保留。若中斷，請用同一設定重跑確認指令。需要時再執行 `mah isolation setup --confirm-download`。若待清映像檔只有標籤或識別碼與現用紀錄相符，`isolation check` 會保留映像檔、提示原因並存入 `retained-*.json`，可繼續使用。
 - **團隊卡**　共同唯讀列一次。每位 Worker 的「另可讀不可改」加上共同唯讀，就是該位的完整唯讀範圍。「負責修改」列出可讀寫的檔案。
+- **驗收專用檔案**　團隊出卡可重複加 `--acceptance-only-file tests/test_final.py`。既有檔案隨卡片凍結，主控、整合預跑與獨立驗收看得到，兩位 Worker 和隔離自測看不到。不可兼作共用、自測或修改檔案。請勿在可見檔案、任務、指示或討論中透露檔名與內容。指定後下一輪只帶自測代號與狀態。
+- **收件與整合**　團隊收件後，自測全過就先檢閱程式，仍可手動再派。未全過先查 `team status` 的結果與 `message`，由主控決定是否再派或整合。
+- **報告與稽核**　團隊報告按分工列出整合後各檔案的增刪行數。逐輪列出的風險和未解問題是 Worker 自述，已遮蔽並限制長度，不算驗收。團隊每輪用時到交付檢查完成。收件與狀態的自測 `duration_seconds` 從記錄容器到確認移除，移除未確認時算到結果入帳，未建立時省略。提醒只列每人最新收件。新報告費用最多六位小數。寫回後 `audit` 的來源為 `applied` 表示核對範圍與本次成果一致，`changed` 表示另有變動或無法核對。
 - **實作模型**　收件、`status`、`audit` 和新報告並列要求名稱與 Claude CLI 最終結果的 `modelUsage`。沒有回報就標明，多個則全列。名稱不同會提醒主控和作者，不影響驗收，也不推測別名。舊報告維持原文。
 - **移除 zMAHarness**：刪除 Python 使用者套件目錄中的 `zmaharness.pth`（位置可用 `python -m site --user-site` 查詢）、上述三處 `zmaharness` Skill 目錄，以及 `%LOCALAPPDATA%\zMAHarness`，最後刪除 clone 目錄。
 - **Worker 執行檔**：zMAHarness 只從 PATH 中的絕對路徑尋找 `claude`、`codex`、`agy`，不使用目前目錄或相對路徑下的同名檔案；解析結果位於目標專案、工作樹或 Bundle 目錄內時一律拒絕（結束碼 14）。

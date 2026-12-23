@@ -72,7 +72,11 @@ class DevelopmentCase(TeamCase):
         options = []
         if "--lease" in self.common:
             view = self.call("takeover")
-            self.assertEqual(view["next"], "review_controller_changes")
+            if view["workers"][ONE].get("dev_test_reminder"):
+                self.assertEqual(view["next"], "inspect")
+                self.assertIn("team status", view["next_step"])
+            else:
+                self.assertEqual(view["next"], "review_controller_changes")
             options = ["--confirm-controller-sha256", view["controller_review_sha256"]]
         self.assertEqual(self.call("integrate", *options)["gate"], "ready")
 
@@ -115,6 +119,7 @@ class DevelopmentTests(DevelopmentCase):
         self.start(plan)
         self.assertNotIn("測試檔由這位 Worker 修改", self.prepared["card_text"])
         result = self.round(1, ONE, {"one.txt": "first"})
+        self.assertGreaterEqual(result["dev_tests"][0].pop("duration_seconds"), 0)
         self.assertEqual(result["dev_tests"], [TEST | dict(status="passed", reason=None)])
         self.assertIn(TEST["path"], self.engines[0].files)
 

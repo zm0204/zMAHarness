@@ -96,7 +96,7 @@ def _verdict(result, *, legacy_report=False):
     return result["status"], result["reason"]
 
 
-def results(db, spec, pin, *, complete=False, output=False, legacy_report=False):
+def results(db, spec, pin, *, complete=False, output=False, legacy_report=False, timed=False):
     """Only the latest changed Run supplies feedback, including after no-op rounds."""
     if not pin or not spec.get("dev_tests"):
         return []
@@ -115,6 +115,14 @@ def results(db, spec, pin, *, complete=False, output=False, legacy_report=False)
         result = json.loads(row["result_json"])
         status, reason = _verdict(result, legacy_report=legacy_report)
         item = test | dict(status=status, reason=reason)
+        if timed and row["container_name"]:
+            from .joint_service import _elapsed
+            times = db.execute("""SELECT recorded_at, removed_at FROM team_dev_containers
+                                  WHERE container_name=? AND run_id=? AND test_id=? AND receipt_sha256=?""",
+                               (row["container_name"], pin["run_id"], test["test_id"], pin["receipt_sha256"])).fetchone()
+            # A later cleanup must not retroactively extend the test time.
+            end = times[1] if times and result.get("cleanup") == "removed" else row["recorded_at"]
+            item["duration_seconds"] = _elapsed(times[0], end) if times else None
         if output:
             item.update({k: v for k, v in result.items() if k.startswith("output_")})
         items.append(item)
@@ -128,7 +136,7 @@ def progress(db, team, state):
             continue
         worker = state["workers"][spec["participant"]]
         pin = worker["latest"]
-        tests = results(db, spec, pin)
+        tests = results(db, spec, pin, timed=True)
         worker["dev_tests"] = tests
         if state["stopped"]:
             continue
@@ -283,7 +291,7 @@ class _Session:
             cleanup_pending = result.get("cleanup") == "unconfirmed"
             self.finish(test.test_id, image, result)
         with self.checked() as (db, _):
-            return results(db, spec, self.pin, complete=True)
+            return results(db, spec, self.pin, complete=True, timed=True)
 
 
 def run(manager, parent, child, spec, pin, receipt):

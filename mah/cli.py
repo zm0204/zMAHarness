@@ -52,12 +52,14 @@ def _team_commands(groups):
     prepare.add_argument("--plan-file", type=Path, required=True, help="整合驗收計畫 JSON 陣列，每項含 test_id、argv，可附 cwd_relative")
     prepare.add_argument("--controller-file", action="append", required=True, help="主控負責修改的既有檔案，可重複")
     prepare.add_argument("--shared-file", action="append", default=[], help="共用唯讀檔案，可重複")
+    prepare.add_argument("--acceptance-only-file", action="append", default=[],
+                         help="只供主控與整合驗收讀取的既有檔案，Worker 看不到，不得兼作自測，可重複")
     prepare.add_argument("--workers-file", type=Path, required=True,
                          help="兩筆 Worker JSON，各含 participant、write_scope，可指定 depends、max_rounds、"
                               "adapter、model、effort、timeout_seconds。預設為離線替身，"
                               "claude-print 自己讀寫檔案，codex-exec 是提案式，修改由 mah 套用")
     prepare.add_argument("--ttl-minutes", type=int, default=120, help="授權有效分鐘數，預設 120")
-    action("status", "唯讀查看團隊卡、輪次與 CLI 回報模型")
+    action("status", "唯讀查看團隊卡、輪次、CLI 回報模型與自測建議")
     dispatch = action("dispatch", "派指定輪次，重跑時沿用原卡")
     dispatch.add_argument("--worker", required=True, choices=("worker-1", "worker-2"), help="本輪負責人")
     dispatch.add_argument("--round", type=int, required=True, help="這位 Worker 的輪次，從 1 開始")
@@ -66,7 +68,7 @@ def _team_commands(groups):
     instructions.add_argument("--instructions-file", type=Path, help="UTF-8 多行指示，重跑時須相同")
     dispatch.add_argument("--edits-file", type=Path, help="離線替身的修改 JSON，未改檔用 {}")
     dispatch.add_argument("--posts-file", type=Path, help="離線替身的 posts 欄位原文")
-    accept = action("accept-worker", "收件並核對範圍與封存，顯示 CLI 回報模型與差異提醒")
+    accept = action("accept-worker", "收件並核對範圍與封存，列出自測秒數，顯示 CLI 回報模型與差異提醒")
     accept.add_argument("--run-id", required=True, help="dispatch 回傳的 Run 代號")
     accept.add_argument("--close-reason", help="已查看不合格留言，記錄結案理由，不代為發布")
     post = action("post", "發布主控訊息或技術裁決")
@@ -85,7 +87,7 @@ def _team_commands(groups):
     for cmd in (integrate, handoff):
         cmd.add_argument("--confirm-controller-sha256", help="檢閱主控檔案差異後，提供 takeover 的確認雜湊")
     action("accept", "按原計畫獨立驗收整合候選，過期後重驗同一份候選")
-    report = action("report", "顯示完整團隊報告、每輪模型回報、雜湊與修補檔路徑")
+    report = action("report", "顯示團隊報告、增刪行數、每輪模型回報與自述、雜湊及修補檔路徑")
     report.add_argument("--self-tests-file", type=Path,
                         help="選填開發自測 JSON，按 controller、worker-1、worker-2 列出 [{test_id, status}]")
     for name, label in (("apply", "作者明確「採納並套用」後寫回"), ("reject", "記錄作者拒絕，不寫回")):
@@ -267,7 +269,7 @@ def parser():
     cleanup = groups.add_parser("cleanup", allow_abbrev=False, help="列出（預設）或刪除過期的 Run 目錄與 Disposable Worktree")
     cleanup.add_argument("--older-than-days", type=int, help="預設為 privacy.retain_run_dirs_days")
     cleanup.add_argument("--apply", action="store_true", help="實際刪除；未指定時只列出，不寫入任何東西")
-    audit = groups.add_parser("audit", help="唯讀查詢派工時間軸與證據完整性", description="核對派工證據與 Claude 實作模型回報")
+    audit = groups.add_parser("audit", help="唯讀查詢派工時間軸與證據完整性", description="核對派工證據、團隊寫回後的來源與 Claude 實作模型回報")
     audit.add_argument("run_id")
     audit.add_argument("--json", action="store_true", help="輸出結構化稽核資料")
     models = groups.add_parser("models", help="列出模型目錄與帳號偵測結果（唯讀）")
@@ -738,7 +740,8 @@ def team_command(manager, config, args):
         return service.prepare(manager, args.repo, **common, task=args.task_file.read_bytes(),
                                workers=_team_json(args.workers_file), import_refs=args.import_ref,
                                plan=_team_json(args.plan_file), controller_files=args.controller_file,
-                               shared=args.shared_file, ttl_minutes=args.ttl_minutes, config=config)
+                               shared=args.shared_file, acceptance_only=args.acceptance_only_file,
+                               ttl_minutes=args.ttl_minutes, config=config)
     if args.action == "status":
         return service.status(manager, **common)
     if args.action == "dispatch":

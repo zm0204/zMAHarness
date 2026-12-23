@@ -71,7 +71,8 @@ def verify_joint_apply_binding(binding, scope, snapshot, source, receipt, view, 
         review = verify_candidate(joint)
         writes = snapshot['write_scope']
         _require(joint['kind'] == 'integration' and writes == scope['write_scope']
-                 and snapshot['read_scope'] == scope['read_scope'] == joint['shared']
+                 and snapshot['read_scope'] == scope['read_scope']
+                 == sorted(joint['shared'] + review.get('acceptance_only', []))
                  and all(action == 'modify' for action in writes.values())
                  and review['candidate']['changes'].keys() <= writes.keys()
                  and review['base_modes_sha256'] == receipt['base_modes_sha256']

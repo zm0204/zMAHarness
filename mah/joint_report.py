@@ -231,7 +231,9 @@ def _team_participants(subject, summary):
              and re.fullmatch("[0-9a-f]{40}(?:[0-9a-f]{24})?", subject["source_head"]),
              "無效的團隊任務或共同基準")
     _fields(subject["workers"], *_WORKERS)
-    _fields(summary, "controller", "workers", "discussion")
+    _fields(summary, "controller", "workers", "discussion", optional=("line_counts", "duration_basis"))
+    if "duration_basis" in summary:
+        _require(summary["duration_basis"] == "launch_to_delivery", "團隊計時依據無效")
     _fields(summary["workers"], *_WORKERS)
     runs = {subject["controller_run_id"]}
     assigned = set()
@@ -250,7 +252,12 @@ def _team_participants(subject, summary):
             _require(_text(part["adapter"]) and type(rounds) is list and 1 <= len(rounds) <= 3, "無效的輪次紀錄")
             latest = None
             for number, row in enumerate(rounds, start=1):
-                _fields(row, "run_id", "round", "changed", *_METRICS, optional=("dev_tests", "worker_report", "model_info"))
+                _fields(row, "run_id", "round", "changed", *_METRICS, optional=("dev_tests", "worker_report", "model_info", "statement"))
+                if "statement" in row:
+                    statement = row["statement"]
+                    _fields(statement, "risk", "questions")
+                    _require((statement["risk"] == "" or _text(statement["risk"]))
+                             and _strings(statement["questions"]), "Worker 自述無效")
                 if "model_info" in row:
                     _check_model(row["model_info"])
                 if "worker_report" in row:
@@ -286,6 +293,15 @@ def _team_participants(subject, summary):
         for test in part["self_tests"]:
             _fields(test, "test_id", "status")
             _require(_text(test["test_id"]) and test["status"] in tuple(_RESULTS), "無效的開發自測")
+
+    if "line_counts" in summary:
+        counts = summary["line_counts"]
+        paths = set(subject["controller_changes"])
+        for selected in subject["workers"].values():
+            paths.update(selected["changes"])
+        _require(type(counts) is dict and counts.keys() == paths and all(
+            type(pair) is list and len(pair) == 2 and all(type(n) is int and n >= 0 for n in pair)
+            for pair in counts.values()), "團隊增刪行數無效")
 
 
 def _discussion_blockers(discussion):
@@ -495,8 +511,10 @@ def _check_acceptance(evidence, plan, subject, gate, when):
     return issues
 
 
-def _usage(row):
+def _usage(row, *, compact=False):
     def value(key, unit):
+        if compact and key == "cost_usd" and row[key] is not None:
+            return format(row[key], ".6f").rstrip("0").rstrip(".") + " " + unit
         return "未知" if row[key] is None else f"{row[key]} {unit}"
 
     return (f"時間 {value('duration_seconds', '秒')}　用量 {value('total_tokens', 'tokens')}　"
@@ -554,6 +572,7 @@ def _render_team(r):
     lines.extend(["", "【共同基準與整合結果】", "來源提交 " + s["source_head"],
                   "基準清單 " + s["base_manifest_sha256"], "候選收據 " + s["candidate_sha256"],
                   "整合修補檔 " + s["candidate_patch_sha256"]])
+    compact = "duration_basis" in summary
     workers = summary["workers"]
     isolated = any("dev_tests" in row for worker in workers.values() for row in worker["rounds"])
     source = "主控自述（不算驗收）" if isolated else "開發自測（不列入驗收）"
@@ -567,6 +586,9 @@ def _render_team(r):
         lines.extend(["", f"【{label}】", "負責檔案　" + "、".join(part["write_scope"])])
         for path, diff in sorted(changes.items()):
             edits = ["修改內容"] if diff["before_sha256"] != diff["after_sha256"] else []
+            if "line_counts" in summary:
+                added, deleted = summary["line_counts"][path]
+                edits = [f"+{added} / -{deleted} 行"]
             if diff["before_mode"] != diff["after_mode"]:
                 edits.append(f"檔案模式 {diff['before_mode']} → {diff['after_mode']}")
             lines.append(f"  • {path}　" + "、".join(edits))
@@ -574,18 +596,25 @@ def _render_team(r):
                       source + "　" + ("、".join(tests) or "無紀錄")])
         for row in part.get("rounds", ()):
             change = "有改檔" if row["changed"] else "未改檔（確認輪）"
-            lines.append(f"  第 {row['round']} 輪　{change}　{_usage(row)}")
+            lines.append(f"  第 {row['round']} 輪　{change}　{_usage(row, compact=compact)}")
             if "model_info" in row:
                 lines.append("    " + row["model_info"]["message"])
             if "worker_report" in row:
                 lines.append("    " + _render_report(row["worker_report"]))
+            if "statement" in row:
+                statement = row["statement"]
+                lines.append("    Worker 自述（不算驗收）")
+                if statement["risk"]:
+                    lines.append("    風險：" + statement["risk"])
+                lines.extend("    未解問題：" + q for q in statement["questions"])
             if row.get("dev_tests"):
                 lines.append("    mah 在隔離容器執行（不算驗收）")
                 for test in row["dev_tests"]:
                     note = "（測試檔由這位 Worker 修改）" if test["path"] in part["write_scope"] else ""
                     reason = "　" + test["reason"] if test["reason"] else ""
                     lines.append(f"    • {test['test_id']}　{test['path']}{note}　{_DEV_RESULTS[test['status']]}{reason}")
-    lines.extend(["", "每輪用時從啟動算到該輪結束，包含等待收件與檢查的時間。"])
+    lines.extend(["", "每輪用時從啟動到交付檢查完成，不含主控收件和自測。" if compact else
+                  "每輪用時從啟動算到該輪結束，包含等待收件與檢查的時間。"])
     if len({w["adapter"] for w in workers.values()}) == 1:
         lines.append("兩位 Worker 使用同一家服務，額度可能共用。")
     lines.extend(["", "【討論摘要】"])

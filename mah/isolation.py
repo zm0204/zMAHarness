@@ -251,6 +251,9 @@ def _remove_leftovers(folder, docker):
         # A crash between publication and forgetting must never remove the live ID.
         if not current or (tag != current["tag"] and image != current["image_id"]):
             _remove_image(folder, docker, tag, image)
+        elif tag != current["tag"] or image != current["image_id"]:
+            matched = "標籤" if tag == current["tag"] else "識別碼"
+            _retain(folder, tag, image, f"待清紀錄只有{matched}與現用映像檔相符")
     _forget(folder)
 
 
@@ -426,7 +429,8 @@ def add_commands(groups):
     clean = actions.add_parser("remove", allow_abbrev=False, help="列出或移除本狀態資料夾的本機映像檔",
                                description="預設只列出。保留官方映像檔，使用中或標籤不符時不移除。")
     clean.add_argument("--confirm-remove", action="store_true", help="確認移除這份本機映像檔")
-    actions.add_parser("check", help="建立一個空容器，核對全部隔離條件後移除")
+    actions.add_parser("check", help="建立一個空容器，核對全部隔離條件後移除",
+                       description="核對隔離條件。待清映像檔只有標籤或識別碼相符時會保留並提示。")
 
 
 def command(state, args, *, hint=str):

@@ -108,7 +108,7 @@ def _children(manager, parent, *, db=None):
             scope, card = _approved_scope(db, grant)
             delivery = card["delivery_scope"]
             joint = delivery["joint_task"]
-            _require(all(joint.get(k) == v for k, v in team_plan._origin_fields(parent).items()),
+            _require(all(joint.get(k) == v for k, v in team_plan._origin_fields(parent, joint["kind"]).items()),
                      "衍生授權與原始團隊卡不符，請檢查帳本")
             run = db.execute("SELECT * FROM runs WHERE grant_id=?", (grant["grant_id"],)).fetchone()
             if run:
@@ -187,7 +187,7 @@ def _prepare_workers(manager, repo, task, workers, config, existing):
 
 
 def prepare(manager, repo, *, task_id, controller_id, task, controller_files, shared, workers, plan,
-            ttl_minutes, config, lease=None, import_refs=None):
+            ttl_minutes, config, lease=None, import_refs=None, acceptance_only=()):
     with _writer(manager, task_id):
         ledger = manager.ledger
         _validate_controller(task_id, controller_id)
@@ -211,10 +211,11 @@ def prepare(manager, repo, *, task_id, controller_id, task, controller_files, sh
             requested = team_plan._team_card(card["card_id"], path_identity(repo), task_id, ttl_minutes,
                                              task, team["controller"] | dict(write_scope=controller_files),
                                              shared, specs, team["baseline"], plan, ledger.limits, limit,
-                                             legacy="parallel_rounds" not in team, imports=imports)
+                                             legacy="parallel_rounds" not in team, imports=imports,
+                                             acceptance_only=acceptance_only)
             _require(dump(requested) == dump(card), "同一任務的提案內容不同，請核對原卡或改用新任務代號")
         else:
-            paths = [*controller_files, *shared, *(p for w in specs for p in w["write_scope"])]
+            paths = [*controller_files, *shared, *acceptance_only, *(p for w in specs for p in w["write_scope"])]
             delivery_artifact.check_state_path(manager.database.parent, paths, team=task_id)
             _require(len(dw._paths(paths)) == len(paths), "團隊檔案範圍重複，請重新分配", 2)
             for spec in specs:
@@ -228,7 +229,7 @@ def prepare(manager, repo, *, task_id, controller_id, task, controller_files, sh
             team_plan.propose_team(ledger, controller=snapshot, task_id=task_id, task=task, workers=specs,
                                    integration_acceptance_plan=plan, shared=shared, ttl_minutes=ttl_minutes,
                                    card_id=_card_id(task_id, controller_id), max_task_bytes=limit,
-                                   manager=manager, imports=imports)
+                                   manager=manager, imports=imports, acceptance_only=acceptance_only)
             existing = _find(manager, task_id, controller_id)
         _discussion_init(ledger, task_id, existing["sha"], controller_id)
         proposal = _proposal(manager, existing)
@@ -249,8 +250,9 @@ def _proposal(manager, parent, *, integrated=False):
     if parent["card_status"] == "PROPOSED":
         from .acceptance_paths import check
         team = parent["team"]
-        result.update(check(team["integration_acceptance_plan"], set(team_plan._all_paths(team)) - set(team["shared"]),
-                            team["shared"]))
+        readonly = team_plan.read_only(team)
+        result.update(check(team["integration_acceptance_plan"], set(team_plan._all_paths(team)) - set(readonly),
+                            readonly))
     # A sealed integration or stopped team no longer needs the development copy.
     if not integrated:
         result["controller_workspace"] = str(_controller_snapshot(manager, card).workspace)
@@ -353,16 +355,15 @@ def _stopped(manager, db, parent, controller_id, state, rows):
 def _approved_status(proposal, state, runs, discussion):
     proposal.pop("card_text")
     proposal["show_card"] = "mah card show " + proposal["card_id"]
-    flagged = [run for run, posts in discussion["processed"].items() if posts.get("review_statement")]
+    processed = discussion["processed"]
+    latest = {row["participant"]: row for row in runs if row["kind"] == "round" and row["run_id"] in processed}
+    flagged = [row["run_id"] for row in latest.values() if processed[row["run_id"]].get("review_statement")]
     if state["stage"] == "stopped":
         return proposal | state | dict(runs=runs, discussion=discussion)
     if discussion["unprocessed"]:
         proposal["review_reminder"] = "請先收件並查看 Worker 自述的風險和未解問題。"
     if flagged:
         proposal["review_reminder"] = "繼續前請先看 Worker 自述的風險或未解問題，核對收件結果。" + "、".join(flagged)
-    # Every labelled round stays visible in runs. Only remind about each Worker's latest finished one.
-    latest = {row["participant"]: row for row in runs if row["kind"] == "round"
-              and row["state"] in ("COLLECTING", "DELIVERED", "SUCCEEDED", "FAILED")}
     labelled = [f"{row['participant']} 第 {row['round']} 輪，{row['worker_report']['label']}"
                 for row in latest.values() if "worker_report" in row]
     if labelled:
@@ -404,7 +405,7 @@ def _guidance(manager, parent, controller_id, state, runs, discussion, *, db, no
         if team_plan.parallel_rounds(parent["team"]):
             for spec in parent["team"]["workers"]:
                 worker = state["workers"][spec["participant"]]
-                if worker["can_dispatch"]:
+                if _recommend_round(worker):
                     message += "也可同時派工 " + _dispatch_step(flags, spec, worker)
         return dict(stage="developing", next="accept_worker",
                     next_step=f"mah team accept-worker{flags} --run-id {pending[0]}",
@@ -485,6 +486,11 @@ def _dispatch_step(flags, spec, worker):
     return f"mah team dispatch{flags} --worker {spec['participant']} --round {worker['used'] + 1}{edits}"
 
 
+def _recommend_round(worker):
+    return worker["can_dispatch"] and (not worker.get("dev_tests") or worker["stale"]
+                                       or worker.get("dev_test_reminder"))
+
+
 def _next(state, runs, discussion, team, flags, *, leased):
     def step(text, stage="developing", **extra):
         return dict(stage=stage, next_step=text, **extra)
@@ -533,7 +539,7 @@ def _next(state, runs, discussion, team, flags, *, leased):
         for spec in team["workers"]:
             role = spec["participant"]
             worker = state["workers"][role]
-            if worker["can_dispatch"]:
+            if _recommend_round(worker) and not worker.get("dev_test_reminder"):
                 return step(_dispatch_step(flags, spec, worker))
     if review:
         command = f"mah team accept-worker{flags} --run-id {review[0]} --close-reason <公開理由>"
@@ -547,8 +553,21 @@ def _next(state, runs, discussion, team, flags, *, leased):
         command = action + " --body-file <JSON檔>"
         message = f"{prompt}{command} 處理 {issue['ref']}"
         return step(command, message=message) if leased else step(message)
+    for spec in team["workers"]:
+        role = spec["participant"]
+        worker = state["workers"][role]
+        if worker.get("dev_test_reminder") and not worker["stale"]:
+            if worker["can_dispatch"]:
+                advice = "建議修正後再派 " + _dispatch_step(flags, spec, worker)
+            elif worker["reason"] == "exhausted":
+                advice = "輪數已用完，請主控決定是否整合。"
+            else:
+                continue
+            return step("mah team status" + flags, message=f"請先查看 {role} 的自測結果。{advice}")
     if state["can_integrate"]:
-        return step("mah team integrate" + flags)
+        note = {"message": "整合前請先檢閱程式，自測不算驗收。"} if any(
+            w.get("dev_tests") for w in state["workers"].values()) else {}
+        return step("mah team integrate" + flags, **note)
     for spec in team["workers"]:
         role = spec["participant"]
         worker = state["workers"][role]
@@ -770,7 +789,7 @@ def _round_card(manager, parent, spec, state, number, instructions):
     controller = _controller_snapshot(manager, parent["card"])
     writes = spec["write_scope"]
     snapshot = dw.prepare_snapshot(
-        controller.repo, role + "-" + uuid4().hex, sorted(set(team_plan._all_paths(team)) - set(writes)),
+        controller.repo, role + "-" + uuid4().hex, sorted(set(team_plan.worker_paths(team)) - set(writes)),
         [dict(path=p, action="modify") for p in writes], worktree_root=controller.worktree_root,
         runs_root=manager.root, overlays=_overlays(manager, state["inputs"]))
     _require(dw.check_snapshot(snapshot).get("overlay_sources", []) == state["inputs"],
@@ -786,6 +805,7 @@ def dispatch(manager, task_id, controller_id, *, worker, number, instructions, e
         parent = _parent(manager, task_id, controller_id, lease=lease, action="dispatch")
         if "imports" in parent["team"]:
             import_context.resolve(manager.database, parent["team"]["imports"])
+        team_plan.protect(parent["team"], parent["repo_root"], instructions)
         manager.ledger.clear_inactive_teams()
         state = _state(manager, parent)["workers"][worker]
         spec = next(w for w in parent["team"]["workers"] if w["participant"] == worker)
@@ -804,6 +824,9 @@ def dispatch(manager, task_id, controller_id, *, worker, number, instructions, e
         scope = card["delivery_scope"]
         snapshot = team_plan._binding(scope)
         if task is not None:
+            if parent["team"].get("acceptance_only"):
+                expanded = import_context.worker_task(manager.database, scope["joint_task"], task)
+                team_plan.protect(parent["team"], parent["repo_root"], expanded.decode())
             inputs = scope["joint_task"]["inputs"]
             _require(dw._hash(task) == card["task_sha256"] and snapshot.runs_root == manager.root
                      and inputs == state["inputs"] == dw.check_snapshot(snapshot).get("overlay_sources", []),
@@ -953,7 +976,7 @@ def accept_worker(manager, task_id, controller_id, *, run_id, close_reason=None,
         if no_change:
             prior = next((p for p in joint["inputs"] if p["participant"] == role), None)
             with _snapshot(manager.database) as db:
-                previous = team_dev_tests.results(db, spec, prior, complete=True)
+                previous = team_dev_tests.results(db, spec, prior, complete=True, timed=True)
             response.update(dev_tests=previous,
                             notice="本輪未改檔，沿用上次隔離自測結果（如有），不算驗收。")
             return response | progress(manager, task_id, controller_id)
@@ -1331,6 +1354,7 @@ def _publish(ledger, parent, controller_id, body, *, request_id, decision=False)
     if isinstance(body, dict) and body.get("kind") == "contract" and "approval_ref" not in body:
         body = body | dict(approval_ref=team_discussion.TASK_APPROVAL)
     _check_body(body, decision)
+    team_plan.protect(parent["team"], parent["repo_root"], "\n".join(map(str, body.values())))
     if decision:
         if not request_id or request_id != body.get("approval_ref"):
             raise LedgerError(2, "請指定與作者這次決定相符的識別碼")
@@ -1453,6 +1477,9 @@ def _record_posts(db, ledger, parent, run_id, manager, review_statement):
         batch = team_posts.Batch(issues=issues)
     else:
         batch = team_posts.read_posts(snapshot.discussion, worker, at, output, **joint["discussion"])
+    if batch.posts and team_plan.mentions_private(
+            team_plan.private_inputs(parent["team"], parent["repo_root"]), dump(batch.posts)):
+        batch = team_posts.Batch(issues=(team_posts.Notice(0, "acceptance_only"),))
     refs = []
     if batch.posts:
         receipt = store.post_worker(worker, run_id, batch.posts, expected=snapshot.head, db=db)
@@ -1497,6 +1524,7 @@ def _seal_integration(manager, parent, status, controller, archive):
         proofs.append(team_stage.WorkerConfirmation(joint["participant"], joint["round"], snapshot))
     return team_stage.seal_team_candidate(
         controller, _overlays(manager, status["integration_inputs"]), confirmations=proofs,
+        acceptance_only=team.get("acceptance_only", ()), worker_baseline=team.get("worker_baseline"),
         dependencies={w["participant"]: w["depends"] for w in team["workers"]},
         task_id=team["task_id"], task_sha256=digest(team["task"]), archive_root=archive,
     )
@@ -1509,6 +1537,8 @@ def _check_integration(sealed, team, inputs, confirmations):
                  receipt_sha256=item["receipt_sha256"]) for role, item in review["workers"].items()]
     if (review["task_id"] != team["task_id"] or review["task_sha256"] != digest(team["task"])
             or review["controller_source_sha256"] != team["baseline"]
+            or review.get("acceptance_only") != team.get("acceptance_only")
+            or review.get("worker_baseline") != team.get("worker_baseline")
             or review["controller_snapshot_sha256"] != team["controller"]["receipt_sha256"]
             or review["dependencies"] != {w["participant"]: w["depends"] for w in team["workers"]}
             or pins != inputs or review.get("confirmations", []) != confirmations):
@@ -1622,7 +1652,7 @@ def _integrate(manager, parent, status):
         sealed = _seal_integration(manager, parent, status, controller, root / "reviews" / uuid4().hex)
         review = _check_integration(sealed, team, inputs, confirmations)
     team_handoff.check_seal(parent, review)
-    writes = sorted(set(team_plan._all_paths(team)) - set(team["shared"]))
+    writes = sorted(set(team_plan._all_paths(team)) - set(team_plan.read_only(team)))
     edits = joint_service._changed(sealed.path / "candidate", sealed.path / "base", writes)
     changes = review["candidate"]["changes"]
     if ({p: digest(text) for p, text in edits.items()} != {p: c["after_sha256"] for p, c in changes.items()}
@@ -1637,7 +1667,7 @@ def _integrate(manager, parent, status):
                manager, parent)
     if not child:
         snapshot = dw.prepare_snapshot(
-            controller.repo, "integrated-" + uuid4().hex, team["shared"],
+            controller.repo, "integrated-" + uuid4().hex, team_plan.read_only(team),
             [{"path": p, "action": "modify"} for p in writes],
             worktree_root=root / "integration", runs_root=manager.root,
         )

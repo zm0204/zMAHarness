@@ -133,7 +133,7 @@ def _archived_confirmations(root, rows):
     return proofs
 
 
-def _worker(item, snapshot):
+def _worker(item, snapshot, expected_source):
     sealed = item.delivery
     delivery = review._worker(sealed)
     other = review._document(sealed.path, "snapshot.receipt.json")
@@ -143,7 +143,7 @@ def _worker(item, snapshot):
     dw._validate_overlay(other, origin, base)
     _require(other["run_id"] == sealed.run_id and other["repo_path"] == snapshot["repo_path"]
              and other["repo_identity"] == snapshot["repo_identity"]
-             and other["source_manifest_sha256"] == snapshot["source_manifest_sha256"]
+             and other["source_manifest_sha256"] == dw._digest(expected_source)
              and delivery["source_head"] == origin["source_head"]
              and delivery["snapshot_receipt_sha256"] == dw._digest(other)
              and delivery["source_manifest_sha256"] == dw._digest(origin)
@@ -220,12 +220,24 @@ def _describe(base, side, scope):
             "changes": review._changes(base, side, scope)}
 
 
-def _project(task_id, task_sha256, snapshot, source, base, controller, workers, dependencies, proofs):
+def _project(task_id, task_sha256, snapshot, source, base, controller, workers, dependencies, proofs,
+             acceptance_only=(), worker_baseline=None):
     """The same computation runs against live inputs and the detached archive."""
     review._task(task_id, task_sha256)
     dw._validate_overlay(snapshot, source, base[0])
     _require("overlay_sources" not in snapshot and snapshot["modes"] == base[1], "invalid controller base")
-    records = {role: _worker(item, snapshot) for role, item in workers.items()}
+    visible = source
+    if acceptance_only:
+        hidden = set(acceptance_only)
+        _require(len(hidden) == len(acceptance_only) and hidden <= set(snapshot["read_scope"]),
+                 "invalid independent acceptance scope")
+        # A hidden directory can contribute an extra .gitignore to the full source.
+        # Pin the smaller fingerprint too and require every visible record to match.
+        origin = review._document(workers[WORKERS[0]].delivery.path, "source.manifest.json")
+        visible = source | dict(files={p: v for p, v in source["files"].items() if p not in hidden},
+                                ignore_rules_sha256=origin["ignore_rules_sha256"])
+        _require(dw._digest(visible) == worker_baseline, "different approved Worker baseline")
+    records = {role: _worker(item, snapshot, visible) for role, item in workers.items()}
     scopes = {"controller": snapshot["write_scope"]}
     scope = dict(scopes["controller"])
     for role, (_, other, _, _) in records.items():
@@ -240,6 +252,8 @@ def _project(task_id, task_sha256, snapshot, source, base, controller, workers, 
         "controller_snapshot_sha256": dw._digest(snapshot), "controller_source_sha256": dw._digest(source),
         "controller": _describe(base, controller, scopes["controller"]), "workers": {},
     }
+    if acceptance_only:
+        receipt.update(acceptance_only=sorted(acceptance_only), worker_baseline=worker_baseline)
     sides = {"controller": controller}
     candidate = controller
     used_runs = {snapshot["run_id"], *(item.delivery.run_id for item in workers.values())}
@@ -247,7 +261,7 @@ def _project(task_id, task_sha256, snapshot, source, base, controller, workers, 
         used_runs.update(pin["run_id"] for pin in other.get("overlay_sources", []))
     for role, item in workers.items():
         if role in proofs:
-            row = _check_confirmation(role, proofs[role], workers, records, dependencies[role], source, used_runs)
+            row = _check_confirmation(role, proofs[role], workers, records, dependencies[role], visible, used_runs)
             receipt.setdefault("confirmations", []).append(row)
         _check_start(role, workers, records, dependencies, role in proofs)
         delivery, _, _, result = records[role]
@@ -293,7 +307,8 @@ def verify_team_candidate(sealed):
     base = review._tree(root / "base", limits, snapshot["modes"])
     controller = review._tree(root / "controller", limits, base[1])
     receipt, sides, _ = _project(saved["task_id"], saved["task_sha256"], snapshot, source, base, controller,
-                                 _participants(workers, snapshot["run_id"]), _dependencies(saved["dependencies"]), proofs)
+                                 _participants(workers, snapshot["run_id"]), _dependencies(saved["dependencies"]), proofs,
+                                 saved.get("acceptance_only", ()), saved.get("worker_baseline"))
     _require(review._tree(root / "candidate", limits, sides["candidate"][1]) == sides["candidate"],
              "candidate is not the disjoint union")
     for role in TREES:
@@ -377,7 +392,8 @@ def _copy_confirmations(pending, bindings, proofs):
 
 
 @da._receipt_errors
-def seal_team_candidate(controller, workers, *, dependencies, task_id, task_sha256, archive_root, confirmations=()):
+def seal_team_candidate(controller, workers, *, dependencies, task_id, task_sha256, archive_root, confirmations=(),
+                        acceptance_only=(), worker_baseline=None):
     """Seal once at archive_root/task_id, returning a SealedTeamCandidate.
 
     workers is a pair of delegate_workspace.OverlaySource objects. Pass e.g.
@@ -400,7 +416,7 @@ def seal_team_candidate(controller, workers, *, dependencies, task_id, task_sha2
     base = (manifest, snapshot["modes"])
     current = review._tree(controller.workspace, limits, base[1])
     receipt, sides, records = _project(task_id, task_sha256, snapshot, source, base, current,
-                                       participants, edges, proofs)
+                                       participants, edges, proofs, acceptance_only, worker_baseline)
     storage = _layout(controller, participants, records, archive_root, bindings)
 
     def check_inputs():
