@@ -94,11 +94,12 @@ def feedback(tests, budget=0):
                 label += "（已移除隱藏字元）"
             tail = item.get("output_tail") or item.get("reason")
             if tail or item.get("output_truncated"):
-                tails.append((len(lines), label, tail or "", item.get("output_truncated")))
+                tails.append((len(lines), label, tail or "", item.get("output_truncated"),
+                              item.get("output_summary_chars", 0)))
                 label += "（輸出截短）"
         lines.append(label)
     free = budget - len("\n".join(lines).encode())
-    for n, (i, label, tail, cut) in enumerate(tails):
+    for n, (i, label, tail, cut, summary) in enumerate(tails):
         share = free // (len(tails) - n)
         if not tail or share <= 0:
             continue
@@ -107,15 +108,21 @@ def feedback(tests, budget=0):
         if len(full.encode()) <= size + share:
             lines[i] = full
         else:
+            # Old receipts have no summary length. Preserve their exact suffix rule.
+            def excerpt(length):
+                if length <= summary:
+                    return tail[:length]
+                return tail[:summary] + tail[-(length - summary):]
+
             lo, hi = 0, len(tail)
             while lo < hi:
                 mid = (lo + hi + 1) // 2
-                if len(("　" + _output(tail[-mid:])).encode()) <= share:
+                if len(("　" + _output(excerpt(mid))).encode()) <= share:
                     lo = mid
                 else:
                     hi = mid - 1
             if lo:
-                lines[i] += "　" + _output(tail[-lo:])
+                lines[i] += "　" + _output(excerpt(lo))
         free -= len(lines[i].encode()) - size
     return "\n".join(lines)
 

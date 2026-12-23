@@ -517,6 +517,8 @@ def accept_worker(manager, storage, task_id):
         risks=payload.get("risks", payload.get("notes")), open_questions=result["open_questions"],
         boundary_attempts=capture.get("boundary_attempts"),
     )
+    from .import_echo import file_matches
+    accepted.update(file_matches(manager.database, _scope(manager, record.card_id)["joint_task"], sealed, receipt))
     return accepted
 
 

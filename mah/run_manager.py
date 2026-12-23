@@ -518,7 +518,8 @@ class RunManager:
             raise LedgerError(2, f"Invalid {adapter.write_label} model or effort")
         check_write_task(task, adapter.max_task_bytes)
         from .import_context import worker_task
-        expanded = worker_task(self.database, delivery_scope.get("joint_task", {}), task)
+        entries = []
+        expanded = worker_task(self.database, delivery_scope.get("joint_task", {}), task, entries=entries)
         if expanded != task:
             check_write_task(expanded, adapter.max_task_bytes)
         if failure is not None:
@@ -537,7 +538,8 @@ class RunManager:
         try:
             self.prepare(run_id, task)
             # Archive the original task and bind the expanded bytes in the prompt hash.
-            return adapter.dispatch_write(DeliveryService(self), run_id, expanded, executable, version, timeout_s)
+            return adapter.dispatch_write(DeliveryService(self), run_id, expanded, executable, version, timeout_s,
+                                          entries=entries)
         except (OSError, ValueError, KeyboardInterrupt):
             if not team_round and self.ledger.get_run(run_id)["state"] in ("RESERVED", "PREPARED"):
                 self.cancel(run_id)
@@ -697,6 +699,16 @@ class RunManager:
             grant = db.execute("SELECT * FROM grants WHERE grant_id=?", (run["grant_id"],)).fetchone()
             now = timestamp(self.ledger.clock())
             failure = self._write_failure(db, grant, now)
+            if not failure and grant["dispatch_scope_json"]:
+                # Same order as reservation: ledger writer, then review reader.
+                scope, _ = _approved_scope(db, grant)
+                joint = scope.get("delivery_scope", {}).get("joint_task", {})
+                if "imports" in joint and not joint.get("integrated"):
+                    from .import_context import resolve
+                    try:
+                        resolve(self.database, joint["imports"])
+                    except LedgerError:
+                        failure = LedgerError(10, "匯入來源無法核對，未放行 Worker。請作者重新匯入、核准並重新出卡")
             stage = "denied" if failure else "release_pending"
             record = dict(process=process, write_launch=launch | {"stage": stage})
             if failure:

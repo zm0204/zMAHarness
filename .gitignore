@@ -392,3 +392,8 @@
 !/tests/v2/test_joint_task_ids.py
 !/tests/v2/test_joint_summary.py
 !/tests/v2/test_joint_output.py
+
+!/tests/v2/test_output_imports.py
+!/tests/v2/test_import_echo.py
+!/mah/import_echo.py
+!/tests/v2/test_import_release.py

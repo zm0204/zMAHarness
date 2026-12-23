@@ -58,7 +58,8 @@ _PRIVATE = re.compile(
 )
 # Mask recognized tokens in place. For private keys, headers and assignments
 # the value can span arbitrary delimiters, so mask through the end of the field.
-_FIELD = r"""(?:api[ _-]?key|password|passwd|secret|token|authorization|cookie|密碼|金鑰|令牌)["']?\s*[:=]"""
+_FIELD_NAME = r"""(?:api[ _-]?key|password|passwd|secret|token|authorization|cookie|密碼|金鑰|令牌)["']?"""
+_FIELD = _FIELD_NAME + r"\s*[:=]"
 _OPTION = r"--(?:api-key|password|secret|token)"
 _EMPTY_FIELD = re.compile(rf"(?:{_FIELD}|{_OPTION})\s*\Z", re.I)
 _SENSITIVE = re.compile(

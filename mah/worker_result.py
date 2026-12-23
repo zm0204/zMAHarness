@@ -10,7 +10,7 @@ from hashlib import sha256
 from io import BytesIO
 import json
 import re
-from unicodedata import normalize
+from unicodedata import category, normalize
 
 from . import delegate_workspace as dw, isolated_output, shared_discussion as discussion
 from .context_bundle import SECRET_TEXT
@@ -96,6 +96,17 @@ def _mask(text, limit=_TEXT_LIMIT):
     return clean, cut
 
 
+def _secret_name(key):
+    # The assignment rule needs a separator and value. Inspect the full
+    # key before any clipping, including controls hidden inside a word.
+    raw = str(key)
+    if _sensitive(f"{raw}: value"):
+        return True
+    visible = isolated_output._Terminal().strip(normalize("NFKC", raw))
+    clean = "".join(c for c in discussion._INVISIBLE.sub("", visible) if category(c) not in ("Cc", "Cf", "Cs"))
+    return _sensitive(f"{clean}: value")
+
+
 def _name(value):
     text, cut = _mask(str(value), _NAME_LIMIT)
     return " ".join(text.split()) + ("…" if cut else "")
@@ -125,10 +136,10 @@ class _Keeper:
             self.truncated |= len(value) > _ITEM_LIMIT
             result = {}
             for key, item in list(value.items())[:_ITEM_LIMIT]:
+                hidden = _secret_name(key)
                 name = _name(key)
                 self.budget -= len(name)
-                # 'password': 'x' only matches the assignment rule while the name and value are together.
-                result[name] = _HIDDEN if _sensitive(f"{key}: value") else self.copy(item, depth + 1)
+                result[name] = _HIDDEN if hidden else self.copy(item, depth + 1)
             return result
         if isinstance(value, int) and not isinstance(value, bool) and abs(value) >= 10 ** 18:
             self.truncated = True
@@ -352,11 +363,20 @@ def total_usage(rows):
     known = {key: [row[key] for row in rows if row[key] != UNKNOWN] for key in ("total_tokens", "cost_usd")}
     total = dict(total_tokens=sum(known["total_tokens"]) if known["total_tokens"] else UNKNOWN,
                  cost_usd=round(sum(known["cost_usd"]), 6) if known["cost_usd"] else UNKNOWN)
-    unknown = len(rows) - len(known["cost_usd"])
-    text = f"{len(rows)} 次真實派工合計，" + usage_text(total)
-    if unknown and known["cost_usd"]:
-        text += f"，另有 {unknown} 次沒有回報費用"
-    return total | dict(runs=len(rows), unknown_cost_runs=unknown, message=text)
+    missing = {key: len(rows) - len(values) for key, values in known.items()}
+
+    def describe_column(key, label, unit):
+        if not known[key]:
+            return f"{label} {UNKNOWN}"
+        value = f"{total[key]} {unit}"
+        if missing[key]:
+            return f"{label}已知小計 {value}，另有 {missing[key]} 次未回報{label}"
+        return f"{label} {value}"
+
+    text = "，".join((f"{len(rows)} 次真實派工合計", describe_column("total_tokens", "用量", "tokens"),
+                     describe_column("cost_usd", "費用", "美元")))
+    return total | dict(runs=len(rows), unknown_token_runs=missing["total_tokens"],
+                        unknown_cost_runs=missing["cost_usd"], message=text)
 
 
 def failure(directory, run):

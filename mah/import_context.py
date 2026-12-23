@@ -66,7 +66,7 @@ def summary(imports):
     return "\n".join([_HEADER, *map(_source, imports["reviews"])])
 
 
-def _review(db, seed, key, sha, now):
+def _review(db, seed, key, sha, now, entries=None):
     if db.execute("SELECT 1 FROM consumed WHERE review_id=? AND seal=X''", (key,)).fetchone():
         raise ReviewError(_CLEANED)
     proposal, raw = _load(db, seed, key)
@@ -81,6 +81,8 @@ def _review(db, seed, key, sha, now):
     if now is not None and not utc_time(context["approved_at"]) <= now < utc_time(retention["expires_at"]):
         raise ReviewError("匯入紀錄已過期或時間不符，不能出卡")
     items = context["references"]
+    if entries is not None:
+        entries.append([item["text"] for item in items])
     # The offline CLI accepts exactly one source per review.
     provider, locator = items[0]["provider"], items[0]["locator_sha256"]
     if any((item["provider"], item["locator_sha256"]) != (provider, locator) for item in items):
@@ -91,11 +93,11 @@ def _review(db, seed, key, sha, now):
     return pin, "\n".join([_source(pin), *lines])
 
 
-def _resolve(database, keys, *, now=None, expected=None, link=None):
+def _resolve(database, keys, *, now=None, expected=None, link=None, entries=None):
     try:
         state = local_path(database.parent, kind="state")
         with _transaction(state, readonly=link is None) as (db, seed):
-            pairs = [_review(db, seed, key, sha, now) for key, sha in keys]
+            pairs = [_review(db, seed, key, sha, now, entries) for key, sha in keys]
             text = "\n".join([_HEADER, *(part for _, part in pairs)])
             imports = dict(reviews=[pin for pin, _ in pairs], sha256=digest(text), bytes=len(text.encode()))
             if expected is not None and dump(imports) != dump(expected):
@@ -122,11 +124,11 @@ def prepare(ledger, values):
     return _resolve(ledger.database, _keys(values), now=ledger.clock())[0]
 
 
-def resolve(database, imports, *, link=None, now=None):
+def resolve(database, imports, *, link=None, now=None, entries=None):
     if not valid_metadata(imports):
         raise LedgerError(10, "匯入參考資料格式錯誤")
     keys = [(p["review_id"], p["context_sha256"]) for p in imports["reviews"]]
-    return _resolve(database, keys, expected=imports, link=link, now=now)[1]
+    return _resolve(database, keys, expected=imports, link=link, now=now, entries=entries)[1]
 
 
 def display(database, joint, *, full=False):
@@ -170,11 +172,11 @@ def overhead(joint):
     return len(prefix.encode()) + joint["imports"]["bytes"]
 
 
-def worker_task(database, joint, task):
+def worker_task(database, joint, task, *, entries=None):
     """The immutable task.md and card pin the input without archiving review text twice."""
     if "imports" not in joint or joint.get("integrated"):
         return task
-    section = resolve(database, joint["imports"]).encode()
+    section = resolve(database, joint["imports"], entries=entries).encode()
     if joint["version"] == 1:
         return task + b"\n\n" + section
     # Only the trusted, fixed-width final delimiter is parsed. The protocol marker

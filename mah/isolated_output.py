@@ -14,6 +14,10 @@ LIMIT = 16 * 1024
 _KEY = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY|-----END [A-Z0-9 ]*PRIVATE KEY-----", re.I)
 
 
+_NAME_END = re.compile(discussion._FIELD_NAME + r"\s*\Z", re.I)
+_AUTH_END = re.compile(r"\b(?:bearer|basic)\s*\Z", re.I)
+
+
 class _Terminal:
     """Strip ECMA-48 sequences without buffering their parameters or payload."""
     state = ""
@@ -91,14 +95,70 @@ def _paths(staging, home):
     return lambda line: pattern.sub(lambda m: replacements.get(m[0].casefold(), "[PATH]"), line)
 
 
-def read_tail(stream, *, staging=None):
+class FailureSummary:
+    """Display only. Consume already masked lines before the byte tail evicts them."""
+    _unit = re.compile(r"(?:FAIL|ERROR): (.+ \(.+\).*)")
+    _pytest = re.compile(r"(?:FAILED|ERROR) (.+?::.+?) - (.+)")
+    _divider = re.compile(r"(?:={5,}|-{5,})")
+
+    def __init__(self):
+        self.rows = bytearray()
+        self.name = self.last = ""
+        self.cut = False
+
+    @staticmethod
+    def _short(text, limit):
+        raw = text.encode()
+        return raw if len(raw) <= limit else raw[:limit - 3].decode("utf-8", "ignore").encode() + b"..."
+
+    def _finish(self):
+        if self.name and self.last:
+            row = self._short(self.name, 112) + " — ".encode() + self._short(self.last, 144) + b"\n"
+            if len(self.rows) + len(row) <= LIMIT // 2:
+                self.rows.extend(row)
+            else:
+                self.cut = True
+        self.name = self.last = ""
+
+    def feed(self, line):
+        line = line.strip()
+        if self.cut or not line:
+            return
+        unit = self._unit.fullmatch(line)
+        if unit:
+            self._finish()
+            self.name = unit[1]
+        elif match := self._pytest.fullmatch(line):
+            self._finish()
+            self.name, self.last = match.groups()
+            self._finish()
+        elif self.name:
+            if self._divider.fullmatch(line) or re.match(r"Ran \d+ tests? in ", line):
+                if self.last:
+                    self._finish()
+            else:
+                self.last = line
+
+    def prepend(self, report):
+        self._finish()
+        if not self.rows:
+            return
+        prefix = "【自測失敗摘要】\n" + self.rows.decode() + "【輸出結尾】\n"
+        available = LIMIT - len(prefix.encode())
+        raw = report["output_tail"].encode()
+        report["output_tail"] = prefix + raw[-available:].decode("utf-8", "ignore")
+        report["output_summary_chars"] = len(prefix)
+        report["output_truncated"] |= self.cut or len(raw) > available
+
+
+def read_tail(stream, *, staging=None, failures=None):
     """Read bounded line fragments; retain masking state even past eviction."""
     decoder = getincrementaldecoder("utf-8")("surrogateescape")
     redact_paths = _paths(staging, Path.home()) if staging is not None else None
     tail = bytearray()
     terminal = _Terminal()
     previous = context = ""
-    pending = has_content = False
+    pending = after_name = has_content = False
     in_key = mask = redacted = sanitized = truncated = False
     complete = True
     size = 0
@@ -132,6 +192,12 @@ def read_tail(stream, *, staging=None):
             masked = redact_paths(line)
             redacted |= masked != line
             line, inspected = masked, redact_paths(inspected)
+        # A field name on the previous nonblank line can still acquire
+        # a separator. Carry only that fact, never the unbounded whitespace.
+        if after_name and inspected.strip():
+            if inspected.lstrip().startswith((":", "=")):
+                inspected = "token" + inspected
+            after_name = False
         mask |= in_key
         for form in (line,) if line == inspected else (line, inspected):
             for marker in _KEY.finditer(form):
@@ -146,11 +212,15 @@ def read_tail(stream, *, staging=None):
         terminal.ambiguous = False
         if has_content:
             mask |= pending
-            pending = bool(discussion._EMPTY_FIELD.search(inspected) or discussion._EMPTY_FIELD.search(line))
+            forms = (line, inspected)
+            after_name = any(_NAME_END.search(form) for form in forms)
+            pending = any(discussion._EMPTY_FIELD.search(form) or _AUTH_END.search(form) for form in forms)
             mask |= pending
         if mask:
             redacted = True
             line = "[REDACTED]"
+        if failures is not None:
+            failures.feed(line)
         tail.extend(line.encode())
         if newline:
             tail.append(10)
@@ -167,7 +237,7 @@ def read_tail(stream, *, staging=None):
 
 
 @contextmanager
-def capture_output(report, *, staging=None):
+def capture_output(report, *, staging=None, failures=None):
     """One OS pipe for both streams. subprocess.run only waits on the CLI.
 
     The timeout remains independent of pipe readiness, even under continuous
@@ -179,7 +249,7 @@ def capture_output(report, *, staging=None):
     def drain():
         try:
             with os.fdopen(read_fd, "rb") as stream:
-                result.update(read_tail(stream, staging=staging))
+                result.update(read_tail(stream, staging=staging, failures=failures))
         except OSError:
             pass  # No result: caller fails closed.
 

@@ -118,6 +118,13 @@ class RetainedOutputTests(unittest.TestCase):
         self.assertIn("key [REDACTED] end", kept["content"]["summary"])
         self.assertEqual(kept["unreadable_line"]["line"], 3)
 
+    def test_disguised_keys_hide_the_entire_value_before_name_truncation(self):
+        for key in ("pass\u200bword", "ｔｏｋｅｎ", "sec\x1b[32mret", "pass\rword",
+                    "x" * 5000 + "ｔｏ\u200bｋｅｎ", "password\x1b[m"):
+            raw = worker_result.retained("run-1", "result_fields_mismatch", [], source="structured_output",
+                                         content={key: [{"nested": "CANARY"}]})
+            self.assertEqual(list(json.loads(raw)["content"].values()), ["[REDACTED]"])
+
     def test_total_size_is_bounded_for_wide_and_deep_values(self):
         deep = value = []
         for _ in range(500):
@@ -242,6 +249,11 @@ class ManagedWriteTests(unittest.TestCase):
             self.assertEqual((info["requested"], info["observed"], info["mismatch"]), ("sonnet", ["different"], True))
             self.assertIn(info["message"], text)
         self.assertIn("提醒主控與作者", text)
+
+    def test_disguised_extra_field_keeps_refusal_code_without_its_value(self):
+        report = self.run_worker(changes={"pass\u200bword": {"nested": "CANARY"}, "ｔｏｋｅｎ": "CANARY"})
+        self.assertEqual(report["state_reason"], "result_fields_mismatch")
+        self.assertNotIn(b"CANARY", (self.f.directory / worker_result.OUTPUT_FILE).read_bytes())
 
     def test_completed_delivery_has_no_label(self):
         report = self.run_worker()
@@ -411,5 +423,6 @@ class UsageTests(unittest.TestCase):
         self.assertIsNone(worker_result.total_usage([]))
         total = worker_result.total_usage([known, known | dict(cost_usd=0.2), unknown])
         self.assertEqual((total["total_tokens"], total["cost_usd"], total["unknown_cost_runs"]), (10, 0.3, 1))
-        self.assertIn("另有 1 次沒有回報費用", total["message"])
+        self.assertIn("費用已知小計 0.3 美元，另有 1 次未回報費用", total["message"])
+        self.assertIn("用量已知小計 10 tokens，另有 1 次未回報用量", total["message"])
         self.assertEqual(worker_result.total_usage([unknown])["cost_usd"], "未知")
