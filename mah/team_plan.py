@@ -896,7 +896,11 @@ def launch_failure(db, grant, now):
     if not reason:
         _, card = require_origin(db, grant)
         if card["delivery_scope"]["joint_task"]["kind"] == "round":
-            private_inputs(parent["team"], parent["repo_root"])
+            try:
+                private_inputs(parent["team"], parent["repo_root"])
+            except LedgerError as exc:
+                # The waiting launcher has not received input. Record a denial before refunding.
+                return exc
         if not enough_time(parent["expires_at"], now, card["timeout_seconds"]):
             reason = "insufficient_time"
     if reason:
