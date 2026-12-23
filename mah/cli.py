@@ -154,7 +154,7 @@ def parser():
     joint_prepare.add_argument("--worker-timeout", type=int, metavar="SECONDS",
                                help=f"Worker 逾時秒數（1～{TEMPLATE_TIMEOUTS[DELEGATE_TEMPLATE]}，"
                                     "真實 Worker 預設 180，離線替身預設 60）")
-    for action, text in (("status", "目前狀態與下一步"), ("accept-worker", "主控驗收 Worker 的部分"),
+    for action, text in (("status", "目前狀態與下一步，結案後只列結果及稽核指令"), ("accept-worker", "主控驗收 Worker 的部分"),
                          ("integrate", "封存並由 mah 確定性整合，過安全閘門"),
                          ("accept", "依核准時凍結的計畫做獨立驗收，過期後可重驗"), ("recover", "寫回中斷時復原")):
         detail = text + ("，含 CLI 回報模型" if action in ("status", "accept-worker") else "")

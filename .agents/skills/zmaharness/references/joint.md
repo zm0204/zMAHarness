@@ -186,3 +186,4 @@ Worker 的說明、備註、風險、留言和失敗診斷若原樣回引完整�
 | `risks`、`objections`、`unknowns` | 分別列出未解風險、異議、未知事項。各填字串清單，確定沒有填 `[]`，情況未知填 `null` |
 
 用時、用量、費用由 mah 依據執行紀錄填入，摘要檔不必提供。若沿用既有摘要，最外層、雙方物件及選填的 `integration` 物件可含 `duration_seconds`、`cost_usd`（有限的非負數或 `null`）、`total_tokens`（非負整數或 `null`）。`worker.duration_basis` 若有提供，只可填 `launch_to_delivery`。出報告時仍以執行紀錄為準。
+寫回完成、拒絕或停止寫回後，`joint status` 只顯示結果與稽核指引。尚待復原的任務仍依 `recover_apply` 接續。
