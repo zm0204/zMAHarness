@@ -484,6 +484,21 @@ class TeamProposalTests(StandInCase):
         self.call("accept")
         return self.call("report")
 
+    def test_acceptance_only_file_is_neither_sent_nor_counted(self):
+        self.mixed()
+        name, secret = "oracle_final.py", "PRIVATE_CHECK_78345"
+        (self.repo / name).write_text(f"# {'x' * proposal.MAX_PROMPT_BYTES}\nprint({secret!r})\n", encoding="utf-8")
+        plan = [dict(test_id="oracle", argv=[sys.executable, "-I", "-B", name])]
+        self.prepare = lambda *_: self.call(
+            "prepare", "--repo", self.repo, "--task-file", self.task, "--controller-file", "main.txt", "--workers-file",
+            self.json_file(self.workers), "--plan-file", self.json_file(plan), "--acceptance-only-file", name)
+        self.start()
+        self.reply(ONE, edits=[edit("one.txt", ("base", "codex"))])
+        prompt = self.prompt(self.send(ONE)["run_id"])
+        self.assertIn("另有獨立驗收", prompt)
+        self.assertNotIn(name, prompt)
+        self.assertNotIn(secret, prompt)
+
     def test_claude_and_codex_run_at_the_same_time_and_are_adopted(self):
         self.mixed()
         self.reply(ONE, edits=[edit("one.txt", ("base", "codex"))], peer=TWO)
@@ -655,6 +670,28 @@ class ProposalImportTests(StandInCase, ImportContextCase):
         self.assertIn(card["reference_text"], self.prompt(run))
         self.assert_private()
         self.assertEqual(self.call("accept-worker", "--run-id", run)["changes"][0]["path"], "one.txt")
+
+    def test_quoted_reference_becomes_a_marker_and_changed_files_are_reported(self):
+        quote = "Sample history reference one"
+        ref = self.review(data="Goal: " + quote)
+        for worker in self.workers:
+            worker.update(adapter="codex-exec", model="gpt-5.6-luna", effort="low")
+        self.approve(self.propose(ref))
+        payload = dict(changed_files=[], commands_run=[], notes="see " + quote)
+        self.reply(ONE, edits=[edit("one.txt", ("base", quote))],
+                   result=dict(summary=quote, template_payload=payload))
+        run = self.call("dispatch", "--worker", ONE, "--round", 1)["run_id"]
+        received = self.call("accept-worker", "--run-id", run)
+        self.assertEqual(received["import_file_matches"], [dict(path="one.txt", reference="【匯入1#1】")])
+        self.assertEqual(self.evidence(run, "result.json")["summary"], "【匯入1#1】")
+        self.assertNotIn(quote, (self.root / "state/runs" / run / "result.json").read_text(encoding="utf-8"))
+        # A refused edit keeps the answer for the reader, without the imported text.
+        self.reply(TWO, edits=[edit("two.txt", (quote, "new"))])
+        failed = self.call("dispatch", "--worker", TWO, "--round", 1, code=30)
+        self.assertIn(proposal.REJECTED, failed["error"])
+        kept = (self.root / "state/runs" / self.launched(TWO)[0] / worker_result.OUTPUT_FILE).read_text(encoding="utf-8")
+        self.assertIn("【匯入1#1】", kept)
+        self.assertNotIn(quote, kept)
 
 
 if __name__ == "__main__":

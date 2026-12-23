@@ -331,7 +331,7 @@ class CodexExecAdapter(CliWorkerAdapter):
             self._bind_write(folder, run_id, model=model, effort=effort, executable=executable, version=version,
                              team_round=False)
 
-    def dispatch_write(self, service, run_id, task, executable, version, timeout_s):
+    def dispatch_write(self, service, run_id, task, executable, version, timeout_s, *, entries=()):
         run, scope, _, _ = service.context(run_id)
         with TemporaryDirectory(prefix="proposal-") as folder:
             # Checked again right before the launch claim, as a read-only launch does.
@@ -340,7 +340,8 @@ class CodexExecAdapter(CliWorkerAdapter):
                                      team_round=_team_kind({"delivery_scope": scope}) == "round")
             for name, content in bound.invocation_files(run_id=run_id, template=DELEGATE_TEMPLATE).items():
                 (bound.write_folder / name).write_bytes(content)
-            return super(CodexExecAdapter, bound).dispatch_write(service, run_id, task, executable, version, timeout_s)
+            return super(CodexExecAdapter, bound).dispatch_write(service, run_id, task, executable, version, timeout_s,
+                                                                  entries=entries)
 
     def build_write_argv(self, executable, *, run_id, model, effort, team_round=False):
         return self._write_plan(executable, run_id, model, effort, "", self.write_preflight["disabled_features"]).argv
@@ -563,6 +564,13 @@ class CodexProposalAudit:
         usage = self.usage if isinstance(self.usage, dict) else {}
         counts = [_count(usage.get(key)) for key in ("input_tokens", "output_tokens")]
         return {} if None in counts else dict(total_tokens=sum(counts))
+
+    def protect(self, excerpts):
+        """Imported excerpts in the retained answer. The edits have already been applied or refused."""
+        self._result = excerpts.copy(self._result)
+        if self.message:
+            raw = self.message.encode("utf-8", "surrogatepass")
+            self.message = excerpts.frame(raw).decode("utf-8", "replace")
 
     def diagnostic_output(self):
         """What the Worker returned, for the masked copy of a failed Run. Never a result."""

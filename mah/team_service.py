@@ -221,7 +221,7 @@ def prepare(manager, repo, *, task_id, controller_id, task, controller_files, sh
             for spec in specs:
                 if spec["profile"] == PROPOSAL_PROFILE:
                     # A round task may use the whole byte limit, so the first round always fits.
-                    check_prompt_size(repo, sorted(paths), spec["write_scope"], limit, who=spec["participant"])
+                    check_prompt_size(repo, sorted(set(paths) - set(acceptance_only)), spec["write_scope"], limit, who=spec["participant"])
             snapshot = dw.prepare_snapshot(
                 repo, "controller-" + uuid4().hex, sorted(set(paths) - set(controller_files)),
                 [dict(path=p, action="modify") for p in controller_files],

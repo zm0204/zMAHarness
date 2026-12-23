@@ -99,12 +99,7 @@ class Excerpts:
         for problem in problems:
             problem["field"] = self.text(problem["field"])
         audit.posts_raw = self.frame(audit.posts_raw)
-        for event in (audit.final, audit.late):
-            if event:
-                for key in ("structured_output", "result"):
-                    if key in event:
-                        event[key] = self.copy(event[key])
-        audit.last_attempt = self.copy(audit.last_attempt)
+        audit.protect(self)
         if audit.bad_line:
             n, error, raw = audit.bad_line
             text = self.frame(raw).decode("utf-8", "replace")

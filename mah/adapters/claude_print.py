@@ -567,6 +567,14 @@ class ClaudeWriteAudit:
             return None, subtype if isinstance(subtype, str) else "unknown"
         return self.final.get("structured_output"), None
 
+    def protect(self, excerpts):
+        """Imported excerpts in the retained events."""
+        for event in (self.final, self.late):
+            for key in ("structured_output", "result"):
+                if event and key in event:
+                    event[key] = excerpts.copy(event[key])
+        self.last_attempt = excerpts.copy(self.last_attempt)
+
     def diagnostic_output(self):
         """What the Worker returned, for the masked copy of a failed Run. Never a result."""
         final = (self.final or {}) | (self.late or {})
