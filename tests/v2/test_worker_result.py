@@ -365,7 +365,7 @@ class ManagedWriteTests(unittest.TestCase):
         seen = []
         original = f.adapter._run_write
 
-        def observe(plan, audited, folder):
+        def observe(plan, audited, folder, **kwargs):
             running = f.manager.mark_running
 
             def record(*args, **kwargs):
@@ -374,7 +374,7 @@ class ManagedWriteTests(unittest.TestCase):
                 return result
 
             with patch.object(f.manager, "mark_running", record):
-                return original(plan, audited, folder)
+                return original(plan, audited, folder, **kwargs)
 
         with patch.object(f.adapter, "_run_write", observe):
             report = f.dispatch()
