@@ -121,13 +121,19 @@ class FakeAdapter:
             folder = Path(temporary).resolve()
             request, output = folder / 'request.json', folder / 'result.json'
             request.write_bytes(dw.canonical(dict(workspace=str(snapshot.workspace), result=result)))
+            deadline = monotonic() + scope['timeout_seconds']
+            expiry = manager.team_write_expiry(run_id)
             try:
                 runner._invoke([sys.executable, '-I', '-B', str(worker), edit_plan], request, output,
-                               folder, monotonic() + scope['timeout_seconds'], observe_process=observe,
+                               folder, deadline, observe_process=observe,
+                               remaining=lambda: manager.write_remaining(deadline, monotonic, expiry),
                                working_directory=snapshot.workspace,
                                before_release=lambda: manager.mark_write_releasing(run_id, launcher))
                 exit_code = 0
             except validator.ProtocolError as exc:
+                if 'checker timed out' in str(exc):
+                    manager.timeout(run_id)
+                    return DeliveryService(manager).result(run_id)
                 if 'exited nonzero' not in str(exc):
                     raise
                 exit_code = 7

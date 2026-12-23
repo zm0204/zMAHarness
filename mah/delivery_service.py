@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from . import delegate_workspace as dw, delivery_artifact as artifact
 from .atomic_io import atomic_write
-from .db import connect, transaction
+from .db import connect, connect_read_only, transaction
 from .delivery_ledger import (CORE, FIELDS, ID, TEAM_ONLY, DeliveryLedger, _decision_grant, _events,
                               _payload, _require, joint_expiry, require_manual_discard, require_unused_ref)
 from .delivery_protocol import runner, validator
@@ -377,7 +377,7 @@ class DeliveryService:
             return False
         return status != 'gone'
 
-    def collect(self, run_id, *, replay_output=False, _locked=False):
+    def collect(self, run_id, *, replay_output=False, _locked=False, closeout=False):
         _require(not replay_output, '實作交付不接受 --replay-output')
         self.context(run_id)
         guard = nullcontext() if _locked else self.collect_lock(run_id)
@@ -406,6 +406,7 @@ class DeliveryService:
                 wrote_owner = True
             authorization = run | dict(card_sha256=card_hash, permission_profile_sha256=digest(scope['profile']),
                                        delivery_limits=scope['limits'])
+            verified_exit = False
             try:
                 raw = [dw._read(run_dir, name, 8 * artifact.MIB) for name in artifact.EVIDENCE_FILES[:-1]]
                 _require(all(isinstance(b, bytes) for b in raw), '缺少執行證據')
@@ -415,10 +416,25 @@ class DeliveryService:
                 joint = scope.get('joint_task')
                 team_round = (isinstance(joint, dict) and joint.get('version') == 2
                               and joint.get('kind') == 'round' and run['exit_code'] == 0)
+                if closeout:
+                    _require(team_round and self.manager._completion(run)[0] == "verified", "缺少完成證據")
+                    artifact._execution(run, snapshot, binding, artifact._authorization(authorization, snapshot))
+                    process = artifact._json(raw[4])
+                    with closing(connect_read_only(self.manager.database)) as db:
+                        detail = self.manager._last_event_detail(db, run, "RUNNING")
+                    launcher = detail.get("process") or {}
+                    launch = detail.get("write_launch") or {}
+                    _require(launch.get("stage") == "release_pending" and launcher.get("pid") == run["pid"]
+                             and process["containment"] == launch.get("containment")
+                             and process["owner_identity"] == dict(pid=run["pid"], creation_identity=launcher.get("identity")),
+                             "放行與程序身分不符")
+                    verified_exit = True
                 sealed = artifact.collect_candidate(authorization, snapshot, binding, allow_no_change=team_round)
             except (LedgerError, OSError, ValueError) as exc:
                 if wrote_owner:
                     owner_path.unlink(missing_ok=True)
+                if closeout and not verified_exit:
+                    raise LedgerError(30, "原 Run 退出證據不完整或與放行紀錄不符，保留待查，勿重派") from exc
                 with transaction(self.manager.database) as db:
                     current = self.manager._run(db, run_id)
                     if current['state'] == 'COLLECTING':
@@ -795,7 +811,9 @@ class DeliveryService:
             state = run['state']
             _require(state != 'FAILED', 'Run 已結案')
             delivery = db.execute('SELECT delivery_id FROM deliveries WHERE run_id=?', (run_id,)).fetchone()
-            if state in {'SUBMISSION_UNKNOWN', 'LAUNCHING', 'LAUNCHED', 'RUNNING', 'TIMED_OUT'}:
+            if self.manager.refund_denied_write(db, run):
+                pass  # The committed denial, not a manual failure, determines the debit.
+            elif state in {'SUBMISSION_UNKNOWN', 'LAUNCHING', 'LAUNCHED', 'RUNNING', 'TIMED_OUT'}:
                 folder = self.manager._directory(run_id)
                 _require(delivery is None and not lexists(folder / 'delivery' / run_id)
                          and not lexists(folder / '.pending' / ('delivery-' + run_id) / 'SEALED'),

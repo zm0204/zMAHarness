@@ -496,6 +496,10 @@ class GrantLedger:
         joint = data.get("delivery_scope", {}).get("joint_task")
         if isinstance(joint, dict) and joint.get("task_id") and (
                 _team_kind(data) == "team" or (joint.get("version") == 1 and not joint.get("integrated"))):
+            if joint.get("version") == 1 and joint.get("integration_acceptance_plan"):
+                from .acceptance_paths import check
+                check(joint["integration_acceptance_plan"],
+                      [*joint["controller"]["write_scope"], *joint["worker"]["write_scope"]], joint["shared"])
             if joint["task_id"] != task_key:
                 raise LedgerError(2, "任務代號與卡片不符")
             for row in db.execute("SELECT content_json FROM cards WHERE task_key=? COLLATE NOCASE", (task_key,)):
@@ -789,16 +793,20 @@ class GrantLedger:
         )
         delegate_launch_failure = (run["template"] == DELEGATE_TEMPLATE and state == "FAILED"
                                    and expected in {"LAUNCHING", "LAUNCHED", "RUNNING"})
-        refused_write = (run["template"] == DELEGATE_TEMPLATE and expected == "RUNNING"
+        refused_write = (run["template"] == DELEGATE_TEMPLATE and expected in ("RUNNING", "SUBMISSION_UNKNOWN")
                          and state == "CANCELLED" and reason == "write_release_denied"
                          and (evidence or {}).get("tree_empty") is True
                          and evidence.get("write_launch", {}).get("stage") == "denied"
                          and evidence.get("process", {}).get("pid") == run["pid"])
         if refused_write:
-            last = db.execute("SELECT to_state,detail_json FROM run_events WHERE run_id=? ORDER BY id DESC LIMIT 1",
-                              (run["run_id"],)).fetchone()
-            refused_write = (last and last[0] == "RUNNING"
-                             and json.loads(last[1] or "{}") | {"tree_empty": True} == evidence)
+            launches = db.execute("""SELECT detail_json FROM run_events WHERE run_id=? AND to_state='RUNNING'
+                                     ORDER BY id""", (run["run_id"],)).fetchall()
+            launch = evidence["write_launch"]
+            waiting = dict(process=evidence["process"], conversation_id=None, write_launch=launch | {"stage": "waiting"})
+            refused_write = (len(launches) == 2 and launch.get("containment") in ("windows-job", "linux-subreaper")
+                             and bool(evidence.get("refusal"))
+                             and json.loads(launches[0][0]) == {"reason": None, "refund": False} | waiting
+                             and json.loads(launches[1][0]) | {"tree_empty": True} == evidence)
         if state not in TRANSITIONS.get(expected, ()) and not (
                 replaying_output or delegate_launch_failure or refused_write):
             raise LedgerError(20, "Invalid run transition")

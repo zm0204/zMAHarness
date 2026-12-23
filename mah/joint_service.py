@@ -115,7 +115,9 @@ def prepare(manager, storage, repo, *, task_id, task, controller_files, worker_f
     """Reserve the pair, then create (but never approve) the joint card."""
     controller_files, worker_files, shared = list(controller_files), list(worker_files), list(shared)
     check_state_path(manager.database.parent, [*controller_files, *worker_files, *shared], joint=task_id)
+    from .acceptance_paths import check
     plan = normalize_plan(acceptance_plan)
+    warnings = check(plan, controller_files + worker_files, shared)
     if timeout_seconds is None:
         timeout_seconds = 180 if worker_adapter == "claude-print" else 60
     limit = TEMPLATE_TIMEOUTS[DELEGATE_TEMPLATE]
@@ -147,7 +149,7 @@ def prepare(manager, storage, repo, *, task_id, task, controller_files, worker_f
     )
     state = {"version": 1, "task_id": task_id, "card_id": proposal.card_id, "card_sha256": proposal.card_sha256}
     _save(storage, task_id, state)
-    return state | {"controller_workspace": str(pair.controller.workspace),
+    return state | warnings | {"controller_workspace": str(pair.controller.workspace),
                     "card_text": card_text(manager, proposal.card_id)}
 
 

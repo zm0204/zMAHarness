@@ -234,7 +234,12 @@ def _proposal(manager, parent, *, integrated=False):
         next_step = "請改用新任務代號重新提案"
     result = dict(task_id=card["task_key"], card_id=card["card_id"], card_sha256=parent["sha"],
                   card_status=parent["card_status"], card_text=delegate_card_text(card), next_step=next_step)
-    # A sealed integration no longer depends on a disposable development copy.
+    if parent["card_status"] == "PROPOSED":
+        from .acceptance_paths import check
+        team = parent["team"]
+        result.update(check(team["integration_acceptance_plan"], set(team_plan._all_paths(team)) - set(team["shared"]),
+                            team["shared"]))
+    # A sealed integration or stopped team no longer needs the development copy.
     if not integrated:
         result["controller_workspace"] = str(_controller_snapshot(manager, card).workspace)
     return result
@@ -283,17 +288,47 @@ def _status(manager, db, parent, controller_id, now):
         worker = state["workers"][spec["participant"]]
         worker["depends"] = spec["depends"]
         worker["message"] = team_plan.REASONS.get(worker["reason"])
-    state.update(_guidance(manager, parent, controller_id, state, runs, discussion, db=db, now=now))
+    if state["stopped"] and not state["integration_run_id"]:
+        state.update(_stopped(manager, db, parent, controller_id, state, runs))
+    else:
+        state.update(_guidance(manager, parent, controller_id, state, runs, discussion, db=db, now=now))
     if discussion["open_disputes"]:
         state.setdefault("blockers", [m["ref"] for m in discussion["open_disputes"]])
     integrated = any(r["run_id"] == state["integration_run_id"] and r["gate"] for r in runs)
-    return _approved_status(_proposal(manager, parent, integrated=integrated), state, runs, discussion)
+    return _approved_status(_proposal(manager, parent, integrated=integrated or state["stopped"]), state, runs, discussion)
+
+
+def _released(manager, db, run):
+    process = manager._last_event_detail(db, run, "RUNNING").get("process")
+    return (isinstance(process, dict) and process.get("pid") == run["pid"]
+            and manager._write_launch_detail(db, run, process).get("stage") == "release_pending")
+
+
+def _stopped(manager, db, parent, controller_id, state, rows):
+    flags = _flags(state["task_id"], controller_id, parent["head"])
+    pending = []
+    for row in sorted(rows, key=lambda r: r["state"] != "COLLECTING"):
+        if row["kind"] != "round" or row["state"] not in ("RUNNING", "COLLECTING", "SUBMISSION_UNKNOWN"):
+            continue
+        rid = row["run_id"]
+        run = manager._run(db, rid)
+        if not _released(manager, db, run):
+            continue
+        pending.append(dict(run_id=rid, next_step=f"mah team accept-worker{flags} --run-id {rid}"))
+    team_dev_tests.progress(db, parent["team"], state)
+    why = team_plan.REASONS[state["stop_reason"]]
+    if not pending:
+        return dict(stage="stopped", next="inspect", next_step=why, message=why)
+    return dict(stage="stopped", next="accept_worker", next_step=pending[0]["next_step"], closeout=pending,
+                message=why + "。請等原 Run 結束再收尾，證據不足時保留待查，成果不會被整合。")
 
 
 def _approved_status(proposal, state, runs, discussion):
     proposal.pop("card_text")
     proposal["show_card"] = "mah card show " + proposal["card_id"]
     flagged = [run for run, posts in discussion["processed"].items() if posts.get("review_statement")]
+    if state["stage"] == "stopped":
+        return proposal | state | dict(runs=runs, discussion=discussion)
     if discussion["unprocessed"]:
         proposal["review_reminder"] = "請先收件並查看 Worker 自述的風險和未解問題。"
     if flagged:
@@ -586,19 +621,22 @@ def _run_fake(manager, child, task, edits, *, posts=None):
         scenario="success", summary="Offline team " + joint["kind"], posts_raw=posts)
 
 
-def _collect(manager, run_id):
+def _collect(manager, run_id, *, closeout=False):
     service = DeliveryService(manager)
     result = service.result(run_id)
-    if result["state"] == "RUNNING":
+    if result["state"] == "RUNNING" or (closeout and result["state"] == "SUBMISSION_UNKNOWN"):
         # A previous dispatch may have died after publishing DONE but before recording exit.
         with transaction(manager.database) as db:
             current = manager._run(db, run_id)
-            if current["state"] == "RUNNING":
+            if current["state"] == result["state"]:
                 manager._delegate_takeover_closeout(db, current)
         result = service.result(run_id)
+    if closeout:
+        _require(result["state"] in ("COLLECTING", "DELIVERED") or result["state_reason"] == "no_change",
+                 "原 Run 尚未結束或缺少完整退出證據，保留待查，勿重派")
     _require(result["state"] not in ("LAUNCHING", "RUNNING"), "等待原 Run，勿重派")
     if result["state"] == "COLLECTING" and not result["delivery"]:
-        result = service.collect(run_id)
+        result = service.collect(run_id, closeout=True) if closeout else service.collect(run_id)
     if result["delivery"] and result["gate"] == "pending":
         service.check(result["delivery"]["delivery_id"], resume=True)
         result = service.result(run_id)
@@ -697,6 +735,11 @@ def dispatch(manager, task_id, controller_id, *, worker, number, instructions, e
                                 workspace=snapshot.workspace, worktree_root=manager.database.parent / "team",
                                 timeout_s=spec["timeout_seconds"])
         lock.resume()
+        stopped = team_plan.team_status(manager.ledger, parent["grant_id"])["stopped"]
+        run = manager.ledger.get_run(snapshot.run_id)
+        if stopped and run["state"] in ("COLLECTING", "DELIVERED"):
+            result = _collect(manager, snapshot.run_id, closeout=True)
+            return _archive_result(manager, task_id, controller_id, result) | dict(worker=worker, round=number)
         result = _collect(manager, snapshot.run_id)
         _check_worker(manager, result)
         return dict(run_id=snapshot.run_id, state=result["state"], reason=result["state_reason"],
@@ -761,14 +804,35 @@ def _round_evidence(manager, result, sealed, receipt):
     return delivery_artifact._json(raw), delivery_artifact._json(capture)
 
 
+def _archive_result(manager, task_id, controller_id, result):
+    no_change = result["state"] == "FAILED" and result["state_reason"] == "no_change"
+    _require(no_change or (result["delivery"] and result["gate"] != "pending"), "封存或閘門尚未完成，保留待查")
+    notice = "已收尾，本輪未改檔" if no_change else "已封存"
+    return dict(run_id=result["run_id"], state=result["state"], gate=result["gate"], archived=not no_change,
+                no_change=no_change, notice=notice + "，團隊已停下，這份成果不會被整合") | progress(
+                    manager, task_id, controller_id)
+
+
 def accept_worker(manager, task_id, controller_id, *, run_id, close_reason=None, lease=None):
     with _writer(manager, task_id):
         parent = _parent(manager, task_id, controller_id, lease=lease, action="accept-worker")
-        _state(manager, parent)
         child = next((c for c in _children(manager, parent) if c["run"] and c["run"]["run_id"] == run_id
                       and c["card"]["delivery_scope"]["joint_task"]["kind"] == "round"), None)
         _require(child, "請從 mah team status 選擇本任務的 Worker Run")
+        state = team_plan.team_status(manager.ledger, parent["grant_id"])
+        if state["stopped"]:
+            _require(not state["integration_run_id"] and close_reason is None, "團隊已停下，只能封存未收尾的輪次")
+            with _snapshot(manager.database) as db:
+                _check_controller(db, task_id, controller_id, parent)
+                run = manager._run(db, run_id)
+                _require(_released(manager, db, run), "找不到放行證據，保留待查，勿重派")
+                if run["state_reason"] == "no_change":
+                    _require(run_id not in state["failed_runs"], "缺少未改檔輪次的結束證據，保留待查")
+            result = _collect(manager, run_id, closeout=True)
+            return _archive_result(manager, task_id, controller_id, result)
         result = _collect(manager, run_id)
+        if team_plan.team_status(manager.ledger, parent["grant_id"])["stopped"]:
+            return _archive_result(manager, task_id, controller_id, result)
         no_change, details, statement, receipt = _check_worker(manager, result, statement=True)
         if close_reason is not None:
             posts = _close_review(manager.ledger, parent, controller_id, run_id, close_reason)
@@ -1244,7 +1308,16 @@ def _process_posts(ledger, parent, run_id, manager, review_statement):
                 raise
 
 
+def _require_active_round(db, ledger, parent):
+    # Peer exit and grant closure do not take the controller's writer lock.
+    current = team_plan._parent(db, parent["grant_id"])
+    reason = team_plan._project(db, current, timestamp(ledger.clock()))["stop_reason"]
+    if reason:
+        raise LedgerError(12 if reason in ("expired", "closed") else 10, team_plan.REASONS[reason])
+
+
 def _record_posts(db, ledger, parent, run_id, manager, review_statement):
+    _require_active_round(db, ledger, parent)
     task = parent["team"]["task_id"]
     saved = _saved_posts(db, task, run_id)
     if saved is not None:
@@ -1287,6 +1360,7 @@ def _close_review(ledger, parent, controller_id, run_id, reason):
         raise LedgerError(2, "請附上可公開的結案理由")
     with transaction(ledger.database) as db:
         _check_controller(db, task, controller_id, parent)
+        _require_active_round(db, ledger, parent)
         saved = _saved_posts(db, task, run_id)
         if saved and saved.get("reason") == reason:
             return saved
