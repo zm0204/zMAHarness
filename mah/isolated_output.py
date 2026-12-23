@@ -14,6 +14,10 @@ LIMIT = 16 * 1024
 _KEY = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY|-----END [A-Z0-9 ]*PRIVATE KEY-----", re.I)
 
 
+_NAME_END = re.compile(discussion._FIELD_NAME + r"\s*\Z", re.I)
+_AUTH_END = re.compile(r"\b(?:bearer|basic)\s*\Z", re.I)
+
+
 class _Terminal:
     """Strip ECMA-48 sequences without buffering their parameters or payload."""
     state = ""
@@ -98,7 +102,7 @@ def read_tail(stream, *, staging=None):
     tail = bytearray()
     terminal = _Terminal()
     previous = context = ""
-    pending = has_content = False
+    pending = after_name = has_content = False
     in_key = mask = redacted = sanitized = truncated = False
     complete = True
     size = 0
@@ -132,6 +136,12 @@ def read_tail(stream, *, staging=None):
             masked = redact_paths(line)
             redacted |= masked != line
             line, inspected = masked, redact_paths(inspected)
+        # A field name on the previous nonblank line can still acquire
+        # a separator. Carry only that fact, never the unbounded whitespace.
+        if after_name and inspected.strip():
+            if inspected.lstrip().startswith((":", "=")):
+                inspected = "token" + inspected
+            after_name = False
         mask |= in_key
         for form in (line,) if line == inspected else (line, inspected):
             for marker in _KEY.finditer(form):
@@ -146,7 +156,9 @@ def read_tail(stream, *, staging=None):
         terminal.ambiguous = False
         if has_content:
             mask |= pending
-            pending = bool(discussion._EMPTY_FIELD.search(inspected) or discussion._EMPTY_FIELD.search(line))
+            forms = (line, inspected)
+            after_name = any(_NAME_END.search(form) for form in forms)
+            pending = any(discussion._EMPTY_FIELD.search(form) or _AUTH_END.search(form) for form in forms)
             mask |= pending
         if mask:
             redacted = True
