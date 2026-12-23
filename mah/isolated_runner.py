@@ -25,7 +25,7 @@ from uuid import uuid4
 
 from . import delegate_workspace as dw
 from .delivery_protocol.validator import decode_json
-from .isolated_output import capture_output
+from .isolated_output import FailureSummary, capture_output
 from .isolated_staging import staging
 
 
@@ -352,11 +352,14 @@ class _Docker:
             report["evidence"]["test_argv_sha256"] = _digest(args)
             _require(permit is None or permit(), "test_denied")
             report["status"] = "unknown"
-            with capture_output(report, staging=self.root) as output:
+            failures = FailureSummary()
+            with capture_output(report, staging=self.root, failures=failures) as output:
                 code = self.call(args, output=output)
             _require(report["output_tail"] is not None, "output_capture_failed")
             _require(code in _OUTCOMES, "test_execution_unknown")
             status, reason = _OUTCOMES[code]
+            if status == "failed":
+                failures.prepend(report)
             report.update(status=status, reason=reason, exit_code=code, platform="linux", driver_version=2)
         finally:
             # A lost create response can leave a container behind. Never interpolate

@@ -433,6 +433,53 @@ class IsolatedRunnerTests(unittest.TestCase):
         self.assertEqual(result["output_tail"], "running unit\nAssertionError: 3 != 4\n")
         self.assertFalse(result["output_truncated"] or result["output_sanitized"] or result["output_redacted"])
 
+    def test_failure_summary_precedes_tail_and_survives_feedback_budget(self):
+        from mah.team_posts import feedback
+
+        lines = []
+        for n in range(30):
+            lines.extend(["=" * 70, f"FAIL: test_case_{n} (demo.Case.test_case_{n})", "-" * 70,
+                          "Traceback (most recent call last):", "x" * 6900, f"AssertionError: value {n}", ""])
+        lines.extend(["-" * 70, "Ran 30 tests in 0.2s", "", "FAILED (failures=30)", "last line"])
+        self.engine.stdout = "\n".join(lines).encode()
+        self.engine.faults["test"] = 10
+        result = self.runner().run("unit")
+        text = result["output_tail"]
+        self.assertTrue(text.startswith("【自測失敗摘要】"))
+        self.assertLessEqual(len(text.encode()), isolated_output.LIMIT)
+        self.assertTrue(text.endswith("last line"))
+        summary = text.split("【輸出結尾】")[0]
+        for n in range(30):
+            self.assertIn(f"test_case_{n} ", summary)
+            self.assertIn(f"AssertionError: value {n}", summary)
+        prompt = feedback([dict(result, test_id="unit")], 1200)
+        self.assertIn("test_case_0 ", prompt)
+        self.assertLessEqual(len(prompt.encode()), 1200)
+
+    def test_unittest_error_redaction_and_pytest_short_summary(self):
+        self.engine.stdout = ("ERROR: test_load (demo.Load.test_load)\n" + "-" * 70 +
+                              "\ntoken\n=CANARY\n" + "-" * 70 + "\nRan 1 test in 0.1s\n"
+                              "FAILED (errors=1)\n"
+                              "==== short test summary info ====\n"
+                              "FAILED demo.py::Test::test_item[2] - AssertionError: mismatch\n"
+                              "ERROR demo.py::test_read - OSError: missing\n"
+                              "==== 1 failed, 1 error in 1s ====\n").encode()
+        self.engine.faults["test"] = 10
+        result = self.runner().run("unit")
+        text = result["output_tail"]
+        self.assertNotIn("CANARY", text)
+        summary, sep, _ = text.partition("【輸出結尾】")
+        self.assertTrue(sep)
+        self.assertIn("test_load (demo.Load.test_load) — [REDACTED]", summary)
+        self.assertIn("demo.py::Test::test_item[2] — AssertionError: mismatch", summary)
+        self.assertIn("demo.py::test_read — OSError: missing", summary)
+
+    def test_printed_failures_cannot_change_success(self):
+        self.engine.stdout = b"FAILED tests.py::test_fake - AssertionError: fake\n"
+        result = self.runner().run("unit")
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(result["output_tail"], self.engine.stdout.decode())
+
     def test_output_exact_byte_boundary_and_long_line_suffix(self):
         limit = 16 * 1024
         for length in (limit, limit + 1, 128 * limit + 3):
