@@ -38,6 +38,7 @@ def inspect_tree(root):
             for child in path.iterdir():
                 visit(child)
         else:
+            require(not dw.has_named_data_stream(path), "檔案含額外資料流 " + key)
             entries[key] = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
 
     dw._directory(root)
