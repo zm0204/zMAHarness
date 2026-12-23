@@ -653,7 +653,9 @@ class ProposalDevelopmentTests(StandInCase, DevelopmentCase):
         run = self.call("dispatch", "--worker", ONE, "--round", 2)["run_id"]
         self.assertIn("synthetic assertion failed", self.prompt(run))
         self.assertIn("one.txt（可修改）\nfirst\n", self.prompt(run))
-        self.assertEqual(self.receive(run)["dev_tests"], [TEST | dict(status="passed", reason=None)])
+        result, = self.receive(run)["dev_tests"]
+        self.assertGreaterEqual(result.pop("duration_seconds"), 0)
+        self.assertEqual(result, TEST | dict(status="passed", reason=None))
         self.integrate()
         self.call("accept")
         self.assertIn("mah 在隔離容器執行", self.call("report")["text"])
