@@ -12,7 +12,8 @@ import re
 from stat import S_ISDIR
 from uuid import uuid4
 
-from .adapters.registry import AGY_WORKTREE_REFUSED, policy_for, refused_model_reason, workspace_support
+from .adapters.registry import (AGY_WORKTREE_REFUSED, WRITE_PROFILES, can_implement, policy_for, refused_model_reason,
+                                workspace_support)
 from .db import connect, initialize, transaction
 
 BRAND_NAME = "zMAHarness"
@@ -35,7 +36,8 @@ REFUND_STATES = {"CANCELLED", "FAILED_PRE_SUBMIT"}
 PRE_SUBMIT_REASONS = {"auth_missing", "unknown_flag", "model_not_found", "config_parse_error", "process_not_started"}
 AGY_OUTPUT_CONFLICT = "structured_output_conflict"
 DELEGATE_TEMPLATE = "delegate-implement"
-DELEGATE_DEFERRED = "目前只有 claude-print 支援委派實作（delegate-implement）"
+DELEGATE_DEFERRED = ("目前只有 claude-print 支援委派實作（delegate-implement）。"
+                     "codex-exec 只能在 mah joint 或 mah team 以提案式實作")
 TRANSITIONS = {
     "RESERVED": {"PREPARED", "CANCELLED"},
     "PREPARED": {"LAUNCHING", "CANCELLED"},
@@ -313,10 +315,9 @@ def valid_id(pattern, value):
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
-def delegate_deferred(templates, adapters):
+def delegate_deferred(templates, adapters, delivery_scope=None):
     """True when delegate-implement is requested for any Adapter that is not allowed to run it."""
-    return DELEGATE_TEMPLATE in templates and any(
-        not policy_for(adapter).allows_delegate_implement for adapter in adapters)
+    return DELEGATE_TEMPLATE in templates and any(not can_implement(adapter, delivery_scope) for adapter in adapters)
 
 
 def expire_grants(db, now):
@@ -431,7 +432,7 @@ class GrantLedger:
                 raise LedgerError(14, "Adapter is not enabled in local settings")
             if EFFORT_LEVELS.index(target["effort_max"]) > EFFORT_LEVELS.index(self.limits.max_effort):
                 raise LedgerError(16, "Requested effort exceeds the hard limit")
-        if delegate_deferred(allowed_templates, [target["adapter"] for target in allowed_targets]):
+        if delegate_deferred(allowed_templates, [target["adapter"] for target in allowed_targets], delivery_scope):
             raise LedgerError(2, DELEGATE_DEFERRED)
         t4_delegate = DELEGATE_TEMPLATE in allowed_templates and "T4" in trigger_ids
         if t4_delegate:
@@ -448,10 +449,10 @@ class GrantLedger:
                                           and any(target["adapter"] != "fake" for target in allowed_targets)):
             if not t4_delegate and (tuple(trigger_ids) != ("T5",) or prepare_mode != "explicit"):
                 raise LedgerError(2, "委派實作僅接受使用者明確要求的 T5 派工")
-            if any(target["adapter"] == "claude-print" for target in allowed_targets):
+            if any(target["adapter"] in WRITE_PROFILES for target in allowed_targets):
                 version = delivery_scope.get("cli_version") if isinstance(delivery_scope, dict) else None
                 if not isinstance(version, str) or not version.strip() or not version.isprintable():
-                    raise LedgerError(2, "委派實作須記錄 Claude CLI 版本")
+                    raise LedgerError(2, "委派實作須記錄 Worker 的 CLI 版本")
         if snapshot_head is not None and not valid_id(SNAPSHOT_HEAD, snapshot_head):
             raise LedgerError(2, "snapshot_head must be a 40- or 64-digit lowercase commit ID")
         if type(max_dispatches) is not int or type(ttl_minutes) is not int or min(max_dispatches, ttl_minutes) < 1:
@@ -589,7 +590,8 @@ class GrantLedger:
             if original["approved_via"] != "codex_prompt" and via != "manual_cli":
                 raise LedgerError(10, "原共同開發卡由終端核准，整合卡也必須使用 manual_cli")
         # A card stored before delegate-implement was deferred is refused at approval.
-        if delegate_deferred(content["allowed_templates"], [target["adapter"] for target in content["allowed_targets"]]):
+        if delegate_deferred(content["allowed_templates"], [target["adapter"] for target in content["allowed_targets"]],
+                             content.get("delivery_scope")):
             raise LedgerError(10, DELEGATE_DEFERRED)
         if SNAPSHOT_HEAD_FIELD in content and (not BOUND_SCOPE_FIELDS <= content.keys()
                                                 or not valid_id(SNAPSHOT_HEAD, content[SNAPSHOT_HEAD_FIELD])):
@@ -769,7 +771,8 @@ class GrantLedger:
         templates = json.loads(grant["allowed_templates"])
         targets = json.loads(grant["allowed_targets"])
         # A Grant approved before delegate-implement was deferred cannot reserve it.
-        if delegate_deferred([template], [adapter]):
+        scope = json.loads(grant["dispatch_scope_json"] or "{}").get("delivery_scope")
+        if delegate_deferred([template], [adapter], scope):
             return LedgerError(10, DELEGATE_DEFERRED)
         if template not in templates or effort not in EFFORT_LEVELS or not any(
             target["adapter"] == adapter and target["model"] == model

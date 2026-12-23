@@ -64,7 +64,7 @@ class CodexPolicyTests(unittest.TestCase):
         self.assertIsInstance(CodexExecAdapter(None), Adapter)
         policy = registry.policy_for("codex-exec")
         expected = {"user_configurable": True, "requires_dispatch_scope": True, "attended_approval_only": True,
-                    "template_verified": True, "run_id_prefix": "codex"}
+                    "template_verified": True, "run_id_prefix": "codex", "implements_by_proposal": True}
         for field in fields(AdapterPolicy):
             with self.subTest(flag=field.name):
                 default = None if field.name == "run_id_prefix" else False

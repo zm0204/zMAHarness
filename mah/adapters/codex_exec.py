@@ -1,4 +1,9 @@
-"""Read-only GPT Worker through the official Codex CLI (`codex exec`), Context-Bundle only."""
+"""GPT Worker through the official Codex CLI (`codex exec`), with every Codex tool disabled.
+
+Read-only analysis takes a Context-Bundle. Implementation (joint and team cards only) is by proposal: the
+same tool-free launch gets the approved files in its prompt and returns edits, which mah applies.
+"""
+from copy import copy
 from hashlib import sha256
 import json
 import os
@@ -6,12 +11,15 @@ from pathlib import Path
 import re
 from ..executable_path import which
 import subprocess
+from tempfile import TemporaryDirectory
 
+from .. import proposal, worker_result
 from ..context_bundle import bundle_manifest
-from ..ledger import READ_ONLY_TEMPLATES, LedgerError
-from ..run_manager import _bytes
-from .cli_common import (JSON_TYPES, STRICT_UNSUPPORTED, WORKER_ENV, _count, _json, _response_schema,  # noqa: F401
-                         _text, _uuid, strict_output_schema)
+from ..ledger import DELEGATE_TEMPLATE, READ_ONLY_TEMPLATES, TARGET_ID, LedgerError, _team_kind, valid_id
+from ..model_detect import parse_cli_version
+from ..run_manager import _bytes, _read
+from .cli_common import (InvocationPlan, JSON_TYPES, STRICT_UNSUPPORTED, WORKER_ENV, _count, _json,  # noqa: F401
+                         _raw_members, _response_schema, _text, _uuid, strict_output_schema)
 from .cli_worker import STRUCTURED_OUTPUT_CONFLICT, CliWorkerAdapter
 from . import codex_probe
 
@@ -122,6 +130,13 @@ class CodexExecAdapter(CliWorkerAdapter):
     # The -o file is the structured result; agreement with the JSONL message is checked in _classify.
     check_response_agreement = False
     output_files = (LAST_MESSAGE_FILE,)
+    write_label = "Codex"
+    # The prompt repeats project files the sealed snapshot already holds; only its hash is recorded.
+    transient_prompt = True
+    # Set on a per-dispatch copy only (_bind_write): the temporary directory, round kind and preflight.
+    write_folder = None
+    write_round = False
+    write_preflight = None
 
     def resolve_executable(self):
         executable = resolve_codex_executable(self.command)
@@ -220,6 +235,11 @@ class CodexExecAdapter(CliWorkerAdapter):
                 "disabled_features": DISABLED_FEATURES if profile is None else profile["disabled_features"]}
 
     def invocation_files(self, *, run_id, template):
+        if template == DELEGATE_TEMPLATE:
+            schema = _response_schema(run_id, template, self.manager.max_summary_chars, team_round=self.write_round)
+            schema["properties"]["edits"] = proposal.edits_schema()
+            # Strict output needs every property to be required. An empty list means no edits or no posts.
+            return {SCHEMA_FILE: _bytes(strict_output_schema(schema | {"required": list(schema["properties"])}))}
         schema = strict_output_schema(_response_schema(run_id, template, self.manager.max_summary_chars))
         return {SCHEMA_FILE: _bytes(schema)}
 
@@ -273,6 +293,107 @@ class CodexExecAdapter(CliWorkerAdapter):
                                    disabled_features=disabled)
         if tuple(plan.argv) != expected:
             raise LedgerError(17, "codex arguments differ from the fixed read-only profile")
+
+    # ---- Implementation by proposal -----------------------------------------------------------------
+    def check_write_version(self, executable):
+        """The version for the card. As for read-only runs there is no pin: the probes decide at dispatch."""
+        capabilities = self.probe(cwd=executable.parent)
+        if not capabilities["available"] or not self.flags_for("read_only") <= capabilities["flags"]:
+            raise LedgerError(14, "無法確認 Codex CLI 版本，或它缺少必要的參數")
+        version = codex_probe.client_version(capabilities["cli_version"])
+        if parse_cli_version(version) != version:
+            raise LedgerError(14, f"無法辨識 Codex CLI 版本 {version}")
+        return version
+
+    def _write_plan(self, executable, run_id, model, effort, version, disabled):
+        """The read-only launch, unchanged, inside an empty directory that holds no project file."""
+        cwd = self.write_folder / "cwd"
+        argv = self.build_argv(executable, model=model, effort=effort, kind="read_only", schema=None,
+                               directory=self.write_folder, cwd=cwd, disabled_features=disabled)
+        metadata = {"cli_version": f"codex-cli {version}", "preflight": {"disabled_features": list(disabled)}}
+        return InvocationPlan(run_id, argv, cwd, "read_only", 0, _bytes(metadata), "", "", model, effort,
+                              DELEGATE_TEMPLATE, self.write_folder / self._file("prompt.txt"))
+
+    def _bind_write(self, folder, run_id, *, model, effort, executable, version, team_round):
+        """A copy of this Adapter for one dispatch, after the same preflight as a read-only launch."""
+        if not valid_id(TARGET_ID, model) or effort not in self.efforts:
+            raise LedgerError(2, "Codex 模型或思考程度不符設定")
+        bound = copy(self)
+        bound.write_folder, bound.write_round = Path(folder), team_round
+        (bound.write_folder / "cwd").mkdir()
+        plan = bound._write_plan(executable, run_id, model, effort, version, DISABLED_FEATURES)
+        bound.write_preflight = bound.invocation_profile(plan)
+        return bound
+
+    def preflight_write(self, run_id, task, snapshot, *, model, effort, executable, version):
+        proposal.snapshot_prompt(task, snapshot, posts=True)
+        with TemporaryDirectory(prefix="proposal-check-") as folder:
+            self._bind_write(folder, run_id, model=model, effort=effort, executable=executable, version=version,
+                             team_round=False)
+
+    def dispatch_write(self, service, run_id, task, executable, version, timeout_s):
+        run, scope, _, _ = service.context(run_id)
+        with TemporaryDirectory(prefix="proposal-") as folder:
+            # Checked again right before the launch claim, as a read-only launch does.
+            bound = self._bind_write(folder, run_id, model=run["model_requested"], effort=run["effort_requested"],
+                                     executable=executable, version=version,
+                                     team_round=_team_kind({"delivery_scope": scope}) == "round")
+            for name, content in bound.invocation_files(run_id=run_id, template=DELEGATE_TEMPLATE).items():
+                (bound.write_folder / name).write_bytes(content)
+            return super(CodexExecAdapter, bound).dispatch_write(service, run_id, task, executable, version, timeout_s)
+
+    def build_write_argv(self, executable, *, run_id, model, effort, team_round=False):
+        return self._write_plan(executable, run_id, model, effort, "", self.write_preflight["disabled_features"]).argv
+
+    def write_metadata(self, argv):
+        # The directory is temporary, so its name is not recorded. A resumed round keeps these bytes.
+        folder = str(self.write_folder)
+        return dict(argv=[token.replace(folder, "<temporary>") for token in argv], launch_profile=proposal.PROFILE,
+                    launch_files={SCHEMA_FILE: sha256(_read(self.write_folder / SCHEMA_FILE)).hexdigest()})
+
+    def check_write(self, plan, *, team_round=False):
+        metadata = _json(plan.metadata)
+        if (plan.template != DELEGATE_TEMPLATE or plan.workspace_kind != "disposable_worktree"
+                or metadata.get("workspace_format") != "directory-v1" or self.write_preflight is None):
+            raise LedgerError(17, "Codex 提案只接受 directory-v1 實作快照")
+        expected = self._write_plan(self.resolve_executable(), plan.run_id, plan.model, plan.effort, "",
+                                    self.write_preflight["disabled_features"])
+        if plan.argv != expected.argv:
+            raise LedgerError(17, "Codex argv 不符固定的唯讀設定")
+        self.check_readonly(expected)
+
+    def write_prompt(self, task, snapshot, *, team_round):
+        return proposal.snapshot_prompt(task, snapshot, posts=team_round)
+
+    def write_cwd(self, plan):
+        return self.write_folder / "cwd"
+
+    def write_audit(self, workspace, version, *, team_round=False):
+        return CodexProposalAudit(self.write_preflight, team_round=team_round)
+
+    def _judge_write(self, audit, exit_code, run):
+        """Order matters: the event stream and process outcome precede anything the Worker says."""
+        if audit.bad_line is not None:
+            number, error, _ = audit.bad_line
+            return None, "stream_invalid", [dict(field=f"輸出第 {number} 行", problem=error)]
+        if audit.error is not None:
+            return None, "cli_reported_error", [dict(field=audit.error[0], problem=worker_result._name(audit.error[1]))]
+        if exit_code != 0:
+            return None, "nonzero_exit", [dict(field="exit_code", problem=f"結束碼 {exit_code}")]
+        if not audit.completed:
+            return None, "cli_reported_error", [dict(field="turn.completed", problem="沒有出現")]
+        try:
+            last = _read(self.write_folder / LAST_MESSAGE_FILE).decode("utf-8-sig")
+        except (OSError, UnicodeError):
+            last = None
+        if not last or audit.message is None:
+            return None, "result_missing", []
+        if last.strip() != audit.message.strip():
+            return None, STRUCTURED_OUTPUT_CONFLICT, []
+        return audit.judge(run, self.manager.max_summary_chars)
+
+    def apply_write(self, snapshot, audit):
+        return proposal.apply(snapshot, audit.edits)
 
     def normalize_stdout(self, raw):
         return self._normalize(raw, None)
@@ -334,3 +455,118 @@ class CodexExecAdapter(CliWorkerAdapter):
             if not agrees:
                 return "FAILED", STRUCTURED_OUTPUT_CONFLICT, None
         return state, reason, result
+
+
+class CodexProposalAudit:
+    """Read `codex exec --json` events while the contained Worker runs. Any tool item ends the Run.
+
+    Same interface as ClaudeWriteAudit, which the shared write flow in cli_worker.py calls.
+    """
+
+    agents = plugins = None
+    # Codex has no tool that could reach a file, so there is no denied access to confirm afterwards.
+    unconfirmed_boundary = False
+
+    def __init__(self, preflight, *, team_round=False):
+        self.team_round = team_round
+        self.posts_raw = b"{}" if team_round else None
+        self.failure = None
+        self.problems = []
+        self.stopped = False
+        self.bad_line = None
+        self.boundary_attempts = 0
+        self.completed = False
+        self.error = None
+        self.message = None
+        self.edits = None
+        self.usage = None
+        self.evidence = dict(preflight=preflight)
+        self._pending = b""
+        self._line = 0
+        self._result = None
+
+    def feed(self, data, *, eof=False):
+        lines = (self._pending + data).split(b"\n")
+        self._pending = b"" if eof else lines.pop()
+        for line in lines:
+            self._line += 1
+            if line.strip():
+                self._event(line)
+
+    def _event(self, line):
+        """After a failure or a stop only usage and further violations still count."""
+        try:
+            event = _json(line.decode("utf-8-sig"))
+            error = None if isinstance(event, dict) else "不是 JSON 物件"
+        except UnicodeError:
+            error = "不是有效的 UTF-8"
+        except (ValueError, RecursionError):
+            error = "不是有效的 JSON，或欄位重複"
+        if error:
+            if self.failure is None and not self.stopped:
+                self.failure, self.bad_line = "stream_invalid", (self._line, error, line)
+            return
+        kind, item = event.get("type"), event.get("item")
+        if isinstance(item, dict) or (isinstance(kind, str) and kind.startswith("item.")):
+            name = item.get("type") if isinstance(item, dict) else None
+            if not isinstance(name, str) or name not in NON_TOOL_ITEMS:
+                self.boundary_attempts += 1
+                if not self.stopped:
+                    self.failure = "boundary_breach"
+                    self.problems = [dict(field=TOOL_ITEM_OBSERVED, problem=worker_result._name(name))]
+            elif name == "agent_message" and kind == "item.completed":
+                self.message = _text(item.get("text"))
+        elif kind == "turn.completed":
+            self.completed = True
+            self.usage = event.get("usage")
+        elif kind in ("turn.failed", "error"):
+            detail = event.get("error") if kind == "turn.failed" else event
+            text = detail.get("message") if isinstance(detail, dict) else None
+            self.error = (kind, text if isinstance(text, str) else "沒有說明")
+
+    def judge(self, run, max_summary_chars):
+        """Split off edits and posts, then apply the common result rules to the rest."""
+        fields, posts = [], []
+        try:
+            for key, value in _raw_members(self.message.strip()):
+                if key == "posts" and self.team_round:
+                    posts.append('"posts":' + value)
+                else:
+                    fields.append(json.dumps(key) + ":" + value)
+            data = _json("{" + ",".join(fields) + "}")
+        except (ValueError, RecursionError):
+            return None, "result_value_invalid", [dict(field="result", problem="不是有效的 JSON 物件，或欄位重複")]
+        self._result = data
+        if self.team_round:
+            self.posts_raw = ("{" + ",".join(posts) + "}").encode()
+        if "edits" not in data:
+            return None, "result_fields_mismatch", [dict(field="edits", problem="缺少")]
+        self.edits = data["edits"]
+        result, failure, problems = worker_result.judge({k: v for k, v in data.items() if k != "edits"}, run,
+                                                        max_summary_chars)
+        if failure is None:
+            # ASCII JSON, because an edit that is not valid UTF-8 has not been refused yet.
+            self.evidence["proposal"] = dict(
+                edits_sha256=sha256(json.dumps(self.edits, sort_keys=True).encode()).hexdigest(),
+                edits=len(self.edits) if isinstance(self.edits, list) else None)
+        return result, failure, problems
+
+    def counts(self):
+        return dict(boundary_attempts=self.boundary_attempts, permission_denials=0, tool_errors=0)
+
+    def model_evidence(self):
+        """`codex exec --json` names no model. Never infer one from the request or the answer."""
+        return dict(models_observed=[], model_observed=None)
+
+    def metrics(self):
+        """Input plus output. Cached input and reasoning output are already parts of these two counts."""
+        usage = self.usage if isinstance(self.usage, dict) else {}
+        counts = [_count(usage.get(key)) for key in ("input_tokens", "output_tokens")]
+        return {} if None in counts else dict(total_tokens=sum(counts))
+
+    def diagnostic_output(self):
+        """What the Worker returned, for the masked copy of a failed Run. Never a result."""
+        output = dict(posts=self.posts_raw if self.team_round else None, bad_line=self.bad_line)
+        if self._result is not None:
+            return output | dict(source="structured_output", content=self._result)
+        return output | dict(source="result_text", content=self.message) if self.message else output

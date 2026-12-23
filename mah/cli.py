@@ -13,7 +13,7 @@ import sqlite3
 import sys
 from uuid import uuid4
 
-from .adapters.registry import create_adapter, dispatchable_names, has_factory, policy_for
+from .adapters.registry import WRITE_PROFILES, create_adapter, dispatchable_names, has_factory, policy_for
 from .config import DEFAULTS, _local_path, adapter_enabled, load_config
 from .context_bundle import bundle_manifest, check_bundle, prepare_bundle, prepare_worktree
 from .delegate_card import delegate_card_text
@@ -23,6 +23,7 @@ from .ledger import (BRAND_NAME, DELEGATE_TEMPLATE, DESKTOP_APPROVAL_EVIDENCE, D
                      GrantLedger, LedgerError, TEMPLATE_TIMEOUTS, TEMPLATES, timestamp, utc_now, valid_id,
                      validate_trigger_evidence)
 from .preflight import require_unsandboxed_dispatch
+from .proposal import MAX_PROMPT_BYTES
 from .run_manager import RECOVERABLE_STATES, RunManager, check_write_task
 from .service import api
 from .verifier import VerificationEvidence, Verifier
@@ -53,9 +54,10 @@ def _team_commands(groups):
     prepare.add_argument("--shared-file", action="append", default=[], help="共用唯讀檔案，可重複")
     prepare.add_argument("--workers-file", type=Path, required=True,
                          help="兩筆 Worker JSON，各含 participant、write_scope，可指定 depends、max_rounds、"
-                              "adapter、model、effort、timeout_seconds。預設為離線替身")
+                              "adapter、model、effort、timeout_seconds。預設為離線替身，"
+                              "claude-print 自己讀寫檔案，codex-exec 是提案式，修改由 mah 套用")
     prepare.add_argument("--ttl-minutes", type=int, default=120, help="授權有效分鐘數，預設 120")
-    action("status", "唯讀查看團隊卡、輪次與 Claude CLI 回報模型")
+    action("status", "唯讀查看團隊卡、輪次與 CLI 回報模型")
     dispatch = action("dispatch", "派指定輪次，重跑時沿用原卡")
     dispatch.add_argument("--worker", required=True, choices=("worker-1", "worker-2"), help="本輪負責人")
     dispatch.add_argument("--round", type=int, required=True, help="這位 Worker 的輪次，從 1 開始")
@@ -64,7 +66,7 @@ def _team_commands(groups):
     instructions.add_argument("--instructions-file", type=Path, help="UTF-8 多行指示，重跑時須相同")
     dispatch.add_argument("--edits-file", type=Path, help="離線替身的修改 JSON，未改檔用 {}")
     dispatch.add_argument("--posts-file", type=Path, help="離線替身的 posts 欄位原文")
-    accept = action("accept-worker", "收件並核對範圍與封存，顯示 Claude CLI 回報模型與差異提醒")
+    accept = action("accept-worker", "收件並核對範圍與封存，顯示 CLI 回報模型與差異提醒")
     accept.add_argument("--run-id", required=True, help="dispatch 回傳的 Run 代號")
     accept.add_argument("--close-reason", help="已查看不合格留言，記錄結案理由，不代為發布")
     post = action("post", "發布主控訊息或技術裁決")
@@ -138,27 +140,29 @@ def parser():
     joint_prepare.add_argument("--plan-file", type=Path, required=True,
                                help="整合後獨立驗收的測試 JSON：[{test_id, argv, cwd_relative?}]")
     joint_prepare.add_argument("--ttl-minutes", type=int, default=120, help="授權有效分鐘數，預設 120")
-    joint_prepare.add_argument("--worker-adapter", choices=("fake", "claude-print"), default="fake",
-                               help="預設為離線替身。真實 Worker 須明確指定 claude-print、模型及思考程度")
-    joint_prepare.add_argument("--worker-model", help="claude-print 的模型 ID")
-    joint_prepare.add_argument("--worker-effort", help="claude-print 的思考程度")
+    joint_prepare.add_argument("--worker-adapter", choices=("fake", *WRITE_PROFILES), default="fake",
+                               help="預設為離線替身。真實 Worker 須明確指定轉接器、模型及思考程度。claude-print 自己讀寫檔案。"
+                                    "codex-exec 是提案式，只收到檔案內容，修改由 mah 套用，任務和檔案內容合計上限 "
+                                    f"{MAX_PROMPT_BYTES // 1024} KiB")
+    joint_prepare.add_argument("--worker-model", help="真實 Worker 的模型 ID")
+    joint_prepare.add_argument("--worker-effort", help="真實 Worker 的思考程度")
     joint_prepare.add_argument("--worker-timeout", type=int, metavar="SECONDS",
                                help=f"Worker 逾時秒數（1～{TEMPLATE_TIMEOUTS[DELEGATE_TEMPLATE]}，"
-                                    "claude-print 預設 180，離線替身預設 60）")
+                                    "真實 Worker 預設 180，離線替身預設 60）")
     for action, text in (("status", "目前狀態與下一步"), ("accept-worker", "主控驗收 Worker 的部分"),
                          ("integrate", "封存並由 mah 確定性整合，過安全閘門"),
                          ("accept", "依核准時凍結的計畫做獨立驗收，過期後可重驗"), ("recover", "寫回中斷時復原")):
-        detail = text + ("，含 Claude CLI 回報模型" if action in ("status", "accept-worker") else "")
+        detail = text + ("，含 CLI 回報模型" if action in ("status", "accept-worker") else "")
         command = joint.add_parser(action, help=text, description=detail)
         command.add_argument("--task-id", required=True, help="出卡時的共同開發任務代號")
     joint_dispatch = joint.add_parser("dispatch", help="依已核准的共同開發卡派 Worker 一次")
     joint_dispatch.add_argument("--task-id", required=True, help="出卡時的共同開發任務代號")
     joint_dispatch.add_argument("--task-file", type=Path, required=True, help="與出卡時位元組相同的任務原文檔案")
-    joint_dispatch.add_argument("--worker-adapter", choices=("fake", "claude-print"), default="fake",
+    joint_dispatch.add_argument("--worker-adapter", choices=("fake", *WRITE_PROFILES), default="fake",
                                 help="必須與核准卡相同，預設為離線替身")
     joint_dispatch.add_argument("--edits-file", type=Path,
                                 help="離線替身 Worker 的修改內容 JSON：{相對路徑: 文字}")
-    joint_report = joint.add_parser("report", description="顯示驗收與 Claude CLI 回報模型，名稱不同只提醒", help="產生交給使用者決定的報告")
+    joint_report = joint.add_parser("report", description="顯示驗收與 CLI 回報模型，名稱不同只提醒", help="產生交給使用者決定的報告")
     joint_report.add_argument("--task-id", required=True, help="出卡時的共同開發任務代號")
     joint_report.add_argument("--summary-file", type=Path, help="選填，報告摘要 JSON")
     for action, text in (("apply", "使用者明確「採納並套用」後寫回"), ("reject", "使用者拒絕，不寫回")):
@@ -852,8 +856,8 @@ def _joint_action(manager, config, args):
     elif args.action == "dispatch":
         if args.worker_adapter == "fake" and args.edits_file is None:
             raise LedgerError(2, "離線替身需要 --edits-file")
-        if args.worker_adapter == "claude-print" and args.edits_file is not None:
-            raise LedgerError(2, "claude-print 不接受 --edits-file")
+        if args.worker_adapter in WRITE_PROFILES and args.edits_file is not None:
+            raise LedgerError(2, f"{args.worker_adapter} 不接受 --edits-file")
         edits = _json_file(args.edits_file, "Worker 修改") if args.edits_file else None
         result = js.dispatch_worker(manager, storage, task_id, task=args.task_file.read_bytes(), edits=edits,
                                     worker_adapter=args.worker_adapter, config=config)

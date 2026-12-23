@@ -1,6 +1,9 @@
 """Traditional Chinese consent text for delegated implementation."""
 import json
 
+from .adapters.registry import PROPOSAL_PROFILE
+from .proposal import RECIPIENTS
+
 LOCAL_ACCEPTANCE_NOTICE = "測試在你的電腦上執行，沒有隔離"
 ACTIONS = {"create": "新增", "modify": "修改", "delete": "刪除"}
 LIMITS = {
@@ -18,6 +21,11 @@ def _acceptance_line(plan):
     if not commands:
         return "【整合後獨立驗收】未設定"
     return f"【整合後獨立驗收】{commands}　{LOCAL_ACCEPTANCE_NOTICE}"
+
+
+def _proposal_line(adapter):
+    return (f"【提案式 Worker】只收到卡上列出的檔案內容，沒有工具，不能執行指令。修改由 mah 檢查後套用，有一筆不合格就整輪不採用。"
+            f"任務和檔案內容會送到 {RECIPIENTS[adapter]}")
 
 
 def _team_card_text(card, joint, limits, analysis):
@@ -56,6 +64,8 @@ def _team_card_text(card, joint, limits, analysis):
         cost += "兩位 Worker 使用同一家服務時，額度可能共用。"
         if parallel:
             cost += "若使用同一帳號，同時執行會一起消耗額度。"
+    if any(w.get("profile") == PROPOSAL_PROFILE for w in workers):
+        cost += "Codex 不回報費用，報告會寫未知。"
     lines = [
         "【zMAHarness 共同開發團隊卡】",
         f"【專案】{card['repo_root']}",
@@ -76,6 +86,8 @@ def _team_card_text(card, joint, limits, analysis):
             f"另可讀不可改　{'、'.join(readonly) or '無'}",
             f"{wait}，最多 {worker['max_rounds']} 輪，單輪逾時 {worker['timeout_seconds']} 秒",
         ])
+        if worker.get("profile") == PROPOSAL_PROFILE:
+            lines.append(_proposal_line(worker["adapter"]))
         if worker.get("dev_tests"):
             lines.append("開發自測　在隔離容器執行，結果不算驗收。每項最多 60 秒，收件可能超過 5 分鐘。")
             for test in worker["dev_tests"]:
@@ -114,9 +126,11 @@ def _joint_card_text(card, scope, target, limits, analysis):
         lines.extend([f"【整合逾時】{card['timeout_seconds']} 秒", "【授權限制】僅在本機整合 1 次，不重派 Worker"])
     else:
         context = sorted(set(scope["read_scope"]) - scope["write_scope"].keys())
+        proposal = scope.get("profile") == PROPOSAL_PROFILE
         lines.extend([
             f"【Worker】{target['adapter']} / {target['model']} / {target['effort_max']}",
-            f"【Claude CLI 版本】{scope.get('cli_version', '不適用')}",
+            f"【{'Codex' if proposal else 'Claude'} CLI 版本】{scope.get('cli_version', '不適用')}",
+            *([_proposal_line(target["adapter"])] if proposal else []),
             f"【Worker 逾時】{card['timeout_seconds']} 秒",
             f"【Worker 可讀不可改】{'、'.join(context) or '無'}",
             "【授權限制】僅派工 1 次，Worker 只能修改自己負責的檔案，不能執行指令或連網",

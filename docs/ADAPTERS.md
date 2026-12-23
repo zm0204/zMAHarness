@@ -38,6 +38,7 @@
 | `template_verified` | 只能由模板 Verifier 判定成功；採納總數須與已驗證結果相符。 |
 | `run_id_prefix` | CLI 產生 Run ID 的前綴，格式為 `<prefix>-<uuid4 hex>`。 |
 | `allows_delegate_implement` | 正式 Worker 只有 `claude-print` 啟用此旗標。內部測試替身 `fake` 也啟用。沒有此旗標的 Adapter 會在 `delegate-implement` 卡片建立時以結束碼 2 拒絕，在核准或預留時以結束碼 10 拒絕。 |
+| `implements_by_proposal` | 模型不能碰檔案，只回傳修改，由 mah 套用。只有 `codex-exec` 啟用，而且只限 `mah joint` 與 `mah team` 的卡片，`mah delegate` 和 `mah route` 的委派實作仍只用 `claude-print`。見[提案式實作](#提案式實作)。 |
 
 ## 3. 註冊
 
@@ -136,6 +137,27 @@ Windows 上的 T4、T5 委派實作各完成一次實機驗收與採納。主控
 
 寫入派工允許同一 minor 版本（`2.1.x`）內的更新，minor 或 major 版本一旦變更即拒絕。實機驗收過的負例涵蓋工作區外路徑（含 UNC、裝置路徑、8.3 短名、junction／symlink）的讀寫、存取來源 repo 的 `.git`、替代資料流（ADS）、提示注入、父程序 API 金鑰不外流、中斷、高風險 finding 被安全閘門擋下，以及主控拒絕交付。Windows 的逾時只有自動化測試覆蓋。Linux 已在 WSL2 Ubuntu 26.04（ext4、Linux 原生 Claude Code `2.1.336`、`sonnet`、effort `low`）實機驗收：具名檔案編輯、工作區外的讀取與新建檔案被拒、單次核准、封存交付與獨立驗收、高風險 finding 被安全閘門擋下，以及中斷與逾時後程序樹清空。其他 Linux 發行版尚未驗證。
 
+### 提案式實作
+
+提案式 Worker 沒有任何工具。mah 把核准的任務和快照裡的檔案內容放進提示，模型回傳修改，mah 檢查後在可拋棄的工作副本套用。之後的收集、範圍比對、閘門、封存、整合、驗收和寫回與 `claude-print` 共用同一套流程，改了哪些檔案仍由 mah 自己比對。通用部分在 [`mah/proposal.py`](../mah/proposal.py)，目前只接上 `codex-exec`。
+
+結果物件多一個 `edits` 欄位。
+
+```json
+{"edits":[{"path":"src/menu.py","replacements":[{"old_text":"limit = 10\n","new_text":"limit = 20\n"}]}]}
+```
+
+- `old_text` 在該檔必須剛好出現一次，重疊的出現處也算。每一段都用原文比對，同一檔的片段不能重疊。
+- 每個檔案只能列一次，只能改負責的既有檔案。任何一筆不合格就整輪不寫入，原因代號為 `proposal_rejected`，`failure` 會列出第幾筆、哪個檔案、第幾段和理由。
+- 模型看到和寫出的換行都是 LF。沒改到的位元組照原檔保留，包含 BOM。新增的行沿用該處的換行方式，檔尾有沒有換行依原檔，因此不能用這個格式只增減檔尾換行。
+- 檔案須為 UTF-8。空白檔案的 `old_text` 填空字串。
+- 提示上限 262,144 位元組，含任務、檔案內容和固定說明。出卡時就檢查，團隊以任務位元組上限計算。後續輪次的檔案變大時，在建立該輪卡片之前拒絕，結束碼都是 16。
+- 套用前會核對工作副本仍與快照相同，不同就以 `boundary_breach` 結束。寫入途中出錯會還原，原因為 `proposal_apply_failed`。途中程序中斷時沒有結果可收，Run 列為狀態不明，不會重送。
+- `codex-exec` 在沒有專案檔案的空資料夾啟動，JSONL 出現任何工具類 item 就立刻停止，以 `boundary_breach` 結束。版本、功能清單、工具宣告、模型快取與登入狀態的檢查和唯讀派工相同，扣除次數前後各做一次。
+- Run 資料夾只留提示的雜湊。預檢結果和修改的雜湊寫在 `capture.json`。Codex 回報輸入和輸出 token，不回報費用與模型，兩者顯示未知。
+
+接上其他 Adapter 時，在政策啟用 `implements_by_proposal`，在 `registry.WRITE_PROFILES` 登記 `proposal-write-v1`，在 `proposal.RECIPIENTS` 寫明內容送到哪裡，再用 `proposal.snapshot_prompt` 組提示、用 `proposal.apply` 套用回傳的 `edits`。
+
 ### 委派實作的失敗原因
 
 寫入派工先看越界、違規工具、逾時和結束碼，再看 Worker 的回傳。`completed`、`partial`、`blocked` 都照常收集、封存和過閘門，後兩種帶著 `worker_report` 標示。判斷集中在 `mah/worker_result.py`，團隊、共同開發和一般委派共用。
@@ -147,7 +169,10 @@ Windows 上的 T4、T5 委派實作各完成一次實機驗收與採納。主控
 | `result_value_invalid` | 欄位齊全，但內容不合規定，例如摘要太長 |
 | `stream_invalid` | 輸出串流有一行讀不懂，已停止執行 |
 | `worker_failed` | Worker 自己回報 `failed` |
-| `cli_reported_error` | Claude CLI 的最後結果回報沒有成功 |
+| `cli_reported_error` | Worker 的 CLI 回報沒有成功。Codex 額度用完時也是這個原因 |
+| `proposal_rejected` | 提案式 Worker 的修改有一筆以上不合格，整輪沒有寫入 |
+| `proposal_apply_failed` | mah 把修改寫入工作副本時失敗，已還原 |
+| `structured_output_conflict` | Codex 的最後訊息與 `-o` 檔不一致 |
 | `nonzero_exit` | 結束碼不是 0 |
 | `schema_invalid` | 舊紀錄或其他派工方式的格式不符，沒有細分欄位 |
 
@@ -163,7 +188,7 @@ Windows 上的 T4、T5 委派實作各完成一次實機驗收與採納。主控
 
 `codex-exec`（[`codex_exec.py`](../mah/adapters/codex_exec.py)）只啟動原生 `codex.exe`，**只支援 Context-Bundle**。`-s read-only` 無法把讀取範圍綁在 Disposable Worktree 內。
 
-- Disposable Worktree 與非唯讀模板一律在預留 Grant 之前以結束碼 17 拒絕。以 `codex-exec` 為目標的 `delegate-implement` 卡片在建立時會以結束碼 2 拒絕。
+- Disposable Worktree 與非唯讀模板一律在預留 Grant 之前以結束碼 17 拒絕。以 `codex-exec` 為目標的一般 `delegate-implement` 卡片在建立時會以結束碼 2 拒絕。共同開發與團隊的實作改走[提案式實作](#提案式實作)，啟動參數與唯讀派工相同。
 - 執行期間 JSONL 只要出現 `agent_message`、`reasoning`、`error` 以外的 item（0.154.0 的工具類有 `command_execution`、`file_change`、
   `mcp_tool_call`、`collab_tool_call`、`web_search`、`todo_list`，也包括日後新增的類型），結果一律判為 `FAILED`，原因 `codex_tool_item_observed`，
   不寫出 `result.json` 與 `DONE`；收據的 `observation.tool_items` 記錄實際類型。`error` 是 CLI 的提示（smoke 中為 Code Mode 不可用），不算工具。

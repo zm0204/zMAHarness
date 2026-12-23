@@ -34,7 +34,19 @@
 ]
 ```
 
-每位可排 1 到 3 輪，總數受本機上限限制。`depends` 指向須先驗收的 Worker，不能循環。只有作者明確同意真實 Worker，才把對應的 `adapter` 改為 `claude-print` 並填入核准的 `model` 和 `effort`。可設 `timeout_seconds`。出卡會檢查真實 CLI 版本，卡片核准後不得換模型或擴大範圍。
+每位可排 1 到 3 輪，總數受本機上限限制。`depends` 指向須先驗收的 Worker，不能循環。只有作者明確同意真實 Worker，才把對應的 `adapter` 改為 `claude-print` 或 `codex-exec`，並填入核准的 `model` 和 `effort`。可設 `timeout_seconds`，真實 Worker 預設 180 秒。出卡會檢查真實 CLI 版本，卡片核准後不得換模型或擴大範圍。
+
+### 選擇真實 Worker
+
+`claude-print` 自己在工作副本讀寫檔案。`codex-exec` 是提案式，只收到卡上列出的檔案內容，回傳修改後由 mah 檢查並套用，內容會送到 OpenAI。差異和選法見[共同開發的比較表](joint.md#選哪一位真實-worker)。兩位可以都用同一種，也可以一位 Claude、一位 Codex，互不相依時照樣能同時執行。用不同服務時各用各的額度。
+
+選 `codex-exec` 時注意以下幾點。
+
+- 每輪提示包含任務、指示、討論和**整個團隊範圍**的目前檔案內容，合計上限 262,144 位元組。太大時出卡就拒絕。前幾輪讓檔案變大而超過時，該輪在建立卡片前拒絕，不扣次數。
+- 有一筆修改對不上原文、超出範圍或重複，整輪不寫入並算失敗，團隊會停下。分工和指示要寫明改哪個檔案的哪個部分。
+- 不能在 Linux 使用。費用和模型名稱顯示未知。
+
+範例 `{"participant":"worker-1","adapter":"codex-exec","model":"<模型 ID>","effort":"medium","timeout_seconds":600,"write_scope":["one.txt"],"max_rounds":2}`
 
 ### 選用隔離自測
 

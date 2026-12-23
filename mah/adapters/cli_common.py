@@ -110,6 +110,42 @@ def _json(value):
     return json.loads(value, object_pairs_hook=_unique_fields, parse_constant=_invalid_constant)
 
 
+def _raw_members(text):
+    """Split just one object level, leaving the bytes of each value for its own decoder.
+
+    Skip strings and track nesting iteratively so even excessively deep posts
+    can be isolated. The CLI envelope and all other fields still go through _json.
+    """
+    if not text.startswith("{") or not text.endswith("}"):
+        raise ValueError("Expected JSON object")
+    if not text[1:-1].strip(" \r\n\t"):
+        return
+    start = index = 1
+    depth = 0
+    while index < len(text):
+        char = text[index]
+        if char == '"':
+            _, index = json.decoder.scanstring(text, index + 1)
+            continue
+        if depth == 0 and (char == "," or index == len(text) - 1):
+            member = text[start:index].lstrip(" \r\n\t")
+            if not member.startswith('"'):
+                raise ValueError("Missing JSON key")
+            key, end = json.decoder.scanstring(member, 1)
+            value = member[end:].lstrip(" \r\n\t")
+            if not value.startswith(":"):
+                raise ValueError("Missing JSON separator")
+            yield key, value[1:].strip(" \r\n\t")
+            start = index + 1
+        elif char in "[{":
+            depth += 1
+        elif char in "]}":
+            depth -= 1
+        index += 1
+    if start != len(text):
+        raise ValueError("Unbalanced JSON object")
+
+
 def _text(value):
     if isinstance(value, str):
         try:

@@ -18,15 +18,17 @@ from . import candidate_review, collaboration, delegate_workspace as dw, deliver
 from . import import_context, joint_report, joint_service, run_manager, safe_apply, shared_discussion, team_delivery
 from . import isolated_staging, task_archive, team_dev_tests, team_discussion, team_handoff, team_plan, team_posts, team_stage
 from . import worker_result
+from .adapters.registry import PROPOSAL_PROFILE, WRITE_PROFILES
 from .db import connect_read_only, transaction
 from .delegate_card import delegate_card_view
-from .delegate_prepare import check_t5_cooldown, check_write_version, claude_write_adapter
+from .delegate_prepare import check_t5_cooldown, check_write_version, write_adapter
 from .delivery_service import DeliveryService
 from .handoff_packet import identifier
 from .joint_handoff import _lease, _writer
 from .ledger import (DELEGATE_TEMPLATE, IDENTIFIER, LedgerError, _approved_scope, digest, dump,
                      path_identity, timestamp, valid_id)
 from .preflight import require_unsandboxed_dispatch
+from .proposal import check_card as check_prompt_size
 from .run_manager import check_write_task
 
 
@@ -161,15 +163,16 @@ def _prepare_workers(manager, repo, task, workers, config, existing):
                  and all(isinstance(p, str) for p in item["write_scope"]),
                  f"{field}.write_scope 應為非空的相對檔名陣列", 2)
         spec = item.copy()
-        if spec.get("adapter") == "claude-print":
+        name = spec.get("adapter")
+        if isinstance(name, str) and name in WRITE_PROFILES:
             spec.setdefault("timeout_seconds", 180)
-            spec["profile"] = "claude-write-v1"
+            spec["profile"] = WRITE_PROFILES[name]
             if existing:
                 spec["cli_version"] = next((w.get("cli_version") for w in existing["team"]["workers"]
                                             if w["participant"] == spec["participant"]), None)
             else:
-                check_t5_cooldown(config, now=manager.ledger.clock())
-                adapter = claude_write_adapter(config, spec.get("model"), spec.get("effort"))
+                check_t5_cooldown(config, now=manager.ledger.clock(), adapter=name)
+                adapter = write_adapter(name, config, spec.get("model"), spec.get("effort"))
                 limit = min(limit, adapter.max_task_bytes)
                 check_write_task(task, limit)
                 require_unsandboxed_dispatch(manager.database.parent)
@@ -214,6 +217,10 @@ def prepare(manager, repo, *, task_id, controller_id, task, controller_files, sh
             paths = [*controller_files, *shared, *(p for w in specs for p in w["write_scope"])]
             delivery_artifact.check_state_path(manager.database.parent, paths, team=task_id)
             _require(len(dw._paths(paths)) == len(paths), "團隊檔案範圍重複，請重新分配", 2)
+            for spec in specs:
+                if spec["profile"] == PROPOSAL_PROFILE:
+                    # A round task may use the whole byte limit, so the first round always fits.
+                    check_prompt_size(repo, sorted(paths), spec["write_scope"], limit, who=spec["participant"])
             snapshot = dw.prepare_snapshot(
                 repo, "controller-" + uuid4().hex, sorted(set(paths) - set(controller_files)),
                 [dict(path=p, action="modify") for p in controller_files],
@@ -789,7 +796,7 @@ def dispatch(manager, task_id, controller_id, *, worker, number, instructions, e
                 _require(path in spec["write_scope"] and isinstance(text, str),
                          f"--edits-file 欄位 {path!r} 應為授權檔名，值須為完整新文字", 2)
         else:
-            _require(edits is None and posts is None, "claude-print 不接受離線修改或留言", 2)
+            _require(edits is None and posts is None, f"{spec['adapter']} 不接受離線修改或留言", 2)
         # Release the publication lock before launching. A ruling can arrive while a Worker runs.
         with _board_writer(manager, task_id, wait=team_handoff.DISPATCH_WAIT_SECONDS):
             child, task = _round_card(manager, parent, spec, state, number, instructions)
@@ -807,7 +814,7 @@ def dispatch(manager, task_id, controller_id, *, worker, number, instructions, e
             if spec["adapter"] == "fake":
                 _run_fake(launch, child, task, edits, posts=posts)
             else:
-                adapter = claude_write_adapter(config, spec["model"], spec["effort"], manager=launch)
+                adapter = write_adapter(spec["adapter"], config, spec["model"], spec["effort"], manager=launch)
                 launch.dispatch(adapter, grant_id=child["grant_id"], run_id=snapshot.run_id, repo_root=snapshot.repo,
                                 template=DELEGATE_TEMPLATE, model=spec["model"], effort=spec["effort"], task=task,
                                 workspace=snapshot.workspace, worktree_root=manager.database.parent / "team",
@@ -844,7 +851,7 @@ def _check_worker(manager, result, *, statement=False):
     _, error = collaboration._read_worker_result(manager, observed, worker_sealed=sealed,
                                                  delivery_receipt=receipt, has_delivery=not no_change)
     if error:
-        if result["adapter"] == "claude-print":
+        if result["adapter"] in WRITE_PROFILES:
             _, capture = _round_evidence(manager, result, sealed, receipt)
             if capture.get("boundary_attempts"):
                 error = f"Worker 越界嘗試 {capture['boundary_attempts']} 次，請停止並交由作者檢查。{error}"
@@ -860,8 +867,9 @@ def _check_worker(manager, result, *, statement=False):
                for change in receipt["changes"]] if sealed else []
     details = dict(patch_path=str(sealed.path / "artifact.patch") if sealed else None, changes=changes,
                    duration_seconds=elapsed if elapsed is not None else "未知", **usage)
-    if result["adapter"] == "claude-print":
-        details["model_info"] = worker_result.model_info(result["model_requested"], capture.get("models_observed"))
+    if result["adapter"] in WRITE_PROFILES:
+        details["model_info"] = worker_result.model_info(result["model_requested"], capture.get("models_observed"),
+                                                         result["adapter"])
     report = worker_result.report_of(document)
     if report:
         details["worker_report"] = report
