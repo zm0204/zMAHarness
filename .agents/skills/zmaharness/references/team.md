@@ -322,3 +322,4 @@ python -B -m mah team status --task-id sample --controller-id lead
 | `rolled_back`、`write_expired` | 寫回已撤回或首次寫入前到期。任務已結束，若要繼續請重新出卡 |
 | `completed`、`rejected` | 已完成寫回或已拒絕，停止 |
 | `gate_blocked` | 閘門阻擋，查整合 Run 的原因並告知作者，不寫回 |
+整合前一併看 `next_step` 旁的 `message`。自述的風險與未解問題按各輪合計，不會自動成為正式異議或阻擋整合。

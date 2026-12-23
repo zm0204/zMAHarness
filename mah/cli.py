@@ -60,7 +60,7 @@ def _team_commands(groups):
                               "adapter、model、effort、timeout_seconds。預設為離線替身，"
                               "claude-print 自己讀寫檔案，codex-exec 是提案式，修改由 mah 套用")
     prepare.add_argument("--ttl-minutes", type=int, default=120, help="授權有效分鐘數，預設 120")
-    action("status", "唯讀查看團隊卡、輪次、CLI 回報模型與自測建議")
+    action("status", "唯讀查看團隊卡、輪次、CLI 回報模型、自測建議與整合前的自述提醒")
     dispatch = action("dispatch", "派指定輪次，重跑時沿用原卡")
     dispatch.add_argument("--worker", required=True, choices=("worker-1", "worker-2"), help="本輪負責人")
     dispatch.add_argument("--round", type=int, required=True, help="這位 Worker 的輪次，從 1 開始")

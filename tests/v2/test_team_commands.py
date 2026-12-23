@@ -94,6 +94,10 @@ class ManagedTeamCommands(unittest.TestCase):
             self.assertEqual(statement["open_questions"], ["Upgrade?"])
             self.assertEqual(statement["boundary_attempts"], 0)
         (Path(proposal["controller_workspace"]) / "api.txt").write_bytes(b"new\n")
+        with self.subTest("整合前提醒"):
+            guidance = command("status")
+            self.assertIn("integrate", guidance["next_step"])
+            self.assertIn("Worker 自述", guidance.get("message", ""))
         self.assertEqual(command("integrate")["gate"], "ready")
         tests = command("accept")["tests"]
         self.assertEqual([t["test_id"] for t in tests], ["both", "local"])
@@ -107,6 +111,7 @@ class ManagedTeamCommands(unittest.TestCase):
             self.assertNotIn("first", test["stdout_tail"])
         report = command("report")
         self.assertIn("Worker 自述（不算驗收）", report["text"])
+        self.assertIn("沒有正式異議，Worker 自述另有 6 則，見各輪", report["text"])
         self.assertIn("風險：legacy format", report["text"])
         self.assertIn("未解問題：Upgrade?", report["text"])
         self.assertGreaterEqual(report["text"].count("+1 / -1 行"), 3)

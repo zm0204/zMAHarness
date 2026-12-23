@@ -231,7 +231,9 @@ def _team_participants(subject, summary):
              and re.fullmatch("[0-9a-f]{40}(?:[0-9a-f]{24})?", subject["source_head"]),
              "無效的團隊任務或共同基準")
     _fields(subject["workers"], *_WORKERS)
-    _fields(summary, "controller", "workers", "discussion", optional=("line_counts", "duration_basis"))
+    _fields(summary, "controller", "workers", "discussion", optional=("line_counts", "duration_basis", "statement_count"))
+    if "statement_count" in summary:
+        _require(type(summary["statement_count"]) is int and summary["statement_count"] >= 0, "自述數量無效")
     if "duration_basis" in summary:
         _require(summary["duration_basis"] == "launch_to_delivery", "團隊計時依據無效")
     _fields(summary["workers"], *_WORKERS)
@@ -641,7 +643,9 @@ def _render_team(r):
         label = "需求" if item["kind"] == "requirement" else "限制"
         lines.append(f"  • {label} {item['ref']}（作者決定 {item['approval_ref']}）　{item['summary']!r}")
         lines.append(f"    詳情　{item['detail']!r}")
-    if not discussion["issues"] and not discussion.get("requirements"):
+    if not discussion["issues"] and summary.get("statement_count"):
+        lines.append(f"沒有正式異議，Worker 自述另有 {summary['statement_count']} 則，見各輪。")
+    elif not discussion["issues"] and not discussion.get("requirements"):
         lines.append("無" if discussion["head"]["seq"] == 0 else "本次討論沒有技術異議或需求歧義。")
     for issue in discussion["issues"]:
         kind, outcome = _ISSUES[issue["kind"]]
