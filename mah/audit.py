@@ -265,7 +265,9 @@ def audit_run(database, run_id):
                   capture_counts=_capture_counts(directory))
     if writeback and integrity["source"] == "changed":
         report["source_note"] = "專案另有變動或無法核對本次寫回成果。"
-    optional = dict(worker_report=reported(directory, observed), failure=failure(directory, observed),
+    from .proposal import audit_copy
+    optional = dict(proposal=audit_copy(directory, run),
+                    worker_report=reported(directory, observed), failure=failure(directory, observed),
                     model_info=model_view(directory, observed), usage=usage(directory, observed))
     return report | {key: value for key, value in optional.items() if value is not None} | display(
         database, joint_task or {})
@@ -289,6 +291,10 @@ def format_audit(report):
             lines.append(why["output_error"])
         else:
             lines.append("這次沒有保留 Worker 輸出")
+    if report.get("proposal"):
+        copy = report["proposal"]
+        note = "，已截短" if copy.get("truncated") else ""
+        lines.append(f"提案 {copy['edits']} 筆（已遮蔽{note}，只供查閱） {copy.get('path') or copy['error']}")
     if report.get("worker_report"):
         lines.append(f"{report['worker_report']['label']}，請先核對。Worker 自述：{report['worker_report']['reason']}")
     if report.get("model_info"):

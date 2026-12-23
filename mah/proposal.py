@@ -165,6 +165,27 @@ def snapshot_prompt(task, snapshot, *, posts=False):
     return raw
 
 
+def audit_copy(directory, run):
+    """Report only new copies bound to this Run. Older captures contain a count alone."""
+    from . import worker_result
+
+    if run["adapter"] not in RECIPIENTS or run["template"] != "delegate-implement":
+        return None
+    capture, _ = worker_result._document(directory, "capture.json")
+    info = (capture or {}).get("proposal")
+    if (not isinstance(info, dict) or "copy_saved" not in info or capture.get("run_id") != run["run_id"]
+            or type(info.get("edits")) is not int or info["edits"] < 0):
+        return None
+    view = dict(edits=info["edits"])
+    if info["copy_saved"] is not True:
+        return view | dict(error="提案副本未能保存")
+    record, raw = worker_result._document(directory, worker_result.OUTPUT_FILE)
+    if (not record or record.get("run_id") != run["run_id"] or not isinstance(record.get("edits"), list)
+            or dw._hash(raw) != capture.get("worker_output_sha256")):
+        return view | dict(error="提案副本遺失或已變動")
+    return view | dict(path=str(directory / worker_result.OUTPUT_FILE), truncated=record.get("truncated") is True)
+
+
 # ---- Answer ----------------------------------------------------------------------------------------
 def edits_schema():
     """Fresh schema for the edits property: closed objects with every field required."""

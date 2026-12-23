@@ -674,8 +674,18 @@ class CliWorkerAdapter:
             if problems:
                 capture["failure_details"] = list(problems)
             capture.update(self._retain_output(plan, failure, termination, audit, problems))
-        elif raw is not None and audit.team_round:
-            _publish_round_posts(plan.stdin_file.parent, capture, audit.posts_raw)
+        elif raw is not None:
+            if audit.team_round:
+                _publish_round_posts(plan.stdin_file.parent, capture, audit.posts_raw)
+            if hasattr(audit, "proposal_copy"):
+                try:
+                    kept = audit.proposal_copy(plan.run_id)
+                    _publish(plan.stdin_file.parent / worker_result.OUTPUT_FILE, kept)
+                    capture["worker_output_sha256"] = sha256(kept).hexdigest()
+                    capture["proposal"]["copy_saved"] = True
+                except (OSError, ValueError, RecursionError):
+                    # A display copy has no bearing on acceptance.
+                    capture["proposal"]["copy_saved"] = False
         process = dict(**binding, owner_identity=owner, containment="windows-job" if os.name == "nt" else "linux-subreaper",
                        tree_empty=True, capture_complete=complete, capture_sha256=digest(capture))
         directory = plan.stdin_file.parent

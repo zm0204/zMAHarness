@@ -58,7 +58,7 @@ def _team_commands(groups):
     prepare.add_argument("--workers-file", type=Path, required=True,
                          help="兩筆 Worker JSON，各含 participant、write_scope，可指定 depends、max_rounds、"
                               "adapter、model、effort、timeout_seconds。預設為離線替身，"
-                              "claude-print 自己讀寫檔案，codex-exec 是提案式，修改由 mah 套用")
+                              "claude-print 自己讀寫檔案，codex-exec 是提案式，修改由 mah 套用。每輪完整提示上限 256 KiB，超限不啟動")
     prepare.add_argument("--ttl-minutes", type=int, default=120, help="授權有效分鐘數，預設 120")
     action("status", "唯讀查看團隊卡、輪次、CLI 回報模型與自測建議")
     dispatch = action("dispatch", "派指定輪次，重跑時沿用原卡")
@@ -147,7 +147,7 @@ def parser():
     joint_prepare.add_argument("--ttl-minutes", type=int, default=120, help="授權有效分鐘數，預設 120")
     joint_prepare.add_argument("--worker-adapter", choices=("fake", *WRITE_PROFILES), default="fake",
                                help="預設為離線替身。真實 Worker 須明確指定轉接器、模型及思考程度。claude-print 自己讀寫檔案。"
-                                    "codex-exec 是提案式，只收到檔案內容，修改由 mah 套用，任務和檔案內容合計上限 "
+                                    "codex-exec 是提案式，只收到檔案內容，修改由 mah 套用，含引用與固定說明的完整提示上限 "
                                     f"{MAX_PROMPT_BYTES // 1024} KiB")
     joint_prepare.add_argument("--worker-model", help="真實 Worker 的模型 ID")
     joint_prepare.add_argument("--worker-effort", help="真實 Worker 的思考程度")
@@ -272,7 +272,7 @@ def parser():
     cleanup = groups.add_parser("cleanup", allow_abbrev=False, help="列出（預設）或刪除過期的 Run 目錄與 Disposable Worktree")
     cleanup.add_argument("--older-than-days", type=int, help="預設為 privacy.retain_run_dirs_days")
     cleanup.add_argument("--apply", action="store_true", help="實際刪除；未指定時只列出，不寫入任何東西")
-    audit = groups.add_parser("audit", help="唯讀查詢派工時間軸與證據完整性", description="核對派工證據、團隊寫回後的來源與 Claude 實作模型回報")
+    audit = groups.add_parser("audit", help="唯讀查詢派工時間軸與證據完整性", description="核對派工證據、團隊寫回後的來源與 Claude 實作模型回報，查看已遮蔽的提案筆數與副本位置")
     audit.add_argument("run_id")
     audit.add_argument("--json", action="store_true", help="輸出結構化稽核資料")
     models = groups.add_parser("models", help="列出模型目錄與帳號偵測結果（唯讀）")

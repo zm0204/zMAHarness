@@ -608,6 +608,14 @@ class CodexProposalAudit:
             raw = self.message.encode("utf-8", "surrogatepass")
             self.message = excerpts.frame(raw).decode("utf-8", "replace")
 
+    def proposal_copy(self, run_id):
+        # Use the import-protected tree, never the original edits used for application.
+        from ..delegate_workspace import canonical
+        keep = worker_result._Keeper()
+        edits = keep.copy(self._result["edits"])
+        return canonical(dict(run_id=run_id, notice=worker_result.OUTPUT_NOTICE, edits=edits,
+                              truncated=keep.truncated))
+
     def diagnostic_output(self):
         """What the Worker returned, for the masked copy of a failed Run. Never a result."""
         output = dict(posts=self.posts_raw if self.team_round else None, bad_line=self.bad_line)

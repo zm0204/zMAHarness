@@ -1,6 +1,7 @@
 """Regression tests for proposal Workers with offline fixtures."""
 from datetime import timedelta
 import json
+from pathlib import Path
 import sys
 import unittest
 from unittest.mock import patch
@@ -9,10 +10,8 @@ from mah.cleanup import cleanup
 from mah.config import load_config
 from mah.run_manager import RunManager
 import test_proposal_flows as flows
-from test_proposal_flows import ONE
-
+from test_proposal_flows import ONE, edit
 from mah import proposal
-from test_proposal_flows import edit
 
 
 class ByteTests(unittest.TestCase):
@@ -106,7 +105,10 @@ class TeamTests(flows.StandInCase):
         self.mixed(rounds=2)
         self.start()
         self.reply(ONE, edits=[edit("one.txt", ("base", "x" * 3000))])
-        self.receive(self.send(ONE)["run_id"])
+        rid = self.send(ONE)["run_id"]
+        self.receive(rid)
+        kept = self.manager.root / rid / flows.worker_result.OUTPUT_FILE
+        self.assertTrue(kept.is_file())
         roots = [self.manager.root, self.controller.parent]
         before = [set(root.iterdir()) for root in roots]
         with patch.object(proposal, "MAX_PROMPT_BYTES", 3000), patch.object(
@@ -120,6 +122,7 @@ class TeamTests(flows.StandInCase):
         self.reply(ONE, edits=[edit("one.txt", ("absent", "x"))])
         self.send(ONE, 2, code=30)
         self.cleaned()
+        self.assertFalse(kept.exists())
 
     def test_team_post_instructions(self):
         self.mixed()
@@ -163,6 +166,27 @@ class AnswerTests(flows.JointCase):
         self.assertEqual(capture["completion_events"], 2)
         self.assertIn("worker_output_sha256", capture)
         self.assertEqual(flows.worker_result.usage(self.manager.root / run["run_id"], run)["total_tokens"], "未知")
+
+    def test_successful_proposal_is_only_a_masked_audit_copy(self):
+        edits = [edit("one.txt", ("base", "password: CANARY_FOR_MASKING")),
+                 edit("two.txt", ("base", "x" * 3000))]
+        self.reply("worker", edits=edits)
+        self.approve()
+        self.assertEqual(self.send()["worker_run"]["state"], "DELIVERED")
+        rid = self.worker_run()
+        view = json.loads(self.cli("audit", rid, "--json"))["proposal"]
+        self.assertEqual(view["edits"], 2)
+        path = Path(view["path"])
+        self.assertEqual(path, self.manager.root / rid / flows.worker_result.OUTPUT_FILE)
+        self.assertIn("提案 2 筆", self.cli("audit", rid))
+        self.assertIn(str(path), self.cli("audit", rid))
+        kept = json.loads(path.read_bytes())
+        self.assertTrue(kept["truncated"])
+        self.assertNotIn("CANARY_FOR_MASKING", str(kept))
+        self.assertEqual(kept["edits"][0]["replacements"][0]["old_text"], "base")
+        self.assertNotIn("edits", self.evidence(rid, "result.json"))
+        path.write_bytes(b"{}")
+        self.assertNotIn("path", json.loads(self.cli("audit", rid, "--json"))["proposal"])
 
     def test_two_answers(self):
         self.answers(True)
