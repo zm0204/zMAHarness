@@ -201,7 +201,7 @@ def parser():
     prepare.add_argument("--run-id")
     prepare.add_argument("--timeout", type=int, default=TEMPLATE_TIMEOUTS[DELEGATE_TEMPLATE])
     prepare.add_argument("--ttl-minutes", type=int)
-    check = groups.add_parser("preflight", help="出卡前的唯讀可行性檢查")
+    check = groups.add_parser("preflight", description="逐項列出檢查結果。未檢查或無法確認的額度不代表可用，不呼叫模型。", help="出卡前的唯讀可行性檢查")
     check.add_argument("--repo", type=Path, required=True)
     check.add_argument("--adapter", choices=dispatchable_names(), default=DEFAULTS["defaults"]["review"]["adapter"])
     check.add_argument("--model", help="選填；指定時一併檢查 Adapter 是否接受這個模型 ID")
@@ -214,7 +214,7 @@ def parser():
     show.add_argument("--json", action="store_true", help="供主控讀取帳本中的卡片與核准雜湊")
     card.add_parser("reject").add_argument("card_id")
     grant = groups.add_parser("grant").add_subparsers(dest="action", required=True)
-    approve = grant.add_parser("approve", allow_abbrev=False)
+    approve = grant.add_parser("approve", allow_abbrev=False, description="核准後列出代號、雜湊、期限與下一步。全文請用 card show。")
     approve.add_argument("card_id")
     approve.add_argument("--sha", required=True)
     approve.add_argument("--via", required=True, choices=("manual_cli", "codex_prompt"))
@@ -582,7 +582,21 @@ def approve(ledger, args, mode):
         _confirm(prompt, "APPROVE", card["card_id"])
         evidence = "interactive_terminal_confirmation"
     grant_id = ledger.approve(args.card_id, args.sha, via=args.via, evidence=evidence)
-    output(grant_view(ledger.get_grant(grant_id), args.config))
+    from .time_display import display_time
+
+    grant = ledger.get_grant(grant_id)
+    scope = json.loads(grant["dispatch_scope_json"] or "{}")
+    joint = ((scope or {}).get("delivery_scope") or {}).get("joint_task") or {}
+    step = f"mah dispatch --grant {grant_id} --help"
+    if joint:
+        if joint.get("version") == 2:
+            step = f"mah team status --task-id {joint['task_id']} --controller-id <主控代號>"
+        else:
+            step = f"mah joint status --task-id {joint['task_id']}"
+    output(dict(grant_id=grant_id, card_id=grant["card_id"], content_sha256=grant["content_sha256"],
+                expires_at=grant["expires_at"], expires_at_local=display_time(grant["expires_at"]),
+                next_step=_command_hint(step, args.config),
+                show_card=_command_hint("mah card show " + grant["card_id"], args.config)))
 
 
 def dispatch_run(manager, config, args):
@@ -792,7 +806,7 @@ def _command_hint(text, config_path):
     path = str(config_path)
     quoted = "'" + path.replace("'", "''") + "'" if os.name == "nt" else shlex.quote(path)
     prefix = f"python -B -m mah --config {quoted} "
-    return re.sub(r"mah (?=(?:team|joint|grant|audit|card|isolation)\b)", lambda _: prefix, text)
+    return re.sub(r"mah (?=(?:team|joint|grant|audit|card|isolation|dispatch)\b)", lambda _: prefix, text)
 
 
 def _team_output(result, config_path):

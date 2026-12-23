@@ -77,7 +77,7 @@ Skill 舊名為 `harness`。重跑安裝時，若 `.agents/skills` 或 `.claude/
 
 安裝後，用選定的主控開啟要工作的 Git 專案。Codex Desktop 用 `$zmaharness` 呼叫，Claude Code 用 `/zmaharness`。也可以直接交辦開發工作，符合協作條件時，主控會在對話中顯示 **【zMAHarness 協作建議】**，列出觸發原因、建議模型、任務與範圍、授權限制及協作理由。卡片和回覆使用你提問的語言，品牌、模型 ID 與指令名保留原文。
 
-出卡前，主控會執行一次唯讀的 `mah route`，一次完成既有 `mah preflight` 檢查（本機 Git 專案、本機設定、Worker 啟用與執行檔、Claude／GPT 訂閱登入）、帳號可用模型偵測與額度查詢，並依異質優先原則選出卡片的選項 2（建議）與選項 3（備選）；使用者手打指定模型或別名時則以 `mah route --override` 解析。檢查不通過或所有可用 Worker 都在冷卻／額度用完時不出卡，主控會說明原因並自己繼續原任務。`mah preflight` 仍保留供人工單項檢查。若訊息是「不是 Git 專案」或「無法檢查 Git 專案」，也可能是因為目標不在主控目前的工作資料夾內，或被沙盒限制存取；請在該專案開啟主控後再試。
+出卡前，主控會執行一次唯讀的 `mah route`，一次完成既有 `mah preflight` 檢查（本機 Git 專案、本機設定、Worker 啟用與執行檔、Claude／GPT 訂閱登入）、帳號可用模型偵測與額度查詢，並依異質優先原則選出卡片的選項 2（建議）與選項 3（備選）；使用者手打指定模型或別名時則以 `mah route --override` 解析。檢查不通過或所有可用 Worker 都在冷卻／額度用完時不出卡，主控會說明原因並自己繼續原任務。`mah preflight` 的 `checks` 逐項列出結果。模型代號通過只表示格式與轉接器規則允許。未檢查或無法確認的額度不代表可用。若訊息是「不是 Git 專案」或「無法檢查 Git 專案」，也可能是因為目標不在主控目前的工作資料夾內，或被沙盒限制存取；請在該專案開啟主控後再試。
 
 - **不同意**　主控立即自行繼續原任務，同一問題不會反覆詢問。
 - **繼續協作**　可選擇建議模型、備選模型，或手打調整模型、思考程度及縮小檔案範圍。主控依你的選擇準備資料與 Grant，派工後獨立驗收並決定是否採納。對話核准（`codex_prompt`）每張卡固定 1 次；終端機核准（`manual_cli`）的 Disposable Worktree 卡片最多可到 `limits.max_dispatches_per_grant`，Context-Bundle 卡片在兩種模式都是 1 次。
@@ -92,6 +92,8 @@ Skill 舊名為 `harness`。重跑安裝時，若 `.agents/skills` 或 `.claude/
 兩種模式都會綁定核准範圍並保存收據。驗收成功後仍由主控決定是否採納。遇到送出狀態不明，先查現有收據與結果。Worker 與主控使用同一 Windows 帳號，唯讀限制依賴 CLI 的會話設定，工具行為未獲 OS 層完整驗證。詳見 [協作規範](.agents/skills/zmaharness/SKILL.md) 和 [使用風險](DISCLAIMER.md)。
 
 ### 同意的信任模型
+
+核准後用 `grant_id` 接續。卡片全文見 `mah card show <card_id>`，授權範圍與核准證據見 `mah grant show <grant_id>`。
 
 - **對話核准（`codex_prompt`，預設）**：你在主控對話中同意後，由主控執行 `mah grant approve --via codex_prompt` 寫入同意紀錄。這筆紀錄是主控寫入的，CLI 只能檢查卡片雜湊、範圍與次數，無法防止不遵守 Skill 的主控自行寫入。
 - **終端機核准（`manual_cli`）**：需要硬性保證時，在本機 TOML 設定 `approval.mode = "manual_cli"`。之後每張卡都必須由你在互動終端機執行 `mah grant approve <card_id> --sha <完整 SHA-256> --via manual_cli`，親手輸入畫面上的確認碼；`--via codex_prompt` 會以結束碼 10 拒絕。預設的 `codex_prompt` 模式兩種方式都接受。

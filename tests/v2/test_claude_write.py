@@ -1089,7 +1089,9 @@ Worker 只能讀寫這些檔案，不能執行指令或連網；測試由主控�
             self.assertEqual(self.launches, [])
             return
 
-        grant = json.loads(command(*consent))
+        summary = json.loads(command(*consent))
+        self.assertNotIn("dispatch_scope", summary)
+        grant = json.loads(command("grant", "show", summary["grant_id"]))
         self.assertEqual((grant["max_dispatches"], grant["used_dispatches"]), (1, 0))
         self.assertEqual(len(self.ledger.list_grants()), 1)
         self.assertEqual(self.launches, [])

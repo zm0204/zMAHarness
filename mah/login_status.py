@@ -216,28 +216,36 @@ def local_time(epoch):
     return moment.strftime("%Y-%m-%d %H:%M（UTC%z）")
 
 
-def codex_quota_reasons(executable, *, cwd=None, quota_state=None):
+def codex_quota_reasons(executable, *, cwd=None, quota_state=None, checks=None):
     """Block only when the quota is confirmed exhausted; a failed or unclear query never blocks."""
     if quota_state is not None:
         if quota_state.state == "exhausted":
             return [f"ChatGPT 額度已用完，重設時間 {local_time(_quota_reset_epoch(quota_state.until))}"]
         return []
     state, value = codex_quota_status(executable, cwd=cwd)
+    if checks is not None:
+        checks["剩餘額度"] = {"exhausted": "已用完", "available": "尚可用，未查餘量"}.get(state, "無法確認")
     return [f"ChatGPT 額度已用完，重設時間 {local_time(value)}"] if state == "exhausted" else []
 
 
-def codex_reasons(executable, *, cwd=None, quota_state=None):
-    return codex_login_reasons(executable) or codex_quota_reasons(executable, cwd=cwd, quota_state=quota_state)
+def codex_reasons(executable, *, cwd=None, quota_state=None, checks=None):
+    reasons = codex_login_reasons(executable)
+    if checks is not None:
+        checks["訂閱登入"] = "未通過" if reasons else "通過"
+    return reasons or codex_quota_reasons(executable, cwd=cwd, quota_state=quota_state, checks=checks)
 
 
 LOGIN_CHECKS = {"claude-print": claude_login_reasons, "codex-exec": codex_reasons}
 
 
-def login_reasons(adapter, executable, *, cwd=None, quota_state=None):
+def login_reasons(adapter, executable, *, cwd=None, quota_state=None, checks=None):
     """Reasons that block the card; empty when the Adapter has no login check or uses a subscription."""
     check = LOGIN_CHECKS.get(adapter)
     if check is None:
         return []
     if check is codex_reasons:
-        return check(executable, cwd=cwd, quota_state=quota_state)
-    return check(executable)
+        return check(executable, cwd=cwd, quota_state=quota_state, checks=checks)
+    reasons = check(executable)
+    if checks is not None:
+        checks["訂閱登入"] = "未通過" if reasons else "通過"
+    return reasons

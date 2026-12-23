@@ -122,6 +122,14 @@ class PreflightTests(unittest.TestCase):
         self.assertFalse((self.home / "state").exists())
         return result
 
+    def test_unchecked_items_are_explicit(self):
+        self.write_config()
+        _, report = self.assert_read_only(self.repo, "--adapter", "agy-print")
+        self.assertEqual(report["checks"]["剩餘額度"], "未檢查")
+        self.assertEqual(report["checks"]["訂閱登入"], "未檢查")
+        self.assertEqual(report["checks"]["模型代號"], "未指定")
+        self.assertEqual(report["checks"]["Git 專案"], "通過")
+
     def test_non_git_directory_is_not_ok(self):
         self.write_config()
         code, report = self.assert_read_only(self.plain)
@@ -151,7 +159,7 @@ class PreflightTests(unittest.TestCase):
         })
         self.assertEqual(set(report), {"repo_root", "config_path", "config_found", "adapter", "adapter_enabled",
                                        "adapter_executable_found", "sandbox_redirect_detected",
-                                       "needs_unsandboxed_dispatch", "ok", "reasons"})
+                                       "needs_unsandboxed_dispatch", "ok", "reasons", "checks"})
 
     @unittest.skipUnless(os.name == "nt", "agy must resolve to a native .exe on Windows")
     def test_registered_but_disabled_adapter_is_not_ok(self):
