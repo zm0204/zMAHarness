@@ -114,7 +114,7 @@ python -B -m mah team status --task-id sample --controller-id bravo --lease <租
 | 階段或線索 | 接手後的下一步 |
 | --- | --- |
 | 輪次卡尚未啟動、`RESERVED`、`PREPARED`、`LAUNCHING` | 暫緩交接。等原派工確認啟動，若中斷先核對原卡和 Run。 |
-| Worker 執行中或任務鎖忙碌 | 等候後查進度。若結束時鎖被占用，依指示對原 Run 執行 `accept-worker`，不可重派。 |
+| Worker 執行中或任務鎖忙碌 | 團隊指令會自動等最多 30 秒。等不到就查進度，再重送同一個指令。若結束時鎖被占用，依指示對原 Run 執行 `accept-worker`，不可重派。 |
 | `unprocessed`、`needs_review`、`open_disputes` | 收件並處理留言。須檢查時加 `--close-reason`。技術異議由主控裁決，需求歧義先問作者。 |
 | 開發中 | 依 `workers`、`stale` 和剩餘輪數派工、收件。完成主控分工並解決異議後才整合。已啟動的整合只接續原 Run。 |
 | `review_controller_changes` | 先核對主控檔案差異，再確認整合或再次交接。 |

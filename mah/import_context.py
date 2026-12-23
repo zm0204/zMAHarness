@@ -131,6 +131,11 @@ def resolve(database, imports, *, link=None, now=None, entries=None):
     return _resolve(database, keys, expected=imports, link=link, now=now, entries=entries)[1]
 
 
+def plain(entries):
+    """Only the approved excerpts, without the section labels that mah adds."""
+    return "\n".join(text for items in entries for text in items)
+
+
 def display(database, joint, *, full=False):
     imports = joint.get("imports")
     if not imports:

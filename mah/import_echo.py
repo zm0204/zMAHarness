@@ -106,6 +106,22 @@ class Excerpts:
             audit.bad_line = n, error, self.text(text).encode()
 
 
+def valid_matches(matches):
+    """File names and reference labels only. A report never carries the excerpt."""
+    return (type(matches) is list and bool(matches)
+            and all(type(m) is dict and m.keys() == {"path", "reference"} and type(m["path"]) is str
+                    and m["path"].isprintable() and type(m["reference"]) is str
+                    and re.fullmatch(r"【匯入[1-3]#[1-9][0-9]*】", m["reference"]) for m in matches))
+
+
+def describe_matches(matches):
+    files = {}
+    for match in matches:
+        files.setdefault(match["path"], []).append(match["reference"])
+    return ["檔案含有匯入原文，請確認要不要保留。這是提醒，不是錯誤，不影響能不能採納。",
+            *(f"  • {path}　{'、'.join(labels)}" for path, labels in files.items())]
+
+
 def file_matches(database, joint, sealed, receipt):
     """Check bounded, authenticated candidate bytes. Never change project files."""
     if not sealed or "imports" not in joint:

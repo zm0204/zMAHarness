@@ -9,6 +9,7 @@ import test_claude_write
 from mah import delegate_workspace as dw, worker_result
 from mah.adapters.claude_print import ClaudeWriteAudit
 from mah.adapters.cli_worker import WRITE_INSTRUCTIONS
+from mah.catalog import CatalogError
 from mah.db import transaction
 from mah.delivery_service import DeliveryService
 from mah.ledger import LedgerError
@@ -249,6 +250,45 @@ class ManagedWriteTests(unittest.TestCase):
             self.assertEqual((info["requested"], info["observed"], info["mismatch"]), ("sonnet", ["different"], True))
             self.assertIn(info["message"], text)
         self.assertIn("提醒主控與作者", text)
+
+    def test_alias_and_its_full_name_are_listed_without_a_reminder(self):
+        report = self.run_worker(final=BILLING | dict(modelUsage={"claude-sonnet-5-6-20261101": {}}))
+        state, data, text = self.views()
+        for view in (report, state, data):
+            info = view["model_info"]
+            self.assertEqual((info["requested"], info["observed"], info["mismatch"]),
+                             ("sonnet", ["claude-sonnet-5-6-20261101"], False))
+            self.assertIn(info["message"], text)
+        self.assertIn("要求模型 sonnet，Claude CLI 回報模型 claude-sonnet-5-6-20261101", text)
+        self.assertNotIn("提醒主控與作者", text)
+
+    def test_only_a_catalog_alias_of_the_same_series_is_accepted(self):
+        full = "claude-sonnet-5-6"
+        cases = [
+            ("sonnet", ["claude-haiku-5-5"], "claude-print", True),
+            ("sonnet", ["claude-opus-5-6"], "claude-print", True),
+            ("opus", ["claude-opus-5-6"], "claude-print", False),
+            ("sonnet", [full, "claude-haiku-5-5"], "claude-print", True),
+            ("sonnet", ["claude-sonnetish-5"], "claude-print", True),
+            ("sonnet", ["claude-sonnet"], "claude-print", True),
+            (full, [full], "claude-print", False),
+            (full, ["claude-sonnet-5-5"], "claude-print", True),
+            (full, [full + "-20261101"], "claude-print", True),
+            ("haiku", ["claude-haiku-5-5"], "claude-print", True),  # Not in the catalog.
+            ("terra", ["gpt-6.1-terra"], "codex-exec", True),  # Not an ID this adapter accepts.
+            ("sonnet", [], "claude-print", False),
+        ]
+        for requested, observed, adapter, mismatch in cases:
+            with self.subTest(requested=requested, observed=observed):
+                info = worker_result.model_info(requested, observed, adapter)
+                self.assertEqual(info["mismatch"], mismatch)
+                self.assertEqual("提醒主控與作者" in info["message"], mismatch)
+                for name in (requested, *observed):
+                    self.assertIn(name, info["message"])
+
+    def test_unreadable_catalog_keeps_the_reminder(self):
+        with patch("mah.catalog.load_repo_catalog", side_effect=CatalogError("broken")):
+            self.assertTrue(worker_result.model_info("sonnet", ["claude-sonnet-5-6"])["mismatch"])
 
     def test_disguised_extra_field_keeps_refusal_code_without_its_value(self):
         report = self.run_worker(changes={"pass\u200bword": {"nested": "CANARY"}, "ｔｏｋｅｎ": "CANARY"})

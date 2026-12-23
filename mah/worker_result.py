@@ -304,14 +304,42 @@ def reported(directory, run):
     return report_of(document)
 
 
-def model_info(requested, models, adapter="claude-print"):
-    """Exact ID comparison only. Alias resolution would be a guess."""
+def _series(requested, observed, adapter):
+    """The catalog key shared by a requested alias and an observed full name. Anything unknown stays unmatched."""
+    from .catalog import CatalogError, load_repo_catalog
+
+    try:
+        catalog = load_repo_catalog()
+    except CatalogError:
+        return None
+    _, model, _, _ = catalog.classify_adapter_id(adapter, requested)
+    if model is None or requested not in model.aliases:
+        return None
+    keys = [m.key for m in catalog.models if observed.startswith(m.key + "-")]
+    return model.key if keys and max(keys, key=len) == model.key else None
+
+
+_CATALOG = object()
+
+
+def model_info(requested, models, adapter="claude-print", *, series=_CATALOG):
+    """List both names. Only an alias answered by one model of its own series needs no reminder.
+
+    A published report passes the series it recorded, or None if it has none, so
+    neither an older report nor a later catalog changes its text.
+    """
     if not (type(models) is list and len(models) <= 64 and all(valid_id(TARGET_ID, m) for m in models)):
         models = []
     actual = "、".join(models) or "未回報"
     if len(models) > 1:
         actual = "多個（" + actual + "）"
     mismatch = bool(models) and models != [requested]
+    if series is _CATALOG:
+        series = _series(requested, models[0], adapter) if mismatch and len(models) == 1 else None
+    if series and mismatch and len(models) == 1 and models[0].startswith(series + "-"):
+        mismatch = False
+    else:
+        series = None
     if adapter == "codex-exec":
         # Codex names no model, so there is nothing to compare. This is also where a report says who applied the edits.
         message = (f"這位是提案式 Worker，由模型提出修改，mah 檢查後套用。要求模型 {requested}，"
@@ -320,7 +348,8 @@ def model_info(requested, models, adapter="claude-print"):
         message = f"要求模型 {requested}，Claude CLI 回報模型 {actual}"
     if mismatch:
         message += "。提醒主控與作者，回報的模型名稱與要求不同，請核對。"
-    return dict(requested=requested, observed=models, mismatch=mismatch, message=message)
+    return dict(requested=requested, observed=models, mismatch=mismatch, message=message,
+                **(dict(series=series) if series else {}))
 
 
 def model_view(directory, run):

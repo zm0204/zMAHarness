@@ -11,6 +11,7 @@ import test_claude_write
 import test_joint_claude
 import test_team_parallel
 from mah import joint_service as joint, worker_result
+from mah.catalog import CatalogError
 from mah.cleanup import cleanup
 from mah.ledger import LedgerError, dump
 from test_worker_result import BILLING, SCRIPT
@@ -110,6 +111,34 @@ class PartialTeamTests(ManagedTeam):
             self.assertIn(message, report["text"])
         self.assertEqual(report["blockers"], [])
         self.assertEqual(report["report_sha256"], self.command("report")["report_sha256"])
+
+    def finished_with(self, *models):
+        self.start()
+        for role, model in zip(PATHS, models):
+            self.round(role, 1, metadata=dict(modelUsage={model: {}}))
+        (self.controller / "api.txt").write_bytes(b"new\n")
+        self.command("integrate")
+        self.command("accept")
+
+    def test_report_lists_both_names_and_only_reminds_about_another_series(self):
+        self.finished_with("claude-sonnet-5-6", "claude-haiku-5-5")
+        report = self.command("report")
+        first, second = report["text"].split("【worker-1")[1].split("【worker-2")
+        self.assertIn("要求模型 sonnet，Claude CLI 回報模型 claude-sonnet-5-6\n", first)
+        self.assertNotIn("提醒主控與作者", first)
+        self.assertIn("回報模型 claude-haiku-5-5。提醒主控與作者", second)
+        # A later catalog may no longer know the alias. The published report must not change with it.
+        with patch("mah.catalog.load_repo_catalog", side_effect=CatalogError("changed")):
+            self.assertEqual(report, self.command("report"))
+            self.command("apply", "--report-sha256", report["report_sha256"], *DECISION)
+
+    def test_earlier_report_with_the_reminder_is_returned_unchanged(self):
+        self.finished_with("claude-sonnet-5-6", "claude-sonnet-5-6")
+        with patch.object(worker_result, "_series", return_value=None):
+            old = self.command("report")
+        self.assertEqual(old["text"].count("提醒主控與作者"), 2)
+        self.assertEqual(old, self.command("report"))
+        self.command("apply", "--report-sha256", old["report_sha256"], *DECISION)
 
     def test_partial_and_blocked_rounds_continue_to_an_adopted_report(self):
         self.start()
@@ -280,6 +309,28 @@ class PartialJointTests(unittest.TestCase):
         self.assertEqual(joint.report(*j.args, summary=summary)["report_sha256"], report["report_sha256"])
         joint.apply(*j.args, decision_ref="final:accepted", reason="採納", report_sha256=report["report_sha256"])
         self.assertEqual(joint.status(*j.args)["next"], "done")
+
+    def test_earlier_single_worker_report_keeps_its_reminder(self):
+        j = self.joint
+        prepared = j.prepare()
+        j.configure_worker(prepared)
+        settings = json.loads(j.settings.read_bytes())
+        j.settings.write_text(dump(settings | dict(final=BILLING | dict(modelUsage={"claude-sonnet-5-6": {}}))), encoding="utf-8")
+        j.approve(prepared)
+        j.dispatch()
+        (Path(prepared["controller_workspace"]) / "api.txt").write_bytes(b"new\n")
+        for step in (joint.accept_worker, joint.integrate, joint.accept):
+            step(*j.args)
+        with patch.object(worker_result, "_series", return_value=None):
+            old = joint.report(*j.args)
+        self.assertIn("提醒主控與作者", old["text"])
+        self.assertEqual(old, joint.report(*j.args))
+        summary = old["receipt"]["summary"] | dict(risks=["新風險"])
+        new = joint.report(*j.args, summary=summary)
+        self.assertIn("回報模型 claude-sonnet-5-6\n", new["text"])
+        self.assertNotIn("提醒主控與作者", new["text"])
+        with patch("mah.catalog.load_repo_catalog", side_effect=CatalogError("changed")):
+            self.assertEqual(new, joint.report(*j.args))
 
     def test_partial_worker_that_fails_acceptance_cannot_be_applied(self):
         j = self.joint

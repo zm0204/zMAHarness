@@ -8,7 +8,6 @@ import sys
 
 from . import isolated_output, isolated_runner
 from .db import transaction
-from .joint_handoff import _writer
 from .ledger import IDENTIFIER, RUN_ID, LedgerError, digest, dump, timestamp, valid_id
 
 
@@ -218,11 +217,11 @@ def _registered(db, manager, parent, child):
 
 def cleanup_containers(manager, task_id, controller_id, run_id, *, lease=None):
     """Fence transfers and concurrent tests. Never dispatch or resume a test."""
-    from . import team_service as service
+    from . import team_handoff, team_service as service
 
     if not valid_id(RUN_ID, run_id):
         raise LedgerError(2, "請指定有效的 Run 代號")
-    with _writer(manager, task_id), _writer(manager, "dev-" + digest(run_id)[:48]):
+    with team_handoff.command_lock(manager, task_id, "補清自測容器", extra=[_lock_name(run_id)]):
         with service._snapshot(manager.database) as db:
             parent = service._find(manager, task_id, controller_id, lease=lease, db=db)
             if not parent or not parent["grant_id"]:
@@ -391,6 +390,15 @@ class _Session:
             return results(db, spec, self.pin, complete=True, timed=True)
 
 
+def _lock_name(run_id):
+    return "dev-" + digest(run_id)[:48]
+
+
 def run(manager, parent, child, spec, pin, receipt):
-    with _writer(manager, "dev-" + digest(pin["run_id"])[:48]):
+    from . import team_handoff
+
+    # Reaching this point again means another command already received the same Run.
+    with team_handoff.command_lock(manager, parent["team"]["task_id"], f"{spec['participant']} 的隔離自測",
+                                   task=False, extra=[_lock_name(pin["run_id"])],
+                                   advice="這一輪已收件，自測由先前的指令繼續執行，請用 mah team status 查結果"):
         return _Session(manager, parent, child, pin, receipt).execute(spec)

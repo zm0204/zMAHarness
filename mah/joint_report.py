@@ -244,10 +244,12 @@ def _team_participants(subject, summary):
             changes = subject["controller_changes"]
         else:
             part, selected = summary["workers"][role], subject["workers"][role]
-            _fields(part, "write_scope", "self_tests", "adapter", "rounds")
+            _fields(part, "write_scope", "self_tests", "adapter", "rounds", optional=("import_file_matches",))
             _fields(selected, "run_id", "round", "patch_sha256", "receipt_sha256", "changes")
             _hashes(selected)
             changes = selected["changes"]
+            if "import_file_matches" in part:
+                _check_matches(part["import_file_matches"], changes)
             rounds = part["rounds"]
             _require(_text(part["adapter"]) and type(rounds) is list and 1 <= len(rounds) <= 3, "無效的輪次紀錄")
             latest = None
@@ -345,10 +347,19 @@ def _discussion_blockers(discussion):
 def _check_model(info):
     from .worker_result import model_info
 
-    _fields(info, "requested", "observed", "mismatch", "message")
+    _fields(info, "requested", "observed", "mismatch", "message", optional=("series",))
+    # Earlier reports have no series. Never consult today's catalog for a published text.
     _require(_text(info["requested"]) and type(info["mismatch"]) is bool
-             and info in [model_info(info["requested"], info["observed"], adapter)
+             and ("series" not in info or _identifier(info["series"]))
+             and info in [model_info(info["requested"], info["observed"], adapter, series=info.get("series"))
                           for adapter in ("claude-print", "codex-exec")], "模型回報格式不符")
+
+
+def _check_matches(matches, paths=None):
+    from .import_echo import valid_matches
+
+    _require(valid_matches(matches) and (paths is None or {m["path"] for m in matches} <= set(paths)),
+             "匯入引用提醒格式不符")
 
 
 def _worker_report(row, path):
@@ -412,12 +423,15 @@ def validate_summary(row):
     for role in ("controller", "worker"):
         part, path = row[role], "summary." + role
         # Older sealed reports have no duration basis. Rebuild their original text unchanged.
-        optional = (*_METRICS, "duration_basis", "worker_report", "model_info") if role == "worker" else _METRICS
+        optional = ((*_METRICS, "duration_basis", "worker_report", "model_info", "import_file_matches")
+                    if role == "worker" else _METRICS)
         _summary_fields(part, path, "goal", "changes", "self_tests", optional=optional)
         if "duration_basis" in part:
             _require(part["duration_basis"] == "launch_to_delivery", f"{path}.duration_basis 預期 launch_to_delivery")
         if "model_info" in part:
             _check_model(part["model_info"])
+        if "import_file_matches" in part:
+            _check_matches(part["import_file_matches"])
         if "worker_report" in part:
             _worker_report(part["worker_report"], path + ".worker_report")
         _summary_text(part["goal"], path + ".goal")
@@ -562,6 +576,8 @@ def _render_checks(r, gate_issues):
 
 
 def _render_team(r):
+    from .import_echo import describe_matches
+
     s, summary = r["subject"], r["summary"]
     lines = [f"【團隊交付報告】{s['task_id']}　{r['reported_at']}"]
     if r["blockers"]:
@@ -594,6 +610,8 @@ def _render_team(r):
             lines.append(f"  • {path}　" + "、".join(edits))
         lines.extend(["修補檔 " + patch,
                       source + "　" + ("、".join(tests) or "無紀錄")])
+        if "import_file_matches" in part:
+            lines.extend(describe_matches(part["import_file_matches"]))
         for row in part.get("rounds", ()):
             change = "有改檔" if row["changed"] else "未改檔（確認輪）"
             lines.append(f"  第 {row['round']} 輪　{change}　{_usage(row, compact=compact)}")
@@ -663,6 +681,8 @@ def build_team_report(*, subject, summary, acceptance_plan, gate, acceptance, re
 
 
 def _render(r, gate_issues):
+    from .import_echo import describe_matches
+
     s, summary = r["subject"], r["summary"]
     lines = [f"【共同任務交付報告】{s['task_id']}　{r['reported_at']}", summary["goal"]]
     if r["blockers"]:
@@ -686,6 +706,8 @@ def _render(r, gate_issues):
             lines.append(part["model_info"]["message"])
         if "worker_report" in part:
             lines.append(_render_report(part["worker_report"]))
+        if "import_file_matches" in part:
+            lines.extend(describe_matches(part["import_file_matches"]))
 
     if "integration" in summary:
         lines.extend(["", "【本機整合】", _usage(summary["integration"])])

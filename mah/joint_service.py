@@ -22,10 +22,11 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+from types import SimpleNamespace
 from uuid import uuid4
 
 from . import candidate_review, collaboration, delegate_workspace as dw, import_context, joint_checkpoint
-from . import joint_report, safe_apply
+from . import import_echo, joint_report, safe_apply
 from .adapters.registry import PROPOSAL_PROFILE, WRITE_PROFILES
 from .atomic_io import atomic_write
 from .delegate_card import delegate_card_text, delegate_card_view
@@ -517,8 +518,7 @@ def accept_worker(manager, storage, task_id):
         risks=payload.get("risks", payload.get("notes")), open_questions=result["open_questions"],
         boundary_attempts=capture.get("boundary_attempts"),
     )
-    from .import_echo import file_matches
-    accepted.update(file_matches(manager.database, _scope(manager, record.card_id)["joint_task"], sealed, receipt))
+    accepted.update(import_echo.file_matches(manager.database, _scope(manager, record.card_id)["joint_task"], sealed, receipt))
     return accepted
 
 
@@ -809,7 +809,8 @@ def _elapsed(start, end):
     return (last - first).total_seconds()
 
 
-def _measured_summary(manager, record, run, sealed, summary):
+def _measured_summary(manager, record, run, sealed, summary, *, shown=None):
+    """shown is the Worker section of the current report. Its reminders are kept as published."""
     summary = joint_report.validate_summary(summary)
     worker = manager.ledger.get_run(record.worker_run_id)
     metrics = {"duration_seconds": _elapsed(worker["launched_at"], worker["finished_at"]),
@@ -819,13 +820,24 @@ def _measured_summary(manager, record, run, sealed, summary):
         # The reviewed worker archive, including this capture, was rehashed by verify_candidate.
         capture = json.loads(dw._read(sealed.path / "worker", "evidence/capture.json", check_streams=True))
         if "models_observed" in capture:
-            observed["model_info"] = model_info(record.model, capture["models_observed"], record.adapter)
+            published = dict(series=shown.get("model_info", {}).get("series")) if shown else {}
+            observed["model_info"] = model_info(record.model, capture["models_observed"], record.adapter, **published)
         for key in ("total_tokens", "cost_usd"):
             metrics[key] = capture.get(key)
     # Both evidence files were rehashed by verify_candidate. The summary author cannot set or drop this label.
     result = json.loads(dw._read(sealed.path / "worker", "evidence/result.json", 8 * 1024 * 1024, check_streams=True))
     reported = report_of(result)
-    side = {key: value for key, value in summary["worker"].items() if key not in ("worker_report", "model_info")}
+    if shown:
+        if "import_file_matches" in shown:
+            observed["import_file_matches"] = shown["import_file_matches"]
+    else:
+        # The archived copy of the Worker delivery, whose hashes verify_candidate has just rechecked.
+        receipt = json.loads(dw._read(sealed.path / "worker", "delivery.receipt.json", 32 * 1024 * 1024, check_streams=True))
+        observed.update(import_echo.file_matches(
+            manager.database, _scope(manager, record.card_id)["joint_task"],
+            SimpleNamespace(path=sealed.path / "worker"), receipt))
+    side = {key: value for key, value in summary["worker"].items()
+            if key not in ("worker_report", "model_info", "import_file_matches")}
     return summary | {
         "controller": summary["controller"] | dict.fromkeys(metrics),
         "worker": side | observed | metrics | {"duration_basis": "launch_to_delivery"}
@@ -928,15 +940,17 @@ def report(manager, storage, task_id, *, summary=None):
     if summary is None:
         summary = (previous["receipt"]["summary"] if previous else
                    _default_summary(record, _scope(manager, record.card_id)["joint_task"]))
-    measured = joint_report.validate_summary(_measured_summary(manager, record, run, sealed, summary))
-    if previous and previous["receipt"]["summary"] == measured:
+    def measure(shown=None):
+        return joint_report.validate_summary(_measured_summary(manager, record, run, sealed, summary, shown=shown))
+
+    if previous and previous["receipt"]["summary"] == measure(previous["receipt"]["summary"]["worker"]):
         receipt = previous["receipt"]
         _require(all(receipt[k] == pin[k] == v for k, v in _evidence_pins(evidence).items()),
                  "報告與目前驗收證據不符")
         built = previous
     else:
         service.journal._source_binding(service.journal._seal(view))
-        built = joint_report.build_report(**evidence, summary=measured, reported_at=now)
+        built = joint_report.build_report(**evidence, summary=measure(), reported_at=now)
     joint_report.verify_report(built)
     folder = manager._directory(run_id) / "joint"
     folder.mkdir(parents=True, exist_ok=True)

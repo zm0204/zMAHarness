@@ -14,7 +14,7 @@ import re
 from uuid import uuid4
 
 from . import delegate_workspace as dw, delivery_artifact as artifact, joint_report, joint_service
-from . import joint_recovery, safe_apply, team_dev_tests, team_discussion, team_plan, team_stage, worker_result
+from . import import_echo, joint_recovery, safe_apply, team_dev_tests, team_discussion, team_plan, team_stage, worker_result
 from .adapters.registry import WRITE_PROFILES
 from .db import connect_read_only
 from .delivery_ledger import (CLOCK_ERROR, ENDED, TEAM_ONLY, TERMINAL_EVIDENCE, JointConfirmation,
@@ -289,7 +289,7 @@ def _statement(result):
     return dict(risk=clean[0], questions=list(filter(None, clean[1:])))
 
 
-def _rounds(db, journal, parent, head, *, legacy_report=False):
+def _rounds(db, journal, parent, head, *, legacy_report=False, shown=None):
     rows = db.execute("""SELECT r.*, c.content_json, d.receipt_sha256 FROM runs r JOIN grants g USING(grant_id)
                          JOIN cards c USING(card_id) LEFT JOIN deliveries d ON d.run_id=r.run_id
                          WHERE g.approval_evidence=? AND r.dispatch_consumed=1 ORDER BY r.rowid""",
@@ -317,8 +317,12 @@ def _rounds(db, journal, parent, head, *, legacy_report=False):
         spec = next(w for w in parent["team"]["workers"] if w["participant"] == joint["participant"])
         # The absence of the capture field identifies pre-observation evidence.
         if spec["adapter"] in WRITE_PROFILES and "models_observed" in capture:
+            published = {}
+            if shown:
+                old = next((r for r in shown[joint["participant"]]["rounds"] if r["run_id"] == row["run_id"]), {})
+                published["series"] = old.get("model_info", {}).get("series")
             rounds[joint["participant"]][-1]["model_info"] = worker_result.model_info(
-                spec["model"], capture["models_observed"], spec["adapter"])
+                spec["model"], capture["models_observed"], spec["adapter"], **published)
         if changed and spec.get("dev_tests"):
             rounds[joint["participant"]][-1]["dev_tests"] = team_dev_tests.results(
                 db, spec, row, complete=True, legacy_report=legacy_report)
@@ -347,10 +351,24 @@ def _discussion(db, journal, state, *, publishing=False):
     return audit, head
 
 
-def _build(db, journal, state, reported_at, *, publishing=False, self_tests=None, legacy_report=False, details=True, measured=True):
+def _import_matches(journal, state, shown):
+    """Which file in the integrated candidate, by its Worker, still holds an imported excerpt."""
+    if shown:
+        return {role: part["import_file_matches"] for role, part in shown.items() if "import_file_matches" in part}
+    found = import_echo.file_matches(journal.database, state.parent["team"], journal._seal(state.view), state.receipt)
+    rows = found.get("import_file_matches", [])
+    owned = {role: [m for m in rows if m["path"] in side["changes"]] for role, side in state.review["workers"].items()}
+    return {role: matches for role, matches in owned.items() if matches}
+
+
+def _build(db, journal, state, reported_at, *, publishing=False, self_tests=None, legacy_report=False, details=True,
+           measured=True, shown=None):
+    """shown holds the Worker sections of a report the ledger already pins. Its reminders are kept as published."""
     audit, head = _discussion(db, journal, state, publishing=publishing)
-    rounds = _rounds(db, journal, state.parent, head, legacy_report=legacy_report)
+    rounds = _rounds(db, journal, state.parent, head, legacy_report=legacy_report, shown=shown)
     summary = joint_report.team_summary(state.parent["team"], rounds, audit, self_tests=self_tests)
+    for role, matches in _import_matches(journal, state, shown).items():
+        summary["workers"][role]["import_file_matches"] = matches
     if measured:
         summary["duration_basis"] = "launch_to_delivery"
     if details:
@@ -380,7 +398,10 @@ def _rebuild(db, journal, state, document):
     # nor costs can be supplied by the report author.
     self_tests = {role: part["self_tests"] for role, part in summary["workers"].items()}
     self_tests["controller"] = summary["controller"]["self_tests"]
-    display = dict(details="line_counts" in summary, measured="duration_basis" in summary)
+    published = _latest_joint_report(db, state.view["run_id"])
+    display = dict(details="line_counts" in summary, measured="duration_basis" in summary,
+                   shown=summary["workers"] if published and published["report_sha256"] == document["report_sha256"]
+                   else None)
     rebuilt = _build(db, journal, state, r["reported_at"], self_tests=self_tests, **display)
     if rebuilt["receipt"]["summary"]["workers"] != summary["workers"]:
         # Old output-based labels are valid only for the exact journal pin.
