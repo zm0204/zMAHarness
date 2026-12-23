@@ -121,6 +121,14 @@ class TeamTests(flows.StandInCase):
         self.send(ONE, 2, code=30)
         self.cleaned()
 
+    def test_team_post_instructions(self):
+        self.mixed()
+        self.start()
+        self.reply(ONE, edits=[edit("one.txt", ("base", "ok"))])
+        prompt = self.prompt(self.send(ONE)["run_id"])
+        self.assertIn("沒有留言時 posts 填空陣列", prompt)
+        self.assertNotIn("省略 posts", prompt)
+
     def test_codex_release(self):
         self.deny("codex-exec")
 
@@ -146,6 +154,15 @@ class AnswerTests(flows.JointCase):
             self.assertEqual(self.workspace()["one.txt"], b"base\n")
         else:
             self.assertEqual(run["state"], "DELIVERED")
+
+    def test_duplicate_completion_never_counts_or_applies(self):
+        capture, run = flows.JointProposalTests.assert_refused(
+            self, "stream_invalid", events=[dict(type="turn.completed", usage=dict(input_tokens=12, output_tokens=2))],
+            edits=[edit("one.txt", ("base", "ignored"))])
+        self.assertNotIn("total_tokens", capture)
+        self.assertEqual(capture["completion_events"], 2)
+        self.assertIn("worker_output_sha256", capture)
+        self.assertEqual(flows.worker_result.usage(self.manager.root / run["run_id"], run)["total_tokens"], "未知")
 
     def test_two_answers(self):
         self.answers(True)

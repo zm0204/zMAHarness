@@ -23,13 +23,16 @@ _LIMITS = {"kind": max(map(len, _KINDS)), "parent": 148, "summary": 512, "detail
 MAX_POSTS = 8
 # Fixed text ahead of the controller's own instructions in every round.
 AMBIGUITY_GUIDE = "規格沒寫清楚、需要自行選擇做法時，請用 ambiguity 提出問題，在 notes 寫明目前先採用的做法。\n"
-GUIDE = (
-    f"結果可省略 posts，也可附最多 {MAX_POSTS} 則公開留言。每則都要有 kind、parent"
+_POST_FIELDS = (
+    f"最多 {MAX_POSTS} 則公開留言。每則都要有 kind、parent"
     "（本輪討論可見的 ref）、summary（至多 512 字），可附 detail（至多 2048 字）。"
-    "沒有可引用的 ref 就省略 posts。一般訊息用 message，可加 to 指定 controller、worker-1 或 "
+    "{no_ref}一般訊息用 message，可加 to 指定 controller、worker-1 或 "
     "worker-2，進度用 progress。技術異議用 technical，需求歧義用 ambiguity。"
     "對未決爭議表態用 position，parent 指向該爭議。不要附私人對話、推理過程或憑證。\n"
 )
+
+GUIDE = "結果可省略 posts，也可附" + _POST_FIELDS.format(no_ref="沒有可引用的 ref 就省略 posts。")
+PROPOSAL_GUIDE = "posts " + _POST_FIELDS.format(no_ref="沒有可引用的 ref 就填空陣列。")
 
 
 def posts_schema():

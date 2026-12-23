@@ -808,7 +808,8 @@ def _round_card(manager, parent, spec, state, number, instructions):
             continue
         if child["run"] and not child["run"]["dispatch_consumed"]:
             continue
-        _require(joint["instructions"] in (_round_instructions(instructions), _legacy_instructions(instructions)),
+        _require(joint["instructions"] in (_worker_instructions(instructions, spec), _round_instructions(instructions),
+                                           _legacy_instructions(instructions)),
                  "這一輪的指示已凍結，請使用原指示重跑")
         if child["run"] and child["run"]["state"] not in ("RESERVED", "PREPARED"):
             return child, None
@@ -1328,6 +1329,12 @@ def _board(ledger, parent, db=None):
     return store, snapshot
 
 
+def _worker_instructions(instructions, worker):
+    if worker["profile"] == PROPOSAL_PROFILE:
+        return team_posts.AMBIGUITY_GUIDE + team_posts.PROPOSAL_GUIDE + instructions
+    return _round_instructions(instructions)
+
+
 def _round_instructions(instructions):
     return team_posts.AMBIGUITY_GUIDE + _legacy_instructions(instructions)
 
@@ -1344,7 +1351,8 @@ def _render(board, participant, count, budget):
 
 
 def _round_discussion(ledger, parent, participant, instructions):
-    instructions = _round_instructions(instructions)
+    worker = next(w for w in parent["team"]["workers"] if w["participant"] == participant)
+    instructions = _worker_instructions(instructions, worker)
     budget = team_plan.discussion_budget(ledger, parent["grant_id"], participant=participant,
                                          instructions=instructions)
     _, snapshot = _board(ledger, parent)
@@ -1374,7 +1382,7 @@ def _check_publication_budget(team, board):
         if worker["max_rounds"] > 1:
             roles.append(worker["participant"])
         inputs = [dict(participant=p, round=1) for p in sorted(roles)]
-        fixed = team_plan._round_bytes(team, worker, worker["max_rounds"], inputs, _round_instructions(""), b"")
+        fixed = team_plan._round_bytes(team, worker, worker["max_rounds"], inputs, _worker_instructions("", worker), b"")
         budget = (team["max_task_bytes"] - len(fixed) - 1024 - team_plan._feedback_reserve(worker)
                   - import_context.overhead(team))
         _render(board, worker["participant"], len(board.records), budget)

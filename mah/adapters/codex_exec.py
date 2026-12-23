@@ -383,6 +383,8 @@ class CodexExecAdapter(CliWorkerAdapter):
         if audit.bad_line is not None:
             number, error, _ = audit.bad_line
             return None, "stream_invalid", [dict(field=f"輸出第 {number} 行", problem=error)]
+        if audit.completions > 1:
+            return None, "stream_invalid", [dict(field="turn.completed", problem="重複出現，用量未知")]
         if audit.error is not None:
             return None, "cli_reported_error", [dict(field=audit.error[0], problem=worker_result._name(audit.error[1]))]
         if exit_code != 0:
@@ -485,6 +487,7 @@ class CodexProposalAudit:
         self.bad_line = None
         self.boundary_attempts = 0
         self.completed = False
+        self.completions = 0
         self.error = None
         self.message = None
         self._first_answer = None
@@ -528,8 +531,12 @@ class CodexProposalAudit:
             elif name == "agent_message" and kind == "item.completed":
                 self._message(_text(item.get("text")))
         elif kind == "turn.completed":
+            self.completions += 1
             self.completed = True
-            self.usage = event.get("usage")
+            self.usage = event.get("usage") if self.completions == 1 else None
+            if self.completions > 1:
+                self.evidence["completion_events"] = self.completions
+                self.evidence.setdefault("duplicate_completion_line", self._line)
         elif kind in ("turn.failed", "error"):
             detail = event.get("error") if kind == "turn.failed" else event
             text = detail.get("message") if isinstance(detail, dict) else None
