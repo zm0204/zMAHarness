@@ -355,11 +355,20 @@ def total_usage(rows):
     known = {key: [row[key] for row in rows if row[key] != UNKNOWN] for key in ("total_tokens", "cost_usd")}
     total = dict(total_tokens=sum(known["total_tokens"]) if known["total_tokens"] else UNKNOWN,
                  cost_usd=round(sum(known["cost_usd"]), 6) if known["cost_usd"] else UNKNOWN)
-    unknown = len(rows) - len(known["cost_usd"])
-    text = f"{len(rows)} 次真實派工合計，" + usage_text(total)
-    if unknown and known["cost_usd"]:
-        text += f"，另有 {unknown} 次沒有回報費用"
-    return total | dict(runs=len(rows), unknown_cost_runs=unknown, message=text)
+    missing = {key: len(rows) - len(values) for key, values in known.items()}
+
+    def describe_column(key, label, unit):
+        if not known[key]:
+            return f"{label} {UNKNOWN}"
+        value = f"{total[key]} {unit}"
+        if missing[key]:
+            return f"{label}已知小計 {value}，另有 {missing[key]} 次未回報{label}"
+        return f"{label} {value}"
+
+    text = "，".join((f"{len(rows)} 次真實派工合計", describe_column("total_tokens", "用量", "tokens"),
+                     describe_column("cost_usd", "費用", "美元")))
+    return total | dict(runs=len(rows), unknown_token_runs=missing["total_tokens"],
+                        unknown_cost_runs=missing["cost_usd"], message=text)
 
 
 def failure(directory, run):

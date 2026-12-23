@@ -423,5 +423,6 @@ class UsageTests(unittest.TestCase):
         self.assertIsNone(worker_result.total_usage([]))
         total = worker_result.total_usage([known, known | dict(cost_usd=0.2), unknown])
         self.assertEqual((total["total_tokens"], total["cost_usd"], total["unknown_cost_runs"]), (10, 0.3, 1))
-        self.assertIn("另有 1 次沒有回報費用", total["message"])
+        self.assertIn("費用已知小計 0.3 美元，另有 1 次未回報費用", total["message"])
+        self.assertIn("用量已知小計 10 tokens，另有 1 次未回報用量", total["message"])
         self.assertEqual(worker_result.total_usage([unknown])["cost_usd"], "未知")
