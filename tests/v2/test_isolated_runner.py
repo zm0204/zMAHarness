@@ -134,6 +134,20 @@ class IsolatedRunnerTests(unittest.TestCase):
         self.engine = Engine()
         self.call.side_effect = self.engine
 
+    def test_mount_sources_and_home_are_masked_in_output(self):
+        def emit(argv, **kwargs):
+            if argv[5] == "exec" and ir._PROBE not in argv:
+                root = str(kwargs["cwd"])
+                self.engine.stdout = (root + r"/work C:\Users\Example /mnt/c/Users/Example"
+                                      r" /run/desktop/mnt/host/c/Users/Example" + "\nOK").encode()
+            return self.engine(argv, **kwargs)
+
+        self.call.side_effect = emit
+        with patch.object(Path, "home", return_value=Path(r"C:\Users\Example")):
+            result = self.runner().run("unit")
+        self.assertTrue(result["output_redacted"])
+        self.assertEqual(result["output_tail"], "[STAGING]/work [HOME] [HOME] [HOME]\nOK")
+
     def test_only_staged_copy_exact_flags_clean_process_and_no_acceptance(self):
         self.engine.stdout = b"x" * (16 * 1024)
         self.engine.stderr = b"end"

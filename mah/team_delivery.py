@@ -327,7 +327,8 @@ def _build(db, journal, state, reported_at, *, publishing=False, self_tests=None
     audit, head = _discussion(db, journal, state, publishing=publishing)
     rounds = _rounds(db, journal, state.parent, head)
     summary = joint_report.team_summary(state.parent["team"], rounds, audit, self_tests=self_tests)
-    return joint_report.build_team_report(**_acceptance(state), summary=summary, reported_at=reported_at)
+    return joint_report.build_team_report(**_acceptance(state), summary=summary, reported_at=reported_at,
+                                          imports=state.parent["team"].get("imports"))
 
 
 def _document(journal, run_id, report_sha):

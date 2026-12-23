@@ -2,6 +2,7 @@
 from codecs import getincrementaldecoder
 from contextlib import contextmanager
 import os
+from pathlib import Path
 import re
 from threading import Thread
 from unicodedata import category, normalize
@@ -27,9 +28,34 @@ def _clean(text, *, inspect=False):
                    for c in text if category(c) not in ("Cc", "Cf", "Zl", "Zp") or c == "\t")
 
 
-def read_tail(stream):
+def _paths(staging, home):
+    """Native, slash-normalized, WSL and Docker Desktop bind-source spellings."""
+    replacements = {}
+    for original, label in ((home, "[HOME]"), (staging, "[STAGING]")):
+        path = str(original).replace("\\", "/").rstrip("/")
+        if not path:
+            continue
+        forms = {path}
+        drive = re.match(r"^(?:([a-z]):|/mnt/([a-z]))(/.*)$", path, re.I)
+        if drive:
+            letter = (drive[1] or drive[2]).lower()
+            forms.update(prefix + letter + drive[3] for prefix in
+                         ("/mnt/", "/host_mnt/", "/run/desktop/mnt/host/", "/"))
+            forms.add(letter + ":" + drive[3])
+        for form in forms:
+            for value in (form, form.replace("/", "\\"), form.replace("/", "\\\\")):
+                replacements[value.casefold()] = label
+                replacements[value.replace(" ", r"\040").casefold()] = label
+    if not replacements:
+        return None
+    pattern = re.compile("|".join(map(re.escape, sorted(replacements, key=len, reverse=True))), re.I)
+    return lambda line: pattern.sub(lambda m: replacements.get(m[0].casefold(), "[PATH]"), line)
+
+
+def read_tail(stream, *, staging=None):
     """Read bounded line fragments; retain masking state even past eviction."""
     decoder = getincrementaldecoder("utf-8")("surrogateescape")
+    redact_paths = _paths(staging, Path.home()) if staging is not None else None
     tail = bytearray()
     previous = context = ""
     in_key = mask = redacted = sanitized = truncated = False
@@ -51,6 +77,10 @@ def read_tail(stream):
         line = previous + clean
         # Fold long whitespace runs before eviction, e.g. token ... =value.
         inspected = re.sub(r"\s+", " ", context + _clean(normalize("NFKC", text), inspect=True))
+        if redact_paths:
+            masked = redact_paths(line)
+            redacted |= masked != line
+            line, inspected = masked, redact_paths(inspected)
         mask |= in_key
         for form in (line,) if line == inspected else (line, inspected):
             for marker in _KEY.finditer(form):
@@ -80,7 +110,7 @@ def read_tail(stream):
 
 
 @contextmanager
-def capture_output(report):
+def capture_output(report, *, staging=None):
     """One OS pipe for both streams. subprocess.run only waits on the CLI.
 
     The timeout remains independent of pipe readiness, even under continuous
@@ -92,7 +122,7 @@ def capture_output(report):
     def drain():
         try:
             with os.fdopen(read_fd, "rb") as stream:
-                result.update(read_tail(stream))
+                result.update(read_tail(stream, staging=staging))
         except OSError:
             pass  # No result: caller fails closed.
 

@@ -101,13 +101,19 @@ class IndexItem:
         _identifier(self.item_id)
 
 
+def retention_elapsed(end, now, days=RETENTION_DAYS):
+    """The boundary is inclusive, measured in elapsed UTC days."""
+    end, now = _utc(end), _utc(now)
+    return end is not None and now is not None and now - end > timedelta(days=days)
+
+
 def _task_evidence(task, now, locks):
     end = _utc(task.finished_at)
     if end is None:
         locks.add("finished_at_unknown")
     elif end > now:
         locks.add("finished_in_future")
-    elif now - end <= timedelta(days=RETENTION_DAYS):
+    elif not retention_elapsed(end, now):
         locks.add("retention_window")
     evidence = dict(task_id=task.task_id, finished_at=_stamp(end))
     rejected = _observation(task.rejected)

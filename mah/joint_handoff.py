@@ -186,6 +186,15 @@ def transfer(manager, storage, task_id, *, controller, to, operation_id, lease=N
         return _result(candidate)
 
 
+def _references(database, db, saved, *, full=False):
+    from .import_context import display
+    card = db.execute("SELECT content_json FROM cards WHERE content_sha256=?", (saved["card_sha256"],)).fetchone()
+    if not card or sha256(card[0].encode()).hexdigest() != saved["card_sha256"]:
+        return {}
+    joint = json.loads(card[0])["delivery_scope"]["joint_task"]
+    return display(database, joint, full=full)
+
+
 def _takeover(manager, storage, head, events, saved, controller, lease, intent=None, *, restore=False):
     from . import joint_recovery
     from .joint_observation import observe, plan, restore_report
@@ -204,6 +213,8 @@ def _takeover(manager, storage, head, events, saved, controller, lease, intent=N
                                     reasons=["clock_error"], requires_user_approval=False,
                                     redispatch_requires_user_approval=True)
     result = _result(head) | plan(manager, snapshot, events[-1][0], head, presented, intent)
+    if "imports" in snapshot.status:
+        result.update(imports=snapshot.status["imports"], reference_text=snapshot.status["reference_text"])
     if restore:
         restore_report(storage, snapshot, result)
     review = joint_checkpoint.review(snapshot.status, result["packet"], head)
@@ -234,8 +245,11 @@ def takeover(manager, storage, task_id, *, controller, lease=None, intent=None, 
             _present(head, controller, lease)
             closed = _closed(db, head, saved)
             if closed:
-                return closed
-        return _takeover(manager, storage, head, events, saved, controller, lease, intent, restore=restore)
+                return closed | _references(manager.database, db, saved)
+        result = _takeover(manager, storage, head, events, saved, controller, lease, intent, restore=restore)
+        if result["next"] in ("recover_apply", "clock_error"):
+            result.update(_references(manager.database, db, saved, full=True))
+        return result
 
 
 def _terminal(db, tid, saved):
@@ -367,6 +381,15 @@ def _command(manager, storage, args, invoke):
             if action in ("status", "takeover"):
                 return _team_marker(tid)
             raise LedgerError(10, "團隊任務不能用單一 Worker 指令操作，請依團隊卡確認下一步")
+        from . import task_archive
+        archived = task_archive.lookup(db, tid)
+        if archived:
+            head, _, _ = _journal(db, tid)
+            if head and (action != "status" or args.controller or args.lease):
+                _present(head, args.controller, args.lease)
+            if action in ("status", "report"):
+                return task_archive.display(archived, manager.database, report=action == "report")
+            task_archive.block(archived)
     confirmation = getattr(args, "confirm_controller_sha256", None)
     if action == "handoff":
         return transfer(manager, storage, tid, controller=args.controller, to=args.to,
@@ -383,7 +406,7 @@ def _command(manager, storage, args, invoke):
             head, _, saved = _journal(db, tid)
             if head:
                 return dict(task_id=tid, controller=head.controller_id, epoch=head.handoff_epoch,
-                            next=_terminal(db, tid, saved) or "takeover")
+                            next=_terminal(db, tid, saved) or "takeover") | _references(manager.database, db, saved)
         return invoke()
     reading = action == "status"
     with nullcontext() if reading else _writer(manager, tid):
@@ -393,6 +416,11 @@ def _command(manager, storage, args, invoke):
             head, events, saved = _journal(db, tid)
             if head:
                 _present(head, args.controller, args.lease)
+            if action == "report" and not getattr(args, "summary_file", None) and (head or not args.lease):
+                previous = task_archive.decided_report(manager, db, tid, 1, saved["card_sha256"] if saved else None)
+                if previous:
+                    return previous
+            if head:
                 require(action not in ("prepare", "dispatch"),
                         "Redispatch requires separate user approval and a new card")
                 if action in ("reject", "apply"):
@@ -561,6 +589,9 @@ def _direct_binding(db, args):
     scope = content.get("delivery_scope") or {}
     joint = scope.get("joint_task")
     team = isinstance(joint, dict) and joint.get("version") == 2
+    if joint:
+        from . import task_archive
+        task_archive.block(task_archive.lookup(db, row["task_key"]))
     if team:
         if joint.get("kind") not in ("round", "integration"):
             raise LedgerError(10, "團隊授權不能直接派工，請先依團隊卡建立輪次卡")

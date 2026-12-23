@@ -434,6 +434,7 @@ class CliWorkerAdapter:
         model, effort = run["model_requested"], run["effort_requested"]
         team_round = _team_kind({"delivery_scope": scope}) == "round"
         argv = self.build_write_argv(executable, run_id=run_id, model=model, effort=effort, team_round=team_round)
+        transient = "imports" in scope.get("joint_task", {})
         prompt = (task + b"\n\n" + (
             "只用 Read 與 Edit 在核准範圍內工作。用 StructuredOutput 回傳單一結果，"
             "commands_run 必須是空陣列。\n").encode())
@@ -444,20 +445,24 @@ class CliWorkerAdapter:
         metadata = dict(**binding, argv=list(argv), cwd=str(cwd), workspace_path=str(cwd),
             workspace_format=scope["workspace_format"], template=run["template"], timeout_s=timeout_s,
             authorization_sha256=digest(auth), snapshot_receipt_sha256=snapshot.receipt_sha256,
-            cli_version=version, stdin_file=prompt_path.name, prompt_sha256=sha256(prompt).hexdigest())
+            cli_version=version, stdin_file=None if transient else prompt_path.name,
+            prompt_sha256=sha256(prompt).hexdigest())
         plan = InvocationPlan(run_id, argv, cwd, run["workspace_kind"], timeout_s, dw.canonical(metadata),
                               snapshot.receipt_sha256, run["task_sha256"], model, effort, run["template"], prompt_path)
         self.check_write(plan, team_round=team_round)
         manager = self.manager
         audit = self.write_audit(cwd, version, team_round=team_round)
         with TemporaryDirectory(prefix="delegate-stream-") as temporary:
+            # Keep referenced text out of the Run directory and its sealed evidence.
+            if transient:
+                prompt_path = Path(temporary) / prompt_path.name
             _publish(prompt_path, prompt)
             launch_scope = manager.claim_launch(run_id, invocation=plan.metadata)
             termination = None
             try:
                 require_bound_workspace(cwd, launch_scope)
                 with manager.write_guard(run_id):
-                    owner, exit_code, termination = self._run_write(plan, audit, Path(temporary))
+                    owner, exit_code, termination = self._run_write(plan, audit, Path(temporary), prompt_path=prompt_path)
                 if termination == "not_started":
                     return service.result(run_id) | audit.counts()
                 failure = audit.failure
@@ -506,7 +511,7 @@ class CliWorkerAdapter:
             report["notice"] = f"Worker 嘗試存取範圍外 {audit.boundary_attempts} 次，皆被擋下"
         return report
 
-    def _run_write(self, plan, audit, folder):
+    def _run_write(self, plan, audit, folder, *, prompt_path=None):
         if sys.platform not in ("win32", "linux"):
             raise LedgerError(17, "Claude 寫入需要 Windows 或 Linux 的程序樹隔離")
         windows = os.name == "nt"
@@ -521,7 +526,7 @@ class CliWorkerAdapter:
             else:
                 raise ProtocolError("Claude tree-empty marker already exists")
             argv += ["--tree-empty-file", str(tree_empty)]
-        argv += ["--prompt-file", str(plan.stdin_file), *plan.argv]
+        argv += ["--prompt-file", str(prompt_path or plan.stdin_file), *plan.argv]
         out_path, err_path = folder / "stdout", folder / "stderr"
         deadline = self._clock() + plan.timeout_s
         termination = "exited"

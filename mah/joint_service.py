@@ -24,9 +24,10 @@ import shutil
 import subprocess
 from uuid import uuid4
 
-from . import candidate_review, collaboration, delegate_workspace as dw, joint_checkpoint, joint_report, safe_apply
+from . import candidate_review, collaboration, delegate_workspace as dw, import_context, joint_checkpoint
+from . import joint_report, safe_apply
 from .atomic_io import atomic_write
-from .delegate_card import delegate_card_text
+from .delegate_card import delegate_card_text, delegate_card_view
 from .delegate_prepare import check_t5_cooldown, check_write_version, claude_write_adapter
 from .db import connect_read_only
 from .delivery_artifact import DeliveryLimits, check_state_path, _modes, _authorization as artifact_authorization
@@ -106,13 +107,16 @@ def normalize_plan(items):
 
 def card_text(manager, card_id):
     content = json.loads(manager.ledger.get_card(card_id)["content_json"])
-    return delegate_card_text(content)
+    return delegate_card_text(content, database=manager.database)
 
 
 def prepare(manager, storage, repo, *, task_id, task, controller_files, worker_files, shared=(),
             acceptance_plan, ttl_minutes=120, timeout_seconds=None, worker_adapter="fake", worker_model=None,
-            worker_effort=None, config=None):
+            worker_effort=None, config=None, import_refs=None):
     """Reserve the pair, then create (but never approve) the joint card."""
+    from . import task_archive
+    with closing(connect_read_only(manager.database)) as db:
+        task_archive.block(task_archive.lookup(db, task_id))
     controller_files, worker_files, shared = list(controller_files), list(worker_files), list(shared)
     check_state_path(manager.database.parent, [*controller_files, *worker_files, *shared], joint=task_id)
     plan = normalize_plan(acceptance_plan)
@@ -122,6 +126,14 @@ def prepare(manager, storage, repo, *, task_id, task, controller_files, worker_f
     _require(type(timeout_seconds) is int and 1 <= timeout_seconds <= limit,
              f"Worker 逾時必須是 1～{limit} 的整數秒數", 2)
     target = {}
+    imports = import_context.prepare(manager.ledger, import_refs)
+    if imports:
+        limit = collaboration._MAX_TASK_BYTES
+        if config:
+            limit = min(limit, config.values["limits"]["max_task_bytes"])
+        extra = import_context.overhead(dict(version=1, imports=imports))
+        _require(len(task) + extra <= limit, "任務與參考資料合計超過任務輸入上限，請縮短任務或減少引用", 16)
+        target["imports"] = imports
     if worker_adapter == "claude-print":
         _require(config is not None and worker_model is not None and worker_effort is not None,
                  "claude-print 需要本機設定、--worker-model 及 --worker-effort", 2)
@@ -131,8 +143,10 @@ def prepare(manager, storage, repo, *, task_id, task, controller_files, worker_f
         check_t5_cooldown(config, now=_now(manager))
         adapter = claude_write_adapter(config, worker_model, worker_effort)
         check_write_task(task, adapter.max_task_bytes)
+        if imports:
+            _require(len(task) + extra <= adapter.max_task_bytes, "任務與參考資料超過 Worker 上限", 16)
         version = check_write_version(adapter, config, repo, storage, manager.root)
-        target = dict(adapter=adapter.id, model=worker_model, effort=worker_effort, cli_version=version)
+        target.update(adapter=adapter.id, model=worker_model, effort=worker_effort, cli_version=version)
     else:
         _require(worker_adapter == "fake" and worker_model is None and worker_effort is None,
                  "只有明確指定 claude-print 才能選擇 Worker 模型與思考程度", 2)
@@ -147,8 +161,8 @@ def prepare(manager, storage, repo, *, task_id, task, controller_files, worker_f
     )
     state = {"version": 1, "task_id": task_id, "card_id": proposal.card_id, "card_sha256": proposal.card_sha256}
     _save(storage, task_id, state)
-    return state | {"controller_workspace": str(pair.controller.workspace),
-                    "card_text": card_text(manager, proposal.card_id)}
+    content = json.loads(manager.ledger.get_card(proposal.card_id)["content_json"])
+    return state | {"controller_workspace": str(pair.controller.workspace)} | delegate_card_view(content, manager.database)
 
 
 def _can_continue(record, now, *, verified=False):
@@ -209,11 +223,17 @@ def status(manager, storage, task_id, *, include_checkpoint=False):
 
 
 def _status(manager, storage, task_id, include_checkpoint):
+    from . import task_archive
+    with closing(connect_read_only(manager.database)) as db:
+        archived = task_archive.lookup(db, task_id)
+        if archived and archived["kind"] == "joint":
+            return task_archive.display(archived, manager.database)
     state = _load(storage, task_id)
     joint = collaboration.inspect_joint_task(manager, storage, card_id=state["card_id"])
     now = timestamp(_now(manager))
     out = {"task_id": task_id, "card_id": state["card_id"], "joint": asdict(joint),
            "controller_workspace": None, "integration": None, "applied": None}
+    out.update(import_context.display(manager.database, _scope(manager, state["card_id"])["joint_task"], full=True))
     try:
         _, pair = collaboration.open_joint_pair(manager, storage, card_id=state["card_id"])
     except LedgerError:
@@ -544,6 +564,7 @@ def _integration_proposal(record, joint, sealed, snapshot):
         "integrated_review_sha256": sealed.receipt_sha256,
         "integrated_task_sha256": sealed.task_sha256,
         "integrated_review_path": str(sealed.path),
+        **({"imports": joint["imports"]} if "imports" in joint else {}),
         "joint_card_id": record.card_id,
         "joint_card_sha256": record.card_sha256,
         "joint_grant_id": record.grant_id,
@@ -847,7 +868,8 @@ def _report_evidence(record, scope, view, receipt, check, verified, tests):
         "verification_receipt_sha256": verified["verification_receipt_sha256"],
         "tests": joint_report.project_tests(tests),
     }
-    return sealed, dict(subject=subject, acceptance_plan=plan, gate=gate, acceptance=acceptance)
+    return sealed, dict(subject=subject, acceptance_plan=plan, gate=gate, acceptance=acceptance,
+                        imports=scope["joint_task"].get("imports"))
 
 
 def _evidence_pins(evidence):

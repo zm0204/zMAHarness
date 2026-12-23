@@ -19,7 +19,7 @@ PROVIDER = dev.ready_image
 TEST = dict(test_id="unit", path="test_index.py")
 
 
-class DevelopmentTests(TeamCase):
+class DevelopmentCase(TeamCase):
     def setUp(self):
         super().setUp()
         self.image = self.enterContext(patch.object(dev, "ready_image", return_value=IMAGE))
@@ -76,6 +76,8 @@ class DevelopmentTests(TeamCase):
             options = ["--confirm-controller-sha256", view["controller_review_sha256"]]
         self.assertEqual(self.call("integrate", *options)["gate"], "ready")
 
+
+class DevelopmentTests(DevelopmentCase):
     def test_disabled_preserves_card_task_receipts_and_report(self):
         del self.workers[0]["dev_tests"]
         self.start()
@@ -165,6 +167,8 @@ class DevelopmentTests(TeamCase):
         self.assertIn("自測結果", prompt)
         self.assertIn("unit　failed", prompt)
         self.assertIn("AssertionError: 1 != 2", prompt)
+        for table, column in (("cards", "content_json"), ("grants", "dispatch_scope_json")):
+            self.assertFalse(self.query(f"SELECT 1 FROM {table} WHERE {column} LIKE '%AssertionError%'"))
         (self.controller / "main.txt").write_bytes(b"main")
         self.call("integrate")
         self.call("accept")
@@ -324,6 +328,11 @@ class DevelopmentTests(TeamCase):
 
         def during(step):
             if step == "test":
+                status = self.call("status")
+                self.assertIn("accept-worker", status["next_step"])
+                self.assertIn(run, status["next_step"])
+                self.assertIn("mah team dispatch", status["message"])
+                self.assertIn("--worker worker-2 --round 1", status["message"])
                 self.publish(dict(kind="contract", summary="concurrent", detail="new detail"), "new")
                 self.dispatch(1, TWO, {"two.txt": "second"})
                 self.receive(run, code=30)

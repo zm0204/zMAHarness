@@ -20,13 +20,13 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
-from tempfile import TemporaryDirectory
 import unicodedata
 from uuid import uuid4
 
 from . import delegate_workspace as dw
 from .delivery_protocol.validator import decode_json
 from .isolated_output import capture_output
+from .isolated_staging import staging
 
 
 RESTRICTED = "僅受限實作與討論"
@@ -310,7 +310,7 @@ class _Docker:
                     "-c", _TEST, "/work/" + test.path]
             report["evidence"]["test_argv_sha256"] = _digest(args)
             report["status"] = "unknown"
-            with capture_output(report) as output:
+            with capture_output(report, staging=self.root) as output:
                 code = self.call(args, output=output)
             _require(report["output_tail"] is not None, "output_capture_failed")
             _require(code in (0, 10, 5), "test_execution_unknown")
@@ -365,7 +365,7 @@ class IsolatedRunner:
             return dict(cleanup="rejected", reason="invalid_container_name")
         try:
             parent = _staging_parent(self._snapshot, self._staging_root)
-            with TemporaryDirectory(dir=parent) as root:
+            with staging(parent) as root:
                 _Docker(dw._directory(root), self._untrusted).remove(name)
             return dict(cleanup="removed", reason=None)
         except _Blocked as exc:
@@ -423,20 +423,10 @@ class IsolatedRunner:
             paths = dw._paths(self._inputs + selected)
             _require(set(paths) <= allowed, "input_outside_scope")
             staging_parent = _staging_parent(self._snapshot, self._staging_root)
-            tmp = TemporaryDirectory(dir=staging_parent)
-            cleanup_error = None
-            try:
-                root = dw._directory(tmp.name)
+            with staging(staging_parent) as root:
                 inputs = _stage(self._snapshot, receipt, base, paths, root / "work", expected_hashes)
                 _Docker(root, self._untrusted).execute(self._image, inputs, test, report, before_create)
                 _require(report["cleanup"] == "removed", "cleanup_unconfirmed")
-            finally:
-                try:
-                    tmp.cleanup()
-                except OSError as exc:
-                    cleanup_error = exc
-            if cleanup_error is not None:
-                raise cleanup_error
             report["mode"] = ISOLATED
         except _Blocked as exc:
             report["reason"] = str(exc)

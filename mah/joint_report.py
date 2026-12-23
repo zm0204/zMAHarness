@@ -589,7 +589,7 @@ def _render_team(r):
     return "\n".join(lines)
 
 
-def build_team_report(*, subject, summary, acceptance_plan, gate, acceptance, reported_at):
+def build_team_report(*, subject, summary, acceptance_plan, gate, acceptance, reported_at, imports=None):
     """Only unresolved discussions may block an otherwise verified team report."""
     _team_participants(subject, summary)
     _require(not _check_gate(gate, digest(subject)) and gate["override"] is None,
@@ -597,7 +597,7 @@ def build_team_report(*, subject, summary, acceptance_plan, gate, acceptance, re
     issues = _check_acceptance(acceptance, acceptance_plan, subject, gate, _time(reported_at))
     _require(not issues, "、".join(issues))
     blockers = _discussion_blockers(summary["discussion"])
-    return _pack(_TEAM, subject, summary, acceptance_plan, gate, acceptance, reported_at, blockers, [])
+    return _pack(_TEAM, subject, summary, acceptance_plan, gate, acceptance, reported_at, blockers, [], imports)
 
 
 def _render(r, gate_issues):
@@ -636,7 +636,7 @@ def _render(r, gate_issues):
     return "\n".join(lines)
 
 
-def build_report(*, subject, summary, acceptance_plan, gate, acceptance, reported_at):
+def build_report(*, subject, summary, acceptance_plan, gate, acceptance, reported_at, imports=None):
     """Return detached JSON. None denotes missing gate or acceptance evidence.
 
     A malformed record raises ReportError. A well-formed negative report has
@@ -646,20 +646,28 @@ def build_report(*, subject, summary, acceptance_plan, gate, acceptance, reporte
     summary = validate_summary(summary)
     gate_issues = _check_gate(gate, digest(subject))
     issues = gate_issues + _check_acceptance(acceptance, acceptance_plan, subject, gate, _time(reported_at))
-    return _pack("joint-report-v1", subject, summary, acceptance_plan, gate, acceptance, reported_at, issues, gate_issues)
+    return _pack("joint-report-v1", subject, summary, acceptance_plan, gate, acceptance, reported_at,
+                 issues, gate_issues, imports)
 
 
-def _pack(kind, subject, summary, acceptance_plan, gate, acceptance, reported_at, issues, gate_issues):
+def _pack(kind, subject, summary, acceptance_plan, gate, acceptance, reported_at, issues, gate_issues, imports):
     receipt = dict(format=kind, reported_at=reported_at, subject=subject, acceptance_execution=_LOCAL_ACCEPTANCE,
                    summary=summary, acceptance_plan=acceptance_plan, gate=gate, acceptance=acceptance,
                    subject_sha256=digest(subject), plan_sha256=digest(acceptance_plan),
                    gate_sha256=digest(gate) if gate else None,
                    acceptance_sha256=digest(acceptance) if acceptance else None, blockers=issues)
+    if imports is not None:
+        from .import_context import valid_metadata
+        _require(valid_metadata(imports), "匯入參考資料格式錯誤")
+        receipt["imports"] = imports
     return _seal(receipt, gate_issues)
 
 
 def _seal(receipt, gate_issues):
     text = _render_team(receipt) if receipt["format"] == _TEAM else _render(receipt, gate_issues)
+    if "imports" in receipt:
+        from .import_context import summary
+        text += "\n\n" + summary(receipt["imports"])
     receipt["text_sha256"] = sha256(text.encode("utf-8")).hexdigest()
     return dict(text=text, receipt=json.loads(_canonical(receipt)), report_sha256=digest(receipt))
 
@@ -689,7 +697,7 @@ def verify_report(report):
     keys = ("subject", "summary", "acceptance_plan", "gate", "acceptance", "reported_at")
     _require(type(receipt) is dict and receipt.keys() >= set(keys), "報告收據不完整")
     build = build_team_report if receipt.get("format") == _TEAM else build_report
-    expected = build(**{k: receipt[k] for k in keys})
+    expected = build(**{k: receipt[k] for k in keys}, imports=receipt.get("imports"))
     if "acceptance_execution" not in receipt:
         expected = _legacy_report(expected)
     _require(_canonical(report) == _canonical(expected), "交付報告、收據或雜湊不符")

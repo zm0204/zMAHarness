@@ -130,7 +130,10 @@ class StageTwoTests(unittest.TestCase):
                     if result is not None:
                         publish(job, 'result.md', result.replace(f'# {task_id}\n', f'# {run_id}\n', 1))
                     publish(job, 'DONE', (done or run_id) + '\n')
-                outcome = self.run_task(MockAntigravity(invalid), task_id)
+                # Keep the simulated deadline beyond real file timestamps, even on slow disks.
+                with patch("handoff_sim.time", wraps=time) as clock:
+                    clock.time.return_value = 4102444800  # 2100-01-01 UTC
+                    outcome = self.run_task(MockAntigravity(invalid), task_id)
                 self.assertEqual(outcome.status, 'INVALID_RESULT')
                 self.assertIn(reason, outcome.detail)
 

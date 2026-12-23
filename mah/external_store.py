@@ -4,7 +4,7 @@ The local state directory is trusted, like the mah ledger. The per-store seal
 detects edits to a review (including replaced digests). It cannot authenticate
 the operator or defend against replacement/rollback of the entire store.
 """
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, ExitStack
 from dataclasses import asdict
 import hmac
 import json
@@ -35,7 +35,7 @@ def _regular(path):
 
 
 @contextmanager
-def _transaction(state: Path, *, create=False):
+def _transaction(state: Path, *, create=False, readonly=False):
     directory = state / "external-import"
     try:
         info = directory.lstat()
@@ -52,11 +52,12 @@ def _transaction(state: Path, *, create=False):
     for suffix in ("-journal", "-wal", "-shm"):
         _regular(directory / (path.name + suffix))
 
-    with closing(sqlite3.connect(path)) as db, db:
+    location = path.as_uri() + "?mode=ro" if readonly else path
+    with closing(sqlite3.connect(location, uri=readonly)) as db, db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA secure_delete=ON")
         # Take the writer lock *before* checking issuance, even across processes.
-        db.execute("BEGIN IMMEDIATE")
+        db.execute("BEGIN" if readonly else "BEGIN IMMEDIATE")
         if create:
             db.execute("CREATE TABLE IF NOT EXISTS store (id INTEGER PRIMARY KEY, seed BLOB NOT NULL)")
             db.execute("""CREATE TABLE IF NOT EXISTS reviews (
@@ -68,7 +69,7 @@ def _transaction(state: Path, *, create=False):
         if not row or type(row[0]) is not bytes or len(row[0]) != 32:
             raise ReviewError(_INVALID)
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version == 0:
+        if version == 0 and not readonly:
             # One-time upgrade of stores created before the independent receipt.
             # Never recreate a missing receipt from a review after this migration.
             db.execute("CREATE TABLE consumed (review_id TEXT PRIMARY KEY, seal BLOB NOT NULL)")
@@ -175,19 +176,25 @@ def review_command(state, args, *, mode):
         raise ReviewError(_UNKNOWN)
     if args.action == "approve" and mode == "manual_cli":
         _confirm_in_terminal(state, args)
-    with _transaction(state) as (db, seed):
+    with ExitStack() as locks, _transaction(state) as (db, seed):
         proposal, context = _load(db, seed, args.review_id)
         if args.action == "cleanup":
             meta = proposal.preview["retention"]
             retention = Retention.from_metadata(meta)
-            due = retention.cleanup_due(utc_now().isoformat(), task_finished_at=args.task_finished_at)
+            from .import_context import cleanup_hold
+
+            now = utc_now()
+            hold = cleanup_hold(state, db, args.review_id, context, now, locks)
+            due = not hold and retention.cleanup_due(now.isoformat(), task_finished_at=args.task_finished_at)
             if due and args.apply:
                 db.execute("DELETE FROM reviews WHERE review_id=?", (args.review_id,))
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='review_links'").fetchone():
+                    db.execute("DELETE FROM review_links WHERE review_id=?", (args.review_id,))
                 # Retain no content or receipt, only the retired review ID.
                 db.execute("INSERT OR REPLACE INTO consumed VALUES (?, X'')", (args.review_id,))
             return dict(review_id=args.review_id, protected=retention.protected,
                         task_sha256=retention.task_sha256, task_unknown=retention.task_unknown,
-                        cleanup_due=due, removed=due and args.apply)
+                        cleanup_due=due, removed=due and args.apply) | (dict(reason=hold) if hold else {})
         if args.action == "export":
             if context is None:
                 raise ReviewError("尚未核准匯入")

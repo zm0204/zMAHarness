@@ -424,6 +424,7 @@ def _observe(manager, db, parent, *, transferring):
         if current["stage"] == "stopped":
             guidance["stop_reason"] = state["stop_reason"]
         if (current["next"] in ("review_controller_changes", "reject", "observe", "controller_edit")
+                or current["next"] == "accept_worker" and "message" in current
                 or current["stage"] in ("stopped", "clock_error", "awaiting_decision")):
             guidance["message"] = current["message"]
     title = _summary(team["task"].strip().partition("\n")[0].strip())
@@ -470,4 +471,6 @@ def takeover(manager, task_id, controller_id, *, lease=None):
         parent = service._find(manager, task_id, controller_id, lease=lease, read=True, db=db)
         packet.require(parent and parent["head"], "No controller transfer recorded")
         _, view = _observe(manager, db, parent, transferring=False)
+        from .import_context import display
+        view.update(display(manager.database, parent["team"], full=True))
         return journal._result(parent["head"]) | view | dict(packet=parent["packet"])

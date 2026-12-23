@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 from uuid import uuid4
 
+from . import import_context
 from . import collaboration, delegate_workspace as dw, joint_service, team_dev_tests, team_graph, team_posts
 from .adapters.claude_print import CLAUDE_EFFORTS
 from .adapters.registry import refused_model_reason
@@ -117,6 +118,8 @@ def _round_bytes(team, worker, number, inputs, instructions, discussion_data, fe
     # Even a quoted copy of a previous task cannot introduce one of this round's labels.
     # The marker width never changes, so the available byte budget is exact.
     supplied = b"\n".join((original, instructions.encode(), discussion_data, feedback.encode()))
+    if "imports" in team:
+        supplied += "\n".join(writes + reads).encode()
     marker = next(s for i in range(100000) if (s := f"【mah#{i:05d}】").encode() not in supplied)
     header = (
         f"\n\n{marker} 輪次任務\n"
@@ -137,6 +140,18 @@ def _round_bytes(team, worker, number, inputs, instructions, discussion_data, fe
 _FEEDBACK_HEADER_BYTES = len("\n【mah#00000】 自測結果\n".encode())
 
 
+def _round_task(team, worker, number, inputs, instructions, section, tests):
+    """Issue and resume with the same budget. Only the digest binds temporary output."""
+    args = (team, worker, number, inputs, instructions, section)
+    task = _round_bytes(*args)
+    limit = team["max_task_bytes"] - import_context.overhead(team)
+    if tests:
+        available = limit - len(task) - _FEEDBACK_HEADER_BYTES
+        task = _round_bytes(*args, team_posts.feedback(tests, available))
+    _require(len(task) <= limit, "輪次任務超過位元組上限，請縮短指示或討論", 16)
+    return task
+
+
 def _feedback_reserve(worker):
     tests = worker.get("dev_tests")
     if not tests:
@@ -154,8 +169,10 @@ def _check_headroom(team):
             roles.append(worker["participant"])
         inputs = [dict(participant=role, round=1) for role in sorted(roles)]
         fixed = _round_bytes(team, worker, worker["max_rounds"], inputs, "", b"")
-        _require(len(fixed) + _feedback_reserve(worker) + MAX_INSTRUCTIONS <= team["max_task_bytes"],
-                 "任務原文太長，扣除固定段落後須保留 8,192 位元組給指示和討論，請縮短原文", 16)
+        reserved = import_context.overhead(team) + _feedback_reserve(worker) + MAX_INSTRUCTIONS
+        message = "任務與參考資料太長，" if "imports" in team else "任務原文太長，"
+        _require(len(fixed) + reserved <= team["max_task_bytes"],
+                 message + "扣除固定段落後須保留 8,192 位元組給指示和討論，請縮短原文", 16)
 
 
 def parallel_rounds(team):
@@ -165,7 +182,7 @@ def parallel_rounds(team):
 
 
 def _team_card(card_id, repo, task_id, ttl, task, controller, shared, workers, baseline, plan, limits,
-               max_task_bytes, *, legacy=False):
+               max_task_bytes, *, legacy=False, imports=None):
     _require(valid_id(IDENTIFIER, card_id) and valid_id(IDENTIFIER, task_id), "請使用有效的卡片與任務代號", 2)
     _require(type(ttl) is int and 1 <= ttl <= limits.ttl_minutes, "請依本機設定調整團隊卡有效分鐘數", 16)
     _require(type(max_task_bytes) is int and 0 < max_task_bytes <= collaboration._MAX_TASK_BYTES,
@@ -186,6 +203,9 @@ def _team_card(card_id, repo, task_id, ttl, task, controller, shared, workers, b
                                 write_scope=_paths(controller["write_scope"])),
                 workers=workers, integration_acceptance_plan=joint_service.normalize_plan(plan),
                 integration_timeout_seconds=joint_service.INTEGRATION_TIMEOUT_SECONDS)
+    if imports:
+        _require(import_context.valid_metadata(imports), "匯入參考資料格式錯誤")
+        team["imports"] = imports
     if not legacy and not any(w["depends"] for w in workers):
         team["parallel_rounds"] = True
     paths = _all_paths(team)
@@ -218,7 +238,7 @@ def validate_team(content, limits):
         expected = _team_card(content["card_id"], content["repo_root"], content["task_key"], content["ttl_minutes"],
                               team["task"].encode(), team["controller"], team["shared"], team["workers"],
                               team["baseline"], plan, limits, team["max_task_bytes"],
-                              legacy="parallel_rounds" not in team)
+                              legacy="parallel_rounds" not in team, imports=team.get("imports"))
         _require(dump(expected) == dump(content), "團隊卡與核准範圍不符，請重新出卡")
     except LedgerError:
         raise
@@ -245,7 +265,7 @@ def unrelated_team_card(row, original_id):
 
 def propose_team(ledger, *, controller, task_id, task, workers, integration_acceptance_plan,
                  shared=(), ttl_minutes=120, card_id=None, override_suggestion_limit=False,
-                 max_task_bytes=collaboration._MAX_TASK_BYTES, manager=None):
+                 max_task_bytes=collaboration._MAX_TASK_BYTES, manager=None, imports=None):
     """Propose only. The caller displays delegate_card_text and uses the normal approve API."""
     _require(isinstance(controller, dw.SnapshotBinding), "請先準備主控快照", 2)
     receipt = dw._load(controller)[0]
@@ -254,7 +274,7 @@ def propose_team(ledger, *, controller, task_id, task, workers, integration_acce
     card_id = card_id if card_id is not None else "team-" + uuid4().hex
     card = _team_card(card_id, path_identity(controller.repo), task_id, ttl_minutes, task, info, shared,
                       workers, receipt["source_manifest_sha256"], integration_acceptance_plan, ledger.limits,
-                      max_task_bytes)
+                      max_task_bytes, imports=imports)
     paths = _all_paths(card["delivery_scope"]["joint_task"])
     _require(receipt["write_scope"] == dict.fromkeys(info["write_scope"], "modify")
              and receipt["read_scope"] == sorted(set(paths) - set(info["write_scope"])),
@@ -305,7 +325,7 @@ def _origin_fields(parent):
     team = parent["team"]
     return dict(version=2, task_id=team["task_id"], baseline=team["baseline"], shared=team["shared"],
                 joint_card_id=parent["card_id"], joint_card_sha256=parent["sha"],
-                joint_grant_id=parent["grant_id"])
+                joint_grant_id=parent["grant_id"], **({"imports": team["imports"]} if "imports" in team else {}))
 
 
 def require_origin(db, grant, *, completed_integration=False):
@@ -317,6 +337,7 @@ def require_origin(db, grant, *, completed_integration=False):
     if inactive and not (completed_integration and inactive == "expired" and joint.get("kind") == "integration"):
         raise LedgerError(12, REASONS[inactive])
     _require(joint.get("kind") in ("round", "integration")
+             and joint.get("imports") == parent["team"].get("imports")
              and all(joint.get(k) == v for k, v in _origin_fields(parent).items())
              and grant["approval_evidence"] == "derived:" + parent["grant_id"]
              and grant["approved_via"] == parent["approved_via"]
@@ -522,7 +543,7 @@ def discussion_budget(ledger, team_grant_id, *, participant, instructions=""):
         tests = team_dev_tests.results(db, worker, state["latest"], complete=True, output=True)
     fixed = _round_bytes(team, worker, state["used"] + 1, state["inputs"], _instructions(instructions), b"",
                          team_posts.feedback(tests))
-    return team["max_task_bytes"] - len(fixed)
+    return team["max_task_bytes"] - len(fixed) - import_context.overhead(team)
 
 
 def _expected(db, parent, status, card_id, snapshot, workspace, request, *, discussion_data=None, issued_sha=None):
@@ -550,20 +571,14 @@ def _expected(db, parent, status, card_id, snapshot, workspace, request, *, disc
                      discussion=_discussion(request.get("discussion")))
         tests = team_dev_tests.results(db, worker, state["latest"], complete=True, output=True)
         if issued_sha is not None and joint["discussion"] is not None:
-            if tests:
+            if tests and "dev_feedback" in request:  # Older issued cards included the actual output.
                 joint["dev_feedback"] = request["dev_feedback"]
             # After issuance the saved card and Grant bind the digest, without storing discussion text.
             _require(valid_id(SHA256, issued_sha), "輪次任務雜湊無效，請重新出卡")
             task_sha = issued_sha
         else:
             section = _section(joint["discussion"], discussion_data)
-            args = (team, worker, joint["round"], joint["inputs"], joint["instructions"], section)
-            task = _round_bytes(*args)
-            if tests:
-                available = team["max_task_bytes"] - len(task) - _FEEDBACK_HEADER_BYTES
-                joint["dev_feedback"] = team_posts.feedback(tests, available)
-                task = _round_bytes(*args, joint["dev_feedback"])
-            _require(len(task) <= team["max_task_bytes"], "輪次任務超過位元組上限，請縮短指示或討論", 16)
+            task = _round_task(team, worker, joint["round"], joint["inputs"], joint["instructions"], section, tests)
             check_write_task(task, team["max_task_bytes"])
             task_sha = sha256(task).hexdigest()
         writes, plan, timeout = worker["write_scope"], [], worker["timeout_seconds"]

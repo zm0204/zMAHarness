@@ -521,6 +521,7 @@ class DeliveryLedger:
             receipt = report['receipt']
             acceptance = receipt['acceptance']
             _, joint = _decision_grant(db, view['run_id'])
+            _require(receipt.get("imports") == (joint or {}).get("imports"), "報告與授權的匯入參考不符")
             team = joint and joint.get('version') == 2
             previous = _latest_joint_report(db, view['run_id'])
             reopening = bool(previous and previous['report_sha256'] == report['report_sha256'])

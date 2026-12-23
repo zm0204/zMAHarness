@@ -208,7 +208,7 @@ def load_config(path=None):
         if (defaults["adapter"] != DEFAULTS["defaults"][template]["adapter"]
                 and "model" not in supplied.get("defaults", {}).get(template, {})):
             defaults["model"] = ""
-    warnings = ["limits.max_concurrency 已固定為 1"] if limits["max_concurrency"] > 1 else []
+    warnings = ["limits.max_concurrency 一般派工固定為 1，團隊能否同時執行依核准的團隊卡決定"] if limits["max_concurrency"] > 1 else []
     if "openai-api" in enabled:
         values["api"]["providers"] = parse_providers(raw_providers, api_defaults=values["api"])
     else:
