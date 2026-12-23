@@ -516,7 +516,8 @@ class RunManager:
             raise LedgerError(2, "Invalid Claude model or effort")
         check_write_task(task, adapter.max_task_bytes)
         from .import_context import worker_task
-        expanded = worker_task(self.database, delivery_scope.get("joint_task", {}), task)
+        entries = []
+        expanded = worker_task(self.database, delivery_scope.get("joint_task", {}), task, entries=entries)
         if expanded != task:
             check_write_task(expanded, adapter.max_task_bytes)
         if failure is not None:
@@ -533,7 +534,8 @@ class RunManager:
         try:
             self.prepare(run_id, task)
             # Archive the original task and bind the expanded bytes in the prompt hash.
-            return adapter.dispatch_write(DeliveryService(self), run_id, expanded, executable, version, timeout_s)
+            return adapter.dispatch_write(DeliveryService(self), run_id, expanded, executable, version, timeout_s,
+                                          entries=entries)
         except (OSError, ValueError, KeyboardInterrupt):
             if not team_round and self.ledger.get_run(run_id)["state"] in ("RESERVED", "PREPARED"):
                 self.cancel(run_id)

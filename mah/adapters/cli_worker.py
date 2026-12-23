@@ -430,7 +430,7 @@ class CliWorkerAdapter:
         profile = self.invocation_profile(plan)
         return plan if profile is None else self.build_invocation(**inputs, profile=profile)
 
-    def dispatch_write(self, service, run_id, task, executable, version, timeout_s):
+    def dispatch_write(self, service, run_id, task, executable, version, timeout_s, *, entries=()):
         from .. import delegate_workspace as dw, delivery_artifact as artifact
         from ..delivery_service import digest
 
@@ -480,6 +480,9 @@ class CliWorkerAdapter:
                             result["template_payload"]["changed_files"] = self._snapshot_changes(snapshot)
                         except (OSError, ValueError):
                             failure = "delivery_collection_failed"
+                if entries:
+                    from ..import_echo import Excerpts
+                    Excerpts(entries).protect(result, audit, problems)
                 raw = dw.canonical(result) if result is not None and failure is None else None
                 self._seal_write(plan, owner, exit_code, termination, failure, raw, audit, problems)
             except WriteReleaseDenied:

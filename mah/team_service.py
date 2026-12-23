@@ -17,7 +17,7 @@ from uuid import uuid4
 from . import candidate_review, collaboration, delegate_workspace as dw, delivery_artifact, delivery_ledger
 from . import import_context, joint_report, joint_service, run_manager, safe_apply, shared_discussion, team_delivery
 from . import isolated_staging, task_archive, team_dev_tests, team_discussion, team_handoff, team_plan, team_posts, team_stage
-from . import worker_result
+from . import import_echo, worker_result
 from .db import connect_read_only, transaction
 from .delegate_card import delegate_card_view
 from .delegate_prepare import check_t5_cooldown, check_write_version, claude_write_adapter
@@ -663,7 +663,11 @@ def _run_fake(manager, child, task, edits, *, posts=None):
              "離線派工與衍生卡不符，請檢查任務")
     dw.check_snapshot(snapshot)
     joint = scope["joint_task"]
-    expanded = import_context.worker_task(manager.database, joint, task)
+    entries = []
+    expanded = import_context.worker_task(manager.database, joint, task, entries=entries)
+    # The offline stand-in echoes this exact JSON frame.
+    if entries and posts:
+        posts = import_echo.Excerpts(entries).frame(posts)
     if child["run"] is None:
         manager.ledger.check_and_reserve(
             child["grant_id"], run_id, repo_root=snapshot.repo, template=DELEGATE_TEMPLATE, adapter="fake",
@@ -829,7 +833,7 @@ def _reported(result):
     return {key: result[key] for key in ("worker_report", "usage", "model_info") if key in result}
 
 
-def _check_worker(manager, result, *, statement=False):
+def _check_worker(manager, result, *, statement=False, joint=None):
     run_id = result["run_id"]
     no_change = result["state"] == "FAILED" and result["state_reason"] == "no_change"
     why = result.get("failure")
@@ -862,6 +866,8 @@ def _check_worker(manager, result, *, statement=False):
                    duration_seconds=elapsed if elapsed is not None else "未知", **usage)
     if result["adapter"] == "claude-print":
         details["model_info"] = worker_result.model_info(result["model_requested"], capture.get("models_observed"))
+    if joint:
+        details.update(import_echo.file_matches(manager.database, joint, sealed, receipt))
     report = worker_result.report_of(document)
     if report:
         details["worker_report"] = report
@@ -924,7 +930,8 @@ def accept_worker(manager, task_id, controller_id, *, run_id, close_reason=None,
         result = _collect(manager, run_id)
         if team_plan.team_status(manager.ledger, parent["grant_id"])["stopped"]:
             return _archive_result(manager, task_id, controller_id, result)
-        no_change, details, statement, receipt = _check_worker(manager, result, statement=True)
+        joint = child["card"]["delivery_scope"]["joint_task"]
+        no_change, details, statement, receipt = _check_worker(manager, result, statement=True, joint=joint)
         if close_reason is not None:
             posts = _close_review(manager.ledger, parent, controller_id, run_id, close_reason)
         else:
@@ -934,7 +941,6 @@ def accept_worker(manager, task_id, controller_id, *, run_id, close_reason=None,
             posts = _process_posts(manager.ledger, parent, run_id, manager,
                                    bool(statement["risks"] or statement["open_questions"]
                                         or statement["status"] != "completed"))
-        joint = child["card"]["delivery_scope"]["joint_task"]
         role = joint["participant"]
         spec = next(w for w in parent["team"]["workers"] if w["participant"] == role)
         response = dict(run_id=run_id, no_change=no_change, received=True, posts=posts, **details,
