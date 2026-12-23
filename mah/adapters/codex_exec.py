@@ -372,13 +372,13 @@ class CodexExecAdapter(CliWorkerAdapter):
     def write_audit(self, workspace, version, *, team_round=False):
         return CodexProposalAudit(self.write_preflight, team_round=team_round)
 
-    def _judge_write(self, audit, exit_code, run):
+    def _judge_write(self, audit, exit_code, run, excerpts):
         """Order matters: the event stream and process outcome precede anything the Worker says."""
         if audit.bad_line is not None:
             number, error, _ = audit.bad_line
             return None, "stream_invalid", [dict(field=f"輸出第 {number} 行", problem=error)]
         if audit.error is not None:
-            return None, "cli_reported_error", [dict(field=audit.error[0], problem=worker_result._name(audit.error[1]))]
+            return None, "cli_reported_error", [dict(field=audit.error[0], problem=excerpts.diagnostic(audit.error[1]))]
         if exit_code != 0:
             return None, "nonzero_exit", [dict(field="exit_code", problem=f"結束碼 {exit_code}")]
         if not audit.completed:
