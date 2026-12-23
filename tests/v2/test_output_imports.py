@@ -7,7 +7,46 @@ from mah import isolated_output, worker_result
 from test_team_dev_tests import DevelopmentCase, ONE
 
 
+MULTILINE = (
+    '  "password": [\n    {"id": "CANARY]"},\n    "CANARY"\n  ]',
+    '"token": {\n  "k": "CANARY"\n}',
+    "token: |\n  CANARY\n  CANARY",
+    "token: >-\n  CANARY",
+    "password = (\n 'CANARY'\n)",
+    'password = """\nCANARY\n"""',
+    'password = "\nCANARY"',
+    "password = prefix\\\nCANARY\\\nCANARY",
+    "password:\n  CANARY\n  CANARY",
+    "password:\n  # comment\n  CANARY",
+    "Authorization: Basic CANARYXX\n CANARY",
+    "- token: |\n+ CANARY\n+ CANARY",
+    '  "token": [\n+   "CANARY"\n  ]',
+    "ｔｏ\x1b[31mｋｅｎ： |\n  CANARY",
+    "ｔｏｋｅｎ： |\n  CANARY",
+    'password: "first", "token": [\n"CANARY"\n]',
+    'password = r"""\nCANARY\n"""',
+    "password:\nCANARY1\nCANARY2",
+)
+ERROR = "AssertionError: visible\n"
+
+
 class OutputTests(unittest.TestCase):
+    def test_multiline_fields_in_output_and_retained_copy(self):
+        for field in MULTILINE:
+            with self.subTest(field=field):
+                text = field + "\n" + ERROR
+                for value in (isolated_output.read_tail(BytesIO(text.encode()))["output_tail"],
+                              worker_result._Keeper().copy(text), worker_result.report_of(
+                                  dict(status="blocked", blocked_reason=text))["reason"]):
+                    self.assertNotIn("CANARY", value)
+                    self.assertIn(ERROR.strip(), value)
+
+    def test_unclosed_value_has_a_line_limit(self):
+        raw = b"password = [\nCANARY\n" + b"more\n" * 100 + ERROR.encode()
+        value = isolated_output.read_tail(BytesIO(raw))["output_tail"]
+        self.assertNotIn("CANARY", value)
+        self.assertTrue(value.endswith(ERROR))
+
     def test_split_fields_across_stream_boundaries(self):
         for field in ("token\n=CANARY", "Authorization: Bearer\nCANARY", "Bearer\nCANARY",
                       "Basic\nCANARYXX", "token=\nCANARY", 'api_key"\n:\nBasic\nCANARYXX',
@@ -23,6 +62,18 @@ class OutputTests(unittest.TestCase):
 
 
 class FeedbackTests(DevelopmentCase):
+    def test_multiline_fields_never_reach_next_task(self):
+        self.start()
+        self.code = 10
+        self.output = "".join(field + "\n" + ERROR for field in MULTILINE).encode()
+        first = self.round(1, ONE, {"one.txt": "first"})
+        row, = self.query("SELECT * FROM team_dev_results")
+        self.code, self.output = 0, b""
+        prompt = self.task_text(self.round(2, ONE, {})["run_id"])
+        for text in (str(first), row["result_json"], prompt):
+            self.assertNotIn("CANARY", text)
+        self.assertEqual(prompt.count(ERROR.strip()), len(MULTILINE))
+
     def test_split_fields_never_reach_next_task(self):
         self.start()
         self.code = 10

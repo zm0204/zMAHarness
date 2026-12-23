@@ -280,13 +280,14 @@ def _evidence(db, journal, row):
     return artifact._json(raw), artifact._json(result)
 
 
-def _statement(result):
+def _statement(result, *, legacy=False):
     notes = result.get("template_payload", {}).get("notes")
     questions = result.get("open_questions", [])
-    keeper = worker_result._Keeper()
+    keeper = worker_result._Keeper(legacy=legacy)
     items = keeper.copy([notes or "", *questions])
     clean = [" ".join("".join(c if c.isprintable() else " " for c in item).split()) for item in items]
-    return dict(risk=clean[0], questions=list(filter(None, clean[1:])))
+    return dict(risk=clean[0], questions=list(filter(None, clean[1:])),
+                **({} if legacy else dict(masking="multiline")))
 
 
 def _rounds(db, journal, parent, head, *, legacy_report=False, shown=None):
@@ -305,13 +306,15 @@ def _rounds(db, journal, parent, head, *, legacy_report=False, shown=None):
         if joint["discussion"]:
             _require(joint["discussion"]["record_count"] <= head["seq"], "團隊討論缺少輪次已引用的紀錄")
         capture, result = _evidence(db, journal, row)
-        report = worker_result.report_of(result)
+        old = next((r for r in shown[joint["participant"]]["rounds"] if r["run_id"] == row["run_id"]), {}) if shown else {}
+        report = worker_result.report_of(result, for_report=True,
+                                         legacy=bool(shown) and "masking" not in old.get("worker_report", {}))
         rounds[joint["participant"]].append(dict(
             run_id=row["run_id"], round=joint["round"], changed=changed,
             duration_seconds=joint_service._elapsed(row["launched_at"], row["finished_at"]),
             total_tokens=capture.get("total_tokens"), cost_usd=capture.get("cost_usd"),
             **(dict(worker_report=report) if report else {})))
-        statement = _statement(result)
+        statement = _statement(result, legacy=bool(shown) and "masking" not in old.get("statement", {}))
         if statement["risk"] or statement["questions"]:
             rounds[joint["participant"]][-1]["statement"] = statement
         spec = next(w for w in parent["team"]["workers"] if w["participant"] == joint["participant"])
@@ -319,7 +322,6 @@ def _rounds(db, journal, parent, head, *, legacy_report=False, shown=None):
         if spec["adapter"] in WRITE_PROFILES and "models_observed" in capture:
             published = {}
             if shown:
-                old = next((r for r in shown[joint["participant"]]["rounds"] if r["run_id"] == row["run_id"]), {})
                 published["series"] = old.get("model_info", {}).get("series")
             rounds[joint["participant"]][-1]["model_info"] = worker_result.model_info(
                 spec["model"], capture["models_observed"], spec["adapter"], **published)

@@ -352,15 +352,21 @@ class _Docker:
             report["evidence"]["test_argv_sha256"] = _digest(args)
             _require(permit is None or permit(), "test_denied")
             report["status"] = "unknown"
-            failures = FailureSummary()
+            failures = bytearray()
             with capture_output(report, staging=self.root, failures=failures) as output:
                 code = self.call(args, output=output)
             _require(report["output_tail"] is not None, "output_capture_failed")
             _require(code in _OUTCOMES, "test_execution_unknown")
             status, reason = _OUTCOMES[code]
-            if status == "failed":
-                failures.prepend(report)
             report.update(status=status, reason=reason, exit_code=code, platform="linux", driver_version=2)
+            if status == "failed":
+                display = dict(output_tail=report["output_tail"], output_truncated=report["output_truncated"])
+                try:
+                    FailureSummary().prepend(display, failures)
+                except Exception:
+                    pass  # Optional display only. Keep the original masked tail and verdict.
+                else:
+                    report.update(display)
         finally:
             # A lost create response can leave a container behind. Never interpolate
             # malformed daemon output into a cleanup command.

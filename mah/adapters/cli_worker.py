@@ -476,6 +476,8 @@ class CliWorkerAdapter:
                               snapshot.receipt_sha256, run["task_sha256"], model, effort, run["template"], prompt_path)
         self.check_write(plan, team_round=team_round)
         manager = self.manager
+        from ..import_echo import Excerpts
+        excerpts = Excerpts(entries)
         audit = self.write_audit(cwd, version, team_round=team_round)
         with TemporaryDirectory(prefix="delegate-stream-") as temporary:
             # Keep referenced text out of the Run directory and its sealed evidence.
@@ -493,7 +495,7 @@ class CliWorkerAdapter:
                 failure, problems = audit.failure, list(getattr(audit, "problems", ()))
                 result = None
                 if termination == "exited" and failure in (None, "stream_invalid"):
-                    result, failure, problems = self._judge_write(audit, exit_code, run)
+                    result, failure, problems = self._judge_write(audit, exit_code, run, excerpts)
                     if failure is None:
                         failure, problems = self.apply_write(snapshot, audit)
                     if failure is None:
@@ -502,10 +504,10 @@ class CliWorkerAdapter:
                             result["template_payload"]["changed_files"] = self._snapshot_changes(snapshot)
                         except (OSError, ValueError):
                             failure = "delivery_collection_failed"
-                if entries:
-                    from ..import_echo import Excerpts
-                    Excerpts(entries).protect(result, audit, problems)
-                raw = dw.canonical(result) if result is not None and failure is None else None
+                excerpts.protect(result, audit, problems)
+                raw = None
+                if result is not None and failure is None:
+                    raw = dw.canonical(worker_result.masked_result(result, max_summary_chars=manager.max_summary_chars))
                 self._seal_write(plan, owner, exit_code, termination, failure, raw, audit, problems)
             except WriteReleaseDenied:
                 raise
@@ -528,7 +530,7 @@ class CliWorkerAdapter:
             report["notice"] = f"Worker 嘗試存取範圍外 {audit.boundary_attempts} 次，皆被擋下"
         return report
 
-    def _judge_write(self, audit, exit_code, run):
+    def _judge_write(self, audit, exit_code, run, excerpts):
         """Order matters: observed violations and the process outcome precede anything the Worker says."""
         if not audit.initialized:
             return None, "claude_profile_mismatch", []
@@ -541,7 +543,7 @@ class CliWorkerAdapter:
             return None, "nonzero_exit", [dict(field="exit_code", problem=f"結束碼 {exit_code}")]
         data, cli_error = audit.structured_result()
         if cli_error is not None:
-            return None, "cli_reported_error", [dict(field="subtype", problem=worker_result._name(cli_error))]
+            return None, "cli_reported_error", [dict(field="subtype", problem=excerpts.diagnostic(cli_error))]
         return worker_result.judge(data, run, self.manager.max_summary_chars)
 
     def _run_write(self, plan, audit, folder, *, prompt_path=None):

@@ -55,14 +55,30 @@ class Excerpts:
             end = max(end, -negative_end)
         return "".join(out) + text[end:]
 
-    def copy(self, value):
+    def diagnostic(self, message):
+        """Replace before masking and clipping. Never display half a reference label."""
+        from .worker_result import _name
+        safe = self.text(message)
+        display = _name(safe)
+        if safe != message and display.endswith("…"):
+            labels = [label for label in self.index.values() if label in safe]
+            if any(label not in display for label in labels):
+                return labels[0] + ("…" if len(labels) > 1 else "")
+        return display
+
+    def copy(self, value, depth=0):
+        # Judgement has already rejected malformed results. Only the display
+        # copy remains, so use the same depth and marker as retained output.
+        from .worker_result import _CUT, _DEPTH_LIMIT, _secret_name
+        if depth > _DEPTH_LIMIT:
+            return _CUT
         if isinstance(value, str):
             return self.text(value)
         if isinstance(value, list):
-            return [self.copy(v) for v in value]
+            return [self.copy(v, depth + 1) for v in value]
         if isinstance(value, dict):
-            from .worker_result import _secret_name
-            return {self.text(k): "[REDACTED]" if _secret_name(k) else self.copy(v) for k, v in value.items()}
+            return {self.text(k): "[REDACTED]" if _secret_name(k) else self.copy(v, depth + 1)
+                    for k, v in value.items()}
         return value
 
     def frame(self, raw):
@@ -98,6 +114,7 @@ class Excerpts:
                     payload[key] = self.copy(payload[key])
         for problem in problems:
             problem["field"] = self.text(problem["field"])
+            problem["problem"] = self.text(problem["problem"])
         audit.posts_raw = self.frame(audit.posts_raw)
         audit.protect(self)
         if audit.bad_line:
