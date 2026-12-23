@@ -362,7 +362,7 @@ def _import_matches(journal, state, shown):
 
 
 def _build(db, journal, state, reported_at, *, publishing=False, self_tests=None, legacy_report=False, details=True,
-           measured=True, shown=None, count_statements=True):
+           measured=True, shown=None, count_statements=True, time_offsets=joint_report._LOCAL):
     """shown holds the Worker sections of a report the ledger already pins. Its reminders are kept as published."""
     audit, head = _discussion(db, journal, state, publishing=publishing)
     rounds = _rounds(db, journal, state.parent, head, legacy_report=legacy_report, shown=shown)
@@ -384,7 +384,7 @@ def _build(db, journal, state, reported_at, *, publishing=False, self_tests=None
             for part in summary["workers"].values() for row in part["rounds"]
             if (item := row.get("statement")))
     return joint_report.build_team_report(**_acceptance(state), summary=summary, reported_at=reported_at,
-                                          imports=state.parent["team"].get("imports"))
+                                          imports=state.parent["team"].get("imports"), time_offsets=time_offsets)
 
 
 def _document(journal, run_id, report_sha):
@@ -404,7 +404,8 @@ def _rebuild(db, journal, state, document):
     self_tests = {role: part["self_tests"] for role, part in summary["workers"].items()}
     self_tests["controller"] = summary["controller"]["self_tests"]
     published = _latest_joint_report(db, state.view["run_id"])
-    display = dict(count_statements="statement_count" in summary, details="line_counts" in summary, measured="duration_basis" in summary,
+    display = dict(time_offsets=r.get("time_offsets"),
+                   count_statements="statement_count" in summary, details="line_counts" in summary, measured="duration_basis" in summary,
                    shown=summary["workers"] if published and published["report_sha256"] == document["report_sha256"]
                    else None)
     rebuilt = _build(db, journal, state, r["reported_at"], self_tests=self_tests, **display)

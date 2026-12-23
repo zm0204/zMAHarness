@@ -24,6 +24,9 @@ import re
 
 from .delegate_card import LOCAL_ACCEPTANCE_NOTICE
 from .team_discussion import TASK_POST
+from .time_display import display_time, local_offset
+
+_LOCAL = object()
 
 
 ACTIONS = {"accept_and_apply": "採納並套用", "request_changes": "要求修改", "reject": "拒絕"}
@@ -537,6 +540,11 @@ def _usage(row, *, compact=False):
             f"成本 {value('cost_usd', '美元')}")
 
 
+def _display(r, key):
+    stamp = r[key] if key == "reported_at" else r["acceptance"][key]
+    return display_time(stamp, r["time_offsets"][key]) if "time_offsets" in r else stamp
+
+
 def _render_checks(r, gate_issues):
     gate, evidence = r["gate"], r["acceptance"]
     lines = ["", "【安全閘門】"]
@@ -566,7 +574,7 @@ def _render_checks(r, gate_issues):
     else:
         lines.append(("已凍結" if evidence["frozen"] else "未凍結")
                      + ("，已確認" if evidence["confirmed"] else "，未確認"))
-        lines.append(f"驗收於 {evidence['verified_at']}，到期於 {evidence['expires_at']}")
+        lines.append(f"驗收於 {_display(r, 'verified_at')}，到期於 {_display(r, 'expires_at')}")
         for test in evidence["tests"]:
             code = test["exit_code"] if test["exit_code"] is not None else "未知"
             result = _RESULTS[test["status"]]
@@ -581,7 +589,7 @@ def _render_team(r):
     from .import_echo import describe_matches
 
     s, summary = r["subject"], r["summary"]
-    lines = [f"【團隊交付報告】{s['task_id']}　{r['reported_at']}"]
+    lines = [f"【團隊交付報告】{s['task_id']}　{_display(r, 'reported_at')}"]
     if r["blockers"]:
         lines.append("目前不得採納並套用")
         lines.extend("  • " + issue for issue in r["blockers"])
@@ -673,7 +681,7 @@ def _render_team(r):
     return "\n".join(lines)
 
 
-def build_team_report(*, subject, summary, acceptance_plan, gate, acceptance, reported_at, imports=None):
+def build_team_report(*, subject, summary, acceptance_plan, gate, acceptance, reported_at, imports=None, time_offsets=_LOCAL):
     """Only unresolved discussions may block an otherwise verified team report."""
     _team_participants(subject, summary)
     _require(not _check_gate(gate, digest(subject)) and gate["override"] is None,
@@ -681,14 +689,14 @@ def build_team_report(*, subject, summary, acceptance_plan, gate, acceptance, re
     issues = _check_acceptance(acceptance, acceptance_plan, subject, gate, _time(reported_at))
     _require(not issues, "、".join(issues))
     blockers = _discussion_blockers(summary["discussion"])
-    return _pack(_TEAM, subject, summary, acceptance_plan, gate, acceptance, reported_at, blockers, [], imports)
+    return _pack(_TEAM, subject, summary, acceptance_plan, gate, acceptance, reported_at, blockers, [], imports, time_offsets)
 
 
 def _render(r, gate_issues):
     from .import_echo import describe_matches
 
     s, summary = r["subject"], r["summary"]
-    lines = [f"【共同任務交付報告】{s['task_id']}　{r['reported_at']}", summary["goal"]]
+    lines = [f"【共同任務交付報告】{s['task_id']}　{_display(r, 'reported_at')}", summary["goal"]]
     if r["blockers"]:
         lines.append("目前不得採納並套用")
         lines.extend("  • " + issue for issue in r["blockers"])
@@ -728,7 +736,7 @@ def _render(r, gate_issues):
     return "\n".join(lines)
 
 
-def build_report(*, subject, summary, acceptance_plan, gate, acceptance, reported_at, imports=None):
+def build_report(*, subject, summary, acceptance_plan, gate, acceptance, reported_at, imports=None, time_offsets=_LOCAL):
     """Return detached JSON. None denotes missing gate or acceptance evidence.
 
     A malformed record raises ReportError. A well-formed negative report has
@@ -739,15 +747,24 @@ def build_report(*, subject, summary, acceptance_plan, gate, acceptance, reporte
     gate_issues = _check_gate(gate, digest(subject))
     issues = gate_issues + _check_acceptance(acceptance, acceptance_plan, subject, gate, _time(reported_at))
     return _pack("joint-report-v1", subject, summary, acceptance_plan, gate, acceptance, reported_at,
-                 issues, gate_issues, imports)
+                 issues, gate_issues, imports, time_offsets)
 
 
-def _pack(kind, subject, summary, acceptance_plan, gate, acceptance, reported_at, issues, gate_issues, imports):
+def _pack(kind, subject, summary, acceptance_plan, gate, acceptance, reported_at, issues, gate_issues, imports, time_offsets):
     receipt = dict(format=kind, reported_at=reported_at, subject=subject, acceptance_execution=_LOCAL_ACCEPTANCE,
                    summary=summary, acceptance_plan=acceptance_plan, gate=gate, acceptance=acceptance,
                    subject_sha256=digest(subject), plan_sha256=digest(acceptance_plan),
                    gate_sha256=digest(gate) if gate else None,
                    acceptance_sha256=digest(acceptance) if acceptance else None, blockers=issues)
+    if time_offsets is not None:
+        stamps = {"reported_at": reported_at}
+        if acceptance:
+            stamps.update({k: acceptance[k] for k in ("verified_at", "expires_at")})
+        if time_offsets is _LOCAL:
+            time_offsets = {key: local_offset(value) for key, value in stamps.items()}
+        _require(type(time_offsets) is dict and time_offsets.keys() == stamps.keys()
+                 and all(type(n) is int and -1440 < n < 1440 for n in time_offsets.values()), "報告時差無效")
+        receipt["time_offsets"] = time_offsets
     if imports is not None:
         from .import_context import valid_metadata
         _require(valid_metadata(imports), "匯入參考資料格式錯誤")
@@ -779,6 +796,7 @@ def _legacy_report(rebuilt):
     """Replay the pre-notice text and hashes only when checking a legacy receipt."""
     receipt = rebuilt["receipt"].copy()
     del receipt["acceptance_execution"]
+    receipt.pop("time_offsets", None)
     return _seal(receipt, _check_gate(receipt["gate"], receipt["subject_sha256"]))
 
 
@@ -789,7 +807,8 @@ def verify_report(report):
     keys = ("subject", "summary", "acceptance_plan", "gate", "acceptance", "reported_at")
     _require(type(receipt) is dict and receipt.keys() >= set(keys), "報告收據不完整")
     build = build_team_report if receipt.get("format") == _TEAM else build_report
-    expected = build(**{k: receipt[k] for k in keys}, imports=receipt.get("imports"))
+    expected = build(**{k: receipt[k] for k in keys}, imports=receipt.get("imports"),
+                     time_offsets=receipt.get("time_offsets"))
     if "acceptance_execution" not in receipt:
         expected = _legacy_report(expected)
     _require(_canonical(report) == _canonical(expected), "交付報告、收據或雜湊不符")

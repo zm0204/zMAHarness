@@ -90,7 +90,7 @@ def _team_commands(groups):
     for cmd in (integrate, handoff):
         cmd.add_argument("--confirm-controller-sha256", help="檢閱主控檔案差異後，提供 takeover 的確認雜湊")
     action("accept", "按原計畫獨立驗收整合候選，過期後重驗同一份候選")
-    report = action("report", "顯示團隊報告、增刪行數、匯入引用提醒、每輪模型回報與自述、雜湊及修補檔路徑")
+    report = action("report", "顯示團隊報告（時間附出報告電腦的 UTC 時差）、增刪行數、匯入引用提醒、每輪模型回報與自述、雜湊及修補檔路徑")
     report.add_argument("--self-tests-file", type=Path,
                         help="選填開發自測 JSON，按 controller、worker-1、worker-2 列出 [{test_id, status}]")
     for name, label in (("apply", "作者明確「採納並套用」後寫回"), ("reject", "記錄作者拒絕，不寫回")):
@@ -167,7 +167,7 @@ def parser():
                                 help="必須與核准卡相同，預設為離線替身")
     joint_dispatch.add_argument("--edits-file", type=Path,
                                 help="離線替身 Worker 的修改內容 JSON：{相對路徑: 文字}")
-    joint_report = joint.add_parser("report", description="顯示驗收、匯入引用提醒與 CLI 回報模型，都不影響採納", help="產生交給使用者決定的報告")
+    joint_report = joint.add_parser("report", description="顯示驗收時間與 UTC 時差、匯入引用提醒及 CLI 回報模型", help="產生交給使用者決定的報告")
     joint_report.add_argument("--task-id", required=True, help="出卡時的共同開發任務代號")
     joint_report.add_argument("--summary-file", type=Path, help="選填，報告摘要 JSON")
     for action, text in (("apply", "使用者明確「採納並套用」後寫回"), ("reject", "使用者拒絕，不寫回")):
@@ -795,7 +795,14 @@ def _command_hint(text, config_path):
 
 
 def _team_output(result, config_path):
-    """Format only command hints. Leave evidence and participant text untouched."""
+    """Add local labels and format commands without altering the signed payloads."""
+    from .time_display import display_time
+
+    if isinstance(result, dict):
+        for row in (result, result.get("integration") or {}):
+            for key in ("expires_at", "grant_expires_at", "acceptance_expires_at", "verified_at"):
+                if isinstance(row.get(key), str):
+                    row[key + "_local"] = display_time(row[key])
     if config_path is not None and isinstance(result, dict):
         def format_hints(row, keys):
             for key in keys:

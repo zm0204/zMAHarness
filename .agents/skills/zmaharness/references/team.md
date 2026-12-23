@@ -323,3 +323,4 @@ python -B -m mah team status --task-id sample --controller-id lead
 | `completed`、`rejected` | 已完成寫回或已拒絕，停止 |
 | `gate_blocked` | 閘門阻擋，查整合 Run 的原因並告知作者，不寫回 |
 整合前一併看 `next_step` 旁的 `message`。自述的風險與未解問題按各輪合計，不會自動成為正式異議或阻擋整合。
+期限請看 `*_local` 或報告中的本地時間與 UTC 時差。新報告沿用出報告電腦的時區，舊報告保留原文。

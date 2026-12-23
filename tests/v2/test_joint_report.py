@@ -80,6 +80,18 @@ def request(data, action="accept_and_apply"):
 
 
 class JointReportTests(unittest.TestCase):
+    def test_local_times_pinned_across_timezones_and_legacy_hash(self):
+        with patch.object(jr, "local_offset", return_value=480, create=True):
+            report = jr.build_report(**example())
+        self.assertIn("19:00:00（UTC+8）", report["text"])
+        self.assertIn("18:01:00（UTC+8）", report["text"])
+        with patch.object(jr, "local_offset", return_value=0):
+            self.assertEqual(jr.verify_report(report), report["receipt"])
+            old = jr.build_report(**example(), time_offsets=None)
+            self.assertEqual(old["report_sha256"], "0a2f0a85e5cbb6b20deb3ec00af8eb945f87e7a59f3c13ead45603a45b1343c1")
+            self.assertEqual(jr.verify_report(old)["text_sha256"],
+                             "666c8f1184cd8df6845da2064f1275bfcd42f70561013f2a1c5499e82ad67b21")
+
     def test_offline_detached_reproducible_report(self):
         with patch("subprocess.Popen", side_effect=AssertionError), patch("builtins.open", side_effect=AssertionError):
             data = example()

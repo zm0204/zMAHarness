@@ -11,6 +11,7 @@ from .delivery_artifact import SealedDelivery, verify_delivery
 from .delivery_ledger import DeliveryLedger, _events, project
 from .ledger import READ_ONLY_TEMPLATES, RUN_ID, LedgerError, valid_id
 from .run_manager import _read
+from .time_display import display_time
 from .worker_result import failure, failure_text, model_view, reported, usage, usage_text
 
 
@@ -310,5 +311,5 @@ def format_audit(report):
     if "reference_text" in report:
         lines.append(report["reference_text"])
     lines.append("時間軸")
-    lines.extend(f"{row['ts']}  {row['actor']}  {row['message']}" for row in report["timeline"])
+    lines.extend(f"{display_time(row['ts'])}  {row['actor']}  {row['message']}" for row in report["timeline"])
     return "\n".join(lines)

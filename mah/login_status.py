@@ -14,6 +14,7 @@ reported as signed in without validation). The CLI may update files in its own h
 - codex 0.169.0, after a ChatGPT sign-in: ``account/rateLimits/read`` through ``codex app-server``
   (read-only). Only ``ordinaryUsageAllowed: false`` blocks the card; failures never block.
 """
+from .time_display import display_time
 from datetime import UTC, datetime
 import json
 import subprocess
@@ -63,7 +64,7 @@ def claude_login_reasons(executable, *, now=None):
         if ends.tzinfo is None:
             return ["無法解讀 Claude CLI 的登入到期時間，請執行 claude auth status 檢查。"]
         if ends <= (now or datetime.now(UTC)):
-            return [f"Claude CLI 的登入已在 {ends.astimezone(UTC).isoformat(timespec='seconds')} 到期，"
+            return [f"Claude CLI 的登入已在 {display_time(ends.isoformat())} 到期，"
                     "請執行 claude auth login 重新登入。"]
     return []
 
