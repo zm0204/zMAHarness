@@ -91,6 +91,29 @@ def _bindings(db, tid):
     return team, cards
 
 
+def _denied(db, run, grant):
+    """Replay the waiting, refusal and terminal refund evidence as one chain."""
+    rid = run["run_id"]
+    rows = db.execute("""SELECT from_state,to_state,actor,detail_json,ts FROM run_events
+                         WHERE run_id=? AND to_state IN ('RUNNING','CANCELLED') ORDER BY id""", (rid,)).fetchall()
+    require(run["state"] == "CANCELLED" and run["dispatch_consumed"] == grant["used_dispatches"] == 0
+            and run["exit_code"] is None and run["result_sha256"] is None and run["acceptance_status"] == "PENDING"
+            and not db.execute("SELECT 1 FROM deliveries WHERE run_id=?", (rid,)).fetchone()
+            and len(rows) == 3 and [row["to_state"] for row in rows] == ["RUNNING", "RUNNING", "CANCELLED"]
+            and rows[0]["from_state"] == "LAUNCHING" and rows[1]["from_state"] == "RUNNING"
+            and rows[1]["actor"] == "adapter" and rows[2]["from_state"] in ("RUNNING", "SUBMISSION_UNKNOWN")
+            and rows[2]["ts"] == run["finished_at"], "refund_mismatch")
+    waiting, denied, cancelled = (json.loads(row["detail_json"]) for row in rows)
+    process, launch = denied["process"], denied["write_launch"]
+    require(process["pid"] == run["pid"] and process["identity"] and denied.get("refusal")
+            and launch["stage"] == "denied" and launch["containment"] in ("windows-job", "linux-subreaper")
+            and waiting == dict(reason=None, refund=False, process=process, conversation_id=None,
+                                write_launch=launch | {"stage": "waiting"})
+            and cancelled.get("refund") is True and cancelled.get("tree_empty") is True
+            and cancelled.get("reason") == "write_release_denied"
+            and all(cancelled.get(k) == v for k, v in denied.items()), "refund_mismatch")
+
+
 def _history(db, run, dates, tables):
     rid = run["run_id"]
     require(run["state"] in EXECUTION_TERMINAL_STATES and run["finished_at"], "run_not_finished")
@@ -209,6 +232,8 @@ def _assess(db, database, tid, team, cards, now):
                     and run["template"] == "delegate-implement" and run["workspace_kind"] == "disposable_worktree"
                     and run["task_sha256"] == content["task_sha256"], "run_mismatch")
             events = _history(db, run, dates, tables)
+            if run["state_reason"] == "write_release_denied":
+                _denied(db, run, auth)
             write = safe_apply._status(db, rid)
             require(not write or write["phase"] in ("applied", "rolled_back", "aborted"), "writeback_pending")
             integrated = bool(link.get("integrated"))
@@ -411,15 +436,26 @@ def _ownership(db, manager, roots, trees, bindings, record, cards):
             manifest = candidate_review._document(sealed, "candidate.manifest.json")
             candidates[dw._digest(manifest)] = manifest["files"]
         process = dw._read(folder, "process.receipt.json", check_streams=True)
-        if process:
+        stored = manager._run(db, binding.run_id)
+        if stored["state_reason"] == "write_release_denied":
+            names = _children(inventory)
+            require({"invocation.json", "task.md", "snapshot"} <= names
+                    and names <= {"invocation.json", "task.md", "snapshot", "claude.prompt.txt"},
+                    "拒絕放行與執行產物不符")
+            invocation = json.loads(task_files.read(folder, "invocation.json"))
+            proof = manager.write_launch_end_evidence(db, stored)
+            require(proof["write_launch"]["stage"] == "denied" and proof["process"]["pid"] == stored["pid"]
+                    and invocation["task_sha256"] == stored["task_sha256"]
+                    and invocation["snapshot_receipt_sha256"] == binding.receipt_sha256
+                    and invocation["workspace_path"] == invocation["cwd"] == str(binding.workspace)
+                    and binding.workspace == Path(stored["workspace_path"]), "拒絕放行的啟動紀錄不符")
+        elif process:
             evidence = json.loads(process)
             invocation = dw._read(folder, "invocation.json", check_streams=True)
-            stored = manager._run(db, binding.run_id)
             require(evidence["tree_empty"] is True and evidence["run_id"] == binding.run_id
                     and evidence["task_sha256"] == stored["task_sha256"] and invocation
                     and evidence["invocation_sha256"] == dw._hash(invocation), "process_unconfirmed")
         elif run["state"] == "FAILED" and present(folder / "termination.receipt.json"):
-            stored = manager._run(db, binding.run_id)
             proof = manager.write_launch_end_evidence(db, stored)
             event = manager._last_event_detail(db, stored, "FAILED")
             require(proof.get("termination_receipt_sha256") and
