@@ -223,8 +223,7 @@ class PartialJointTests(unittest.TestCase):
         self.assertEqual(state["next"], "accept_worker")
         self.assertIn("只完成一部分", state["review_reminder"])
         accepted = joint.accept_worker(*j.args)
-        self.assertEqual((accepted["worker_report"]["status"], accepted["worker_self_report"]["status"]),
-                         ("partial", "partial"))
+        self.assertEqual(accepted["worker_report"]["status"], "partial")
         joint.integrate(*j.args)
         joint.accept(*j.args)
         report = joint.report(*j.args)

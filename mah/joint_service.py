@@ -480,7 +480,7 @@ def accept_worker(manager, storage, task_id):
     accepted["worker_self_report"] = dict(
         label="Worker 自述", summary=result["summary"], notes=payload.get("notes"),
         risks=payload.get("risks", payload.get("notes")), open_questions=result["open_questions"],
-        boundary_attempts=capture.get("boundary_attempts"), status=result["status"],
+        boundary_attempts=capture.get("boundary_attempts"),
     )
     return accepted
 
