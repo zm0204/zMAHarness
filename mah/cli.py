@@ -55,7 +55,7 @@ def _team_commands(groups):
                          help="兩筆 Worker JSON，各含 participant、write_scope，可指定 depends、max_rounds、"
                               "adapter、model、effort、timeout_seconds。預設為離線替身")
     prepare.add_argument("--ttl-minutes", type=int, default=120, help="授權有效分鐘數，預設 120")
-    action("status", "唯讀查看團隊卡、輪次與 Claude CLI 回報模型")
+    action("status", "唯讀查看團隊卡、輪次、Claude CLI 回報模型與自測建議")
     dispatch = action("dispatch", "派指定輪次，重跑時沿用原卡")
     dispatch.add_argument("--worker", required=True, choices=("worker-1", "worker-2"), help="本輪負責人")
     dispatch.add_argument("--round", type=int, required=True, help="這位 Worker 的輪次，從 1 開始")

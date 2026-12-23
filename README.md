@@ -180,3 +180,5 @@ V1 的檔案交接與中斷復原規則見 [角色規範](docs/ROLES.md) 和 [V1
 每個階段都經過獨立審查與測試驗收後才合併。本專案本身就是 zMAHarness「主控負責到底、協作需經同意、結果需獨立驗收」理念的實踐。
 
 授權：MIT，見 [LICENSE](LICENSE)。同時請參閱 [DISCLAIMER.md](DISCLAIMER.md)。回報安全問題的方式見 [SECURITY.md](SECURITY.md)。
+
+團隊收件後，自測全過就先檢閱程式，仍可手動再派。未全過先查 `team status` 的結果與 `message`，由主控決定是否再派或整合。

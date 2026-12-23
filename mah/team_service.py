@@ -397,7 +397,7 @@ def _guidance(manager, parent, controller_id, state, runs, discussion, *, db, no
         if team_plan.parallel_rounds(parent["team"]):
             for spec in parent["team"]["workers"]:
                 worker = state["workers"][spec["participant"]]
-                if worker["can_dispatch"]:
+                if _recommend_round(worker):
                     message += "也可同時派工 " + _dispatch_step(flags, spec, worker)
         return dict(stage="developing", next="accept_worker",
                     next_step=f"mah team accept-worker{flags} --run-id {pending[0]}",
@@ -478,6 +478,11 @@ def _dispatch_step(flags, spec, worker):
     return f"mah team dispatch{flags} --worker {spec['participant']} --round {worker['used'] + 1}{edits}"
 
 
+def _recommend_round(worker):
+    return worker["can_dispatch"] and (not worker.get("dev_tests") or worker["stale"]
+                                       or worker.get("dev_test_reminder"))
+
+
 def _next(state, runs, discussion, team, flags, *, leased):
     def step(text, stage="developing", **extra):
         return dict(stage=stage, next_step=text, **extra)
@@ -526,7 +531,7 @@ def _next(state, runs, discussion, team, flags, *, leased):
         for spec in team["workers"]:
             role = spec["participant"]
             worker = state["workers"][role]
-            if worker["can_dispatch"]:
+            if _recommend_round(worker) and not worker.get("dev_test_reminder"):
                 return step(_dispatch_step(flags, spec, worker))
     if review:
         command = f"mah team accept-worker{flags} --run-id {review[0]} --close-reason <公開理由>"
@@ -540,8 +545,21 @@ def _next(state, runs, discussion, team, flags, *, leased):
         command = action + " --body-file <JSON檔>"
         message = f"{prompt}{command} 處理 {issue['ref']}"
         return step(command, message=message) if leased else step(message)
+    for spec in team["workers"]:
+        role = spec["participant"]
+        worker = state["workers"][role]
+        if worker.get("dev_test_reminder") and not worker["stale"]:
+            if worker["can_dispatch"]:
+                advice = "建議修正後再派 " + _dispatch_step(flags, spec, worker)
+            elif worker["reason"] == "exhausted":
+                advice = "輪數已用完，請主控決定是否整合。"
+            else:
+                continue
+            return step("mah team status" + flags, message=f"請先查看 {role} 的自測結果。{advice}")
     if state["can_integrate"]:
-        return step("mah team integrate" + flags)
+        note = {"message": "整合前請先檢閱程式，自測不算驗收。"} if any(
+            w.get("dev_tests") for w in state["workers"].values()) else {}
+        return step("mah team integrate" + flags, **note)
     for spec in team["workers"]:
         role = spec["participant"]
         worker = state["workers"][role]

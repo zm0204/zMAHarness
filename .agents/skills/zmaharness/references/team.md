@@ -291,3 +291,5 @@ python -B -m mah team status --task-id sample --controller-id lead
 | `rolled_back`、`write_expired` | 寫回已撤回或首次寫入前到期。任務已結束，若要繼續請重新出卡 |
 | `completed`、`rejected` | 已完成寫回或已拒絕，停止 |
 | `gate_blocked` | 閘門阻擋，查整合 Run 的原因並告知作者，不寫回 |
+
+團隊收件後，自測全過就先檢閱程式，仍可手動再派。未全過先查 `team status` 的結果與 `message`，由主控決定是否再派或整合。
