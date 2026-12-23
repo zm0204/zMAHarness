@@ -295,6 +295,7 @@ def _status(manager, db, parent, controller_id, now):
         if run:
             row.update(worker_result.annotate(manager.root / run["run_id"], run, datetime.fromisoformat(now)))
         runs.append(row)
+    state.update(team_dev_tests.pending(db, parent, runs, _flags(state["task_id"], controller_id, parent["head"])))
     usage = worker_result.total_usage(row["usage"] for row in runs if "usage" in row)
     if usage:
         state["usage"] = usage
