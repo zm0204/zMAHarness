@@ -70,6 +70,23 @@ class TeamTests(flows.StandInCase):
         self.assertEqual(self.ledger.get_grant(run["grant_id"])["used_dispatches"], 0)
         self.cleaned()
 
+    def test_second_preflight_refunded(self):
+        self.mixed()
+        self.start()
+        self.reply(ONE, edits=[edit("one.txt", ("base", "ok"))])
+        self.cli_double.login.side_effect = [None, flows.LedgerError(17, "CANARY")]
+        self.send(ONE, code=17)
+        status = self.call("status")
+        self.assertEqual((self.launched(), status["workers"][ONE]["used"]), ([], 0))
+        run = self.ledger.get_run(status["runs"][0]["run_id"])
+        self.assertEqual((run["state"], run["dispatch_consumed"]), ("CANCELLED", 0))
+        self.assertEqual(self.ledger.get_grant(run["grant_id"])["used_dispatches"], 0)
+        self.cli_double.login.side_effect = None
+        rid = self.send(ONE)["run_id"]
+        self.assertEqual(self.send(ONE)["run_id"], rid)
+        self.assertEqual(self.launched(), [rid])
+        self.assertEqual(self.call("status")["workers"][ONE]["used"], 1)
+
     def test_codex_release(self):
         self.deny("codex-exec")
 

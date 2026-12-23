@@ -335,9 +335,15 @@ class CodexExecAdapter(CliWorkerAdapter):
         run, scope, _, _ = service.context(run_id)
         with TemporaryDirectory(prefix="proposal-") as folder:
             # Checked again right before the launch claim, as a read-only launch does.
-            bound = self._bind_write(folder, run_id, model=run["model_requested"], effort=run["effort_requested"],
-                                     executable=executable, version=version,
-                                     team_round=_team_kind({"delivery_scope": scope}) == "round")
+            team_round = _team_kind({"delivery_scope": scope}) == "round"
+            try:
+                bound = self._bind_write(folder, run_id, model=run["model_requested"], effort=run["effort_requested"],
+                                         executable=executable, version=version, team_round=team_round)
+            except LedgerError:
+                # Only a definite refusal before claim. Interrupted reservations remain resumable.
+                if team_round:
+                    self.manager.cancel(run_id)
+                raise
             for name, content in bound.invocation_files(run_id=run_id, template=DELEGATE_TEMPLATE).items():
                 (bound.write_folder / name).write_bytes(content)
             return super(CodexExecAdapter, bound).dispatch_write(service, run_id, task, executable, version, timeout_s,
