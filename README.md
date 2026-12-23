@@ -112,6 +112,7 @@ Worker 只有 `Read` 與 `Edit` 工具，不能執行指令，只能在可拋棄
 - **設定位置**：`%LOCALAPPDATA%\zMAHarness\harness.local.toml`，預設子目錄為 `state`、`worktrees`、`gui`。`agy-print` 和對話核准（`codex_prompt`）預設啟用。CLI 會話固定停用 AI Credits。
 - **派工稽核**。`mah audit <run_id> [--json]` 以唯讀方式查看派工時間軸、各步驟的執行者及證據完整性。預設輸出中文時間軸，加入 `--json` 可取得結構化資料。完整性異常只在輸出中標示，帳本與狀態保持原樣。詳見[派工稽核操作說明](docs/ADAPTERS.md#派工稽核)。
 - **舊資料清理**　執行 `mah cleanup` 預覽過期的 Run、Disposable Worktree 與共同開發任務。共同開發按整個任務判斷，結束且最後相關事件嚴格超過 `privacy.retain_run_dirs_days`（預設 30 天，可用 `--older-than-days N` 覆寫）才清理。仍可繼續、狀態不明、等待決定、待復原或未確認容器移除時會列出保留原因。清理保留帳本、決定、討論摘要與雜湊及作者據以決定的報告。中斷可重跑 `mah cleanup --apply`。自測異常結束的受管暫存副本另於下次自測、收件或套用清理時回收。
+  - 主控副本相對最後封存新增、修改或缺少的路徑列在 `controller_changes`（最多 20 筆，總數見 `controller_change_count`）。尚未封存時比對原快照。副本仍會清理，請先保存需要的檔案。陌生檔案造成保留時請看 `reason` 的相對路徑。
   - 預設只列出（JSON），不寫入任何東西。確認清單後加 `--apply` 才會刪除，刪除無法復原。設定值 `0` 代表停用，只能列出，`--apply` 以結束碼 2 拒絕。`doctor.ps1` 會顯示目前可清理的 Run、Worktree 數量與大約佔用空間（只統計，不刪除）。
   - 匯入原文須另用 `mah import cleanup <review_id> --apply`。除原有保護條件外，所有引用任務都須結束，且距最後相關事件嚴格超過 30 天。仍待核准的卡片只保護原文到建卡後第 30 天（含）。原文清理後仍可查來源與雜湊，若要核准請重新匯入並出卡。
   - 只刪除已結束、而且已採納或拒絕（`accept`／`reject-result`）的 Run；`FAILED`、`FAILED_PRE_SUBMIT`、`CANCELLED`、`ABANDONED` 不需要採納決定。未結束的 Run、成功但尚未採納或拒絕的 Run、未到期的 Run 一律保留，清單會寫出原因。

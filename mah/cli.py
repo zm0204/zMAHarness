@@ -269,7 +269,8 @@ def parser():
             command.add_argument('--output', type=Path, required=True)
         if action == 'override':
             command.add_argument('--decision-file', type=Path, required=True)
-    cleanup = groups.add_parser("cleanup", allow_abbrev=False, help="列出（預設）或刪除過期的 Run 目錄與 Disposable Worktree")
+    cleanup = groups.add_parser("cleanup", allow_abbrev=False,
+                                description="預覽主控副本的變動路徑（最多 20 筆）及保留原因。副本變動仍可清理。", help="列出（預設）或刪除過期的 Run 目錄與 Disposable Worktree")
     cleanup.add_argument("--older-than-days", type=int, help="預設為 privacy.retain_run_dirs_days")
     cleanup.add_argument("--apply", action="store_true", help="實際刪除；未指定時只列出，不寫入任何東西")
     audit = groups.add_parser("audit", help="唯讀查詢派工時間軸與證據完整性", description="核對派工證據、整合 Run 的驗收與決定、寫回後的來源與 Claude 實作模型回報")

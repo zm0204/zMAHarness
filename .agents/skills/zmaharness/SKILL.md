@@ -197,3 +197,4 @@ T4 與 T5 可用 `mah route --task delegate_implement --mode worktree` 檢查具
 請把完整的 `python -B -m mah grant approve <card_id> --sha <完整 SHA-256> --via manual_cli` 交給使用者在自己的互動終端機執行並親手輸入確認碼，使用者回報完成後再派工。
 收到使用者同意協作的回覆後，才讀取 [references/dispatch.md](references/dispatch.md) 並照著執行。
 拒絕或只選切換主控時不讀取。
+清理前先用 `mah cleanup` 查看 `controller_changes` 與總數 `controller_change_count`。清單最多列 20 筆，主控副本有變動仍可清理。請先保存需要的檔案。
