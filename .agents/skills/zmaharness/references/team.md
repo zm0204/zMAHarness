@@ -297,3 +297,5 @@ python -B -m mah team status --task-id sample --controller-id lead
 團隊報告按分工列出整合後各檔案的增刪行數。逐輪列出的風險和未解問題是 Worker 自述，已遮蔽並限制長度，不算驗收。
 
 團隊每輪用時到交付檢查完成。收件與狀態的自測 `duration_seconds` 從記錄容器到確認移除，移除未確認時算到結果入帳，未建立時省略。提醒只列每人最新收件。新報告費用最多六位小數。寫回後 `audit` 的來源為 `applied` 表示核對範圍與本次成果一致，`changed` 表示另有變動或無法核對。
+
+若待清映像檔只有標籤或識別碼與現用紀錄相符，`isolation check` 會保留映像檔、提示原因並存入 `retained-*.json`，可繼續使用。
