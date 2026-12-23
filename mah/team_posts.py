@@ -96,7 +96,9 @@ def feedback(tests, budget=0):
     tails = []
     for item in tests:
         label = f"{item['test_id']}　{item['status']}"
-        if item["status"] != "passed":
+        if item["status"] == "deferred" and "start_round" in item:
+            label += f"（第 {item['start_round']} 輪起才跑）"
+        if item["status"] not in ("passed", "deferred"):
             if item.get("output_redacted"):
                 label += "（已遮蔽）"
             if item.get("output_sanitized"):

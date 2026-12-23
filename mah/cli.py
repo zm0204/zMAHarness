@@ -57,7 +57,7 @@ def _team_commands(groups):
                               "可以提到可見檔案和規格用詞，獨有的內容不能寫進任務、指示、發言或匯入資料")
     prepare.add_argument("--workers-file", type=Path, required=True,
                          help="兩筆 Worker JSON，各含 participant、write_scope，可指定 depends、max_rounds、"
-                              "adapter、model、effort、timeout_seconds。預設為離線替身，"
+                              "adapter、model、effort、timeout_seconds。dev_tests 每項可用 start_round 指定起始輪次。預設為離線替身，"
                               "claude-print 自己讀寫檔案，codex-exec 是提案式，修改由 mah 套用")
     prepare.add_argument("--ttl-minutes", type=int, default=120, help="授權有效分鐘數，預設 120")
     action("status", "唯讀查看團隊卡、輪次、CLI 回報模型、自測建議與整合前的自述提醒")

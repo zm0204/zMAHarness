@@ -325,7 +325,7 @@ def _rounds(db, journal, parent, head, *, legacy_report=False, shown=None):
                 spec["model"], capture["models_observed"], spec["adapter"], **published)
         if changed and spec.get("dev_tests"):
             rounds[joint["participant"]][-1]["dev_tests"] = team_dev_tests.results(
-                db, spec, row, complete=True, legacy_report=legacy_report)
+                db, spec, dict(row, round=joint["round"]), complete=True, legacy_report=legacy_report)
     return rounds
 
 

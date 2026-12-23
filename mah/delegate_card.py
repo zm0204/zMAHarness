@@ -94,6 +94,8 @@ def _team_card_text(card, joint, limits, analysis):
             lines.append("開發自測　在隔離容器執行，結果不算驗收。每項最多 60 秒，收件可能超過 5 分鐘。")
             for test in worker["dev_tests"]:
                 note = "（測試檔由這位 Worker 修改）" if test["path"] in worker["write_scope"] else ""
+                if "start_round" in test:
+                    note += f"（第 {test['start_round']} 輪起才跑）"
                 lines.append(f"  • {test['test_id']}　{test['path']}{note}")
     return "\n".join(lines + [
         limit,

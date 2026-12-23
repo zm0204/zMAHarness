@@ -33,7 +33,7 @@ ACTIONS = {"accept_and_apply": "採納並套用", "request_changes": "要求修�
 _RESULTS = {"passed": "通過", "failed": "失敗", "skipped": "略過", "error": "錯誤",
             "timed_out": "逾時", "unknown": "未知"}
 _DEV_RESULTS = {"passed": "通過", "failed": "失敗", "not_run": "沒有執行", "unknown": "結果未確認",
-                "incomplete": "未完整執行"}
+                "deferred": "尚未執行", "incomplete": "未完整執行"}
 _CORE = {"integrity": "完整性", "paths": "路徑", "scope": "範圍", "size": "大小",
          "secret_patterns": "敏感字串"}
 _CATEGORIES = {None: "無", "finding_high": "高風險或嚴重發現", "core_failed": "核心檢查失敗",
@@ -273,7 +273,10 @@ def _team_participants(subject, summary):
                     tests = row["dev_tests"]
                     _require(row["changed"] and type(tests) is list and 1 <= len(tests) <= 5, "無效的隔離自測")
                     for test in tests:
-                        _fields(test, "test_id", "path", "status", "reason")
+                        _fields(test, "test_id", "path", "status", "reason", optional=("start_round",))
+                        start = test.get("start_round", 1)
+                        _require(type(start) is int and 1 <= start <= 3
+                                 and (test["status"] == "deferred") == (number < start), "自測輪次不符")
                         _require(_identifier(test["test_id"]) and _text(test["path"])
                                  and test["status"] in tuple(_DEV_RESULTS)
                                  and (test["reason"] is None or _text(test["reason"])), "隔離自測紀錄無效")

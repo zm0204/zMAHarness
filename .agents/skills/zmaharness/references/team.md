@@ -132,6 +132,8 @@ python -B -m mah team status --task-id sample --controller-id lead
 
 **Worker 回報只完成一部分（`partial`）或無法進行（`blocked`）時，照常收件。** `worker_report` 列出標示和它說的原因，`status`、`audit` 和報告也看得到。主控先核對缺少的部分，再決定補派下一輪或自己補完。標示不擋整合或驗收，也不能代替獨立驗收和作者的決定。沒有改檔時一律依 `no_change` 處理。
 
+每項可指定 `start_round`（整數，從 1 到這位 Worker 的最大輪數）。例如 `{"test_id":"stage2","path":"test_stage2.py","start_round":2}`。第 1 輪顯示 `deferred`，不啟動這項測試，不建議修正。未指定時從第 1 輪開始。未改檔的確認輪沿用上次結果。
+
 有設定自測時，`accept-worker` 在封存核對與收件留言處理後逐項執行。進度寫到標準錯誤，標準輸出仍是 JSON。每項上限 60 秒，五項加上核驗與清理可能超過五分鐘。團隊仍有效時，這段時間可以發言或派另一位 Worker。啟動容器和執行自測前會分別核對主控與團隊授權。交接、關閉或到期後，舊流程可記錄已移除的容器，不能寫測試結果。若同伴失敗而本輪授權仍有效，進行中的一項照實記錄，其餘列為沒有執行。收件中斷時，現任主控用相同 Run 重送 `accept-worker`，已交接時加上新租約。mah 先按帳本清理先前記下的容器，已記錄結果的項目不重跑。若環境失效會列「沒有執行」和原因，不會轉到主機執行。若移除未確認，請查看 `status` 或 `takeover` 的 `pending_containers`。
 
 若清單中有待清容器，環境恢復後由現任主控執行該項 `next_step` 提供的 `team cleanup-containers` 指令。同一 Run 只需執行一次。交接後須帶當前租約。即使團隊已停下、關閉或到期，仍可補清。

@@ -62,9 +62,12 @@ def validate(worker, paths, plan):
         raise LedgerError(2, "dev_tests 應為陣列，每位 Worker 最多 5 項")
     seen = {t["test_id"] for t in plan}
     for item in tests:
-        if (not isinstance(item, dict) or set(item) != {"test_id", "path"}
+        if (not isinstance(item, dict) or set(item) - {"start_round"} != {"test_id", "path"}
                 or not valid_id(IDENTIFIER, item["test_id"]) or item["test_id"] in seen):
             raise LedgerError(2, "dev_tests 每項須含 test_id 與 path，代號不可重複或與驗收計畫相同")
+        start = item.get("start_round", 1)
+        if type(start) is not int or not 1 <= start <= worker["max_rounds"]:
+            raise LedgerError(2, "dev_tests 的 start_round 須為 1 到這位 Worker 的最大輪數之間的整數")
         seen.add(item["test_id"])
         if (item["path"] not in paths or not item["path"].endswith(".py")
                 or not item["path"].isprintable()):
@@ -104,6 +107,11 @@ def results(db, spec, pin, *, complete=False, output=False, legacy_report=False,
     items = []
     for test in spec["dev_tests"]:
         row = rows.get(test["test_id"])
+        if "start_round" in test and pin["round"] < test["start_round"]:
+            if row is not None:
+                raise LedgerError(20, "尚未到起始輪次，卻已有自測紀錄")
+            items.append(test | dict(status="deferred", reason=f"第 {test['start_round']} 輪起才跑"))
+            continue
         if row is None:
             if complete:
                 raise LedgerError(10, f"請先接續 mah team accept-worker 收件 {pin['run_id']}，完成隔離自測")
@@ -139,7 +147,7 @@ def progress(db, team, state):
         worker["dev_tests"] = tests
         if state["stopped"]:
             continue
-        if any(t["status"] != "passed" for t in tests):
+        if any(t["status"] not in ("passed", "deferred") for t in tests):
             worker["dev_test_reminder"] = "自測未全數通過，請主控檢查並決定是否另開一輪。自測不算驗收。"
         if pin and len(tests) < len(spec["dev_tests"]):
             pending.append(pin["run_id"])
@@ -200,7 +208,8 @@ def _registered(db, manager, parent, child):
     for row in rows:
         name, epoch = row["container_name"], row["epoch"]
         if (not isolated_runner._CONTAINER_NAME.fullmatch(name)
-                or row["test_id"] not in {test["test_id"] for test in spec["dev_tests"]}
+                or row["test_id"] not in {test["test_id"] for test in spec["dev_tests"]
+                                         if test.get("start_round", 1) <= joint["round"]}
                 or row["receipt_sha256"] != sealed.receipt_sha256
                 or row["candidate_sha256"] != receipt["candidate_manifest_sha256"]
                 or not 0 <= epoch < len(owners) or owners[epoch] != row["controller_id"]):
@@ -262,7 +271,8 @@ class _Session:
 
     def __init__(self, manager, parent, child, pin, receipt):
         self.manager, self.parent, self.child = manager, parent, child
-        self.pin, self.receipt = pin, receipt
+        self.pin = dict(pin, round=child["card"]["delivery_scope"]["joint_task"]["round"])
+        self.receipt = receipt
         self.run_id = pin["run_id"]
         head = parent["head"]
         self.controller = head.controller_id if head else parent["origin"]
@@ -332,7 +342,10 @@ class _Session:
         from . import team_plan
 
         scope = self.child["card"]["delivery_scope"]
-        tests = [isolated_runner.DevelopmentTest(**item) for item in spec["dev_tests"]]
+        # Keep all test files out of ordinary inputs. Deferred items are projected
+        # by results(), so the retry loop never launches or records them.
+        tests = [isolated_runner.DevelopmentTest(test_id=item["test_id"], path=item["path"])
+                 for item in spec["dev_tests"]]
         paths = set(scope["read_scope"]).union(scope["write_scope"])
         inputs = sorted(paths - {t.path for t in tests})
         snapshot = team_plan._binding(scope)

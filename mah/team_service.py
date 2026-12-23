@@ -494,8 +494,8 @@ def _dispatch_step(flags, spec, worker):
 
 
 def _recommend_round(worker):
-    return worker["can_dispatch"] and (not worker.get("dev_tests") or worker["stale"]
-                                       or worker.get("dev_test_reminder"))
+    due = any(test["status"] != "deferred" for test in worker.get("dev_tests", ()))
+    return worker["can_dispatch"] and (not due or worker["stale"] or worker.get("dev_test_reminder"))
 
 
 def _next(state, runs, discussion, team, flags, *, leased):
@@ -573,7 +573,7 @@ def _next(state, runs, discussion, team, flags, *, leased):
             return step("mah team status" + flags, message=f"請先查看 {role} 的自測結果。{advice}")
     if state["can_integrate"]:
         note = {"message": "整合前請先檢閱程式，自測不算驗收。"} if any(
-            w.get("dev_tests") for w in state["workers"].values()) else {}
+            t["status"] != "deferred" for w in state["workers"].values() for t in w.get("dev_tests", ())) else {}
         return step("mah team integrate" + flags, **note)
     for spec in team["workers"]:
         role = spec["participant"]
