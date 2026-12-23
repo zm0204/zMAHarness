@@ -40,10 +40,10 @@ class TeamDisplayTests(unittest.TestCase):
         for phrase in (
             "/example/menu", "menu · 調整選單和查詢介面", "核准後有效 45 分鐘", "主控負責】app.py",
             "【worker-1】fake · 模型 fake-api · 思考程度 low", "CLI 版本 不適用（離線替身）",
-            "負責修改　api.py", "可讀不可改　app.py、contract.txt、ui.py",
+            "負責修改　api.py", "【兩位 Worker 共同唯讀】app.py、contract.txt", "另可讀不可改　ui.py",
             "不必等其他人，最多 2 輪，單輪逾時 30 秒",
             "【worker-2】fake · 模型 fake-ui · 思考程度 medium",
-            "負責修改　ui.py", "可讀不可改　api.py、app.py、contract.txt",
+            "負責修改　ui.py", "另可讀不可改　api.py",
             "須等 worker-1 的成果通過驗收，最多 3 輪，單輪逾時 60 秒",
             "合計最多 5 次", "最長共 240 秒", "含本機整合最長 300 秒", "事前未知，依 CLI 回報", "額度可能共用",
             "每一輪派工和整合都不再詢問", "一輪失敗", "不會自動重試", "有歧義的需求", "變更範圍",
@@ -51,6 +51,18 @@ class TeamDisplayTests(unittest.TestCase):
             'menu-test（工作目錄 .）["python", "-B", "-m", "unittest", "test_menu"]',
         ):
             self.assertIn(phrase, text)
+
+        self.assertEqual(text.count("contract.txt"), 1)
+
+    def test_disjoint_readonly(self):
+        card = example_card()
+        joint = card["delivery_scope"]["joint_task"]
+        joint["shared"] = []
+        joint["controller"]["write_scope"] = []
+        text = delegate_card_text(card)
+        self.assertIn("共同唯讀】無", text)
+        self.assertIn("負責修改　api.py\n另可讀不可改　ui.py", text)
+        self.assertIn("負責修改　ui.py\n另可讀不可改　api.py", text)
 
     def test_version_and_quota_notice_depend_on_service(self):
         card = example_card()

@@ -37,7 +37,7 @@ from .delivery_service import DeliveryService, digest as service_digest, snapsho
 from .joint_integration_recovery import pending_proposal
 from .ledger import DELEGATE_TEMPLATE, IDENTIFIER, SHA256, TEMPLATE_TIMEOUTS, LedgerError, timestamp, valid_id
 from .run_manager import _publish, check_write_task
-from .worker_result import failure_text, report_of
+from .worker_result import failure_text, model_info, report_of
 
 STATE = "service.json"
 INTEGRATOR = {"adapter": "fake", "model": "mah-integrator", "effort_max": "low"}
@@ -806,18 +806,21 @@ def _measured_summary(manager, record, run, sealed, summary):
     worker = manager.ledger.get_run(record.worker_run_id)
     metrics = {"duration_seconds": _elapsed(worker["launched_at"], worker["finished_at"]),
                "total_tokens": None, "cost_usd": None}
+    observed = {}
     if record.adapter == "claude-print":
         # The reviewed worker archive, including this capture, was rehashed by verify_candidate.
         capture = json.loads(dw._read(sealed.path / "worker", "evidence/capture.json", check_streams=True))
+        if "models_observed" in capture:
+            observed["model_info"] = model_info(record.model, capture["models_observed"])
         for key in ("total_tokens", "cost_usd"):
             metrics[key] = capture.get(key)
     # Both evidence files were rehashed by verify_candidate. The summary author cannot set or drop this label.
     result = json.loads(dw._read(sealed.path / "worker", "evidence/result.json", 8 * 1024 * 1024, check_streams=True))
     reported = report_of(result)
-    side = {key: value for key, value in summary["worker"].items() if key != "worker_report"}
+    side = {key: value for key, value in summary["worker"].items() if key not in ("worker_report", "model_info")}
     return summary | {
         "controller": summary["controller"] | dict.fromkeys(metrics),
-        "worker": side | metrics | {"duration_basis": "launch_to_delivery"}
+        "worker": side | observed | metrics | {"duration_basis": "launch_to_delivery"}
         | ({"worker_report": reported} if reported else {}),
         "integration": {"duration_seconds": _elapsed(run["launched_at"], run["finished_at"])},
         "duration_seconds": _elapsed(worker["launched_at"], run["finished_at"]),

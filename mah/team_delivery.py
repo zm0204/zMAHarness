@@ -300,6 +300,10 @@ def _rounds(db, journal, parent, head, *, legacy_report=False):
             total_tokens=capture.get("total_tokens"), cost_usd=capture.get("cost_usd"),
             **(dict(worker_report=report) if report else {})))
         spec = next(w for w in parent["team"]["workers"] if w["participant"] == joint["participant"])
+        # The absence of the capture field identifies pre-observation evidence.
+        if spec["adapter"] == "claude-print" and "models_observed" in capture:
+            rounds[joint["participant"]][-1]["model_info"] = worker_result.model_info(
+                spec["model"], capture["models_observed"])
         if changed and spec.get("dev_tests"):
             rounds[joint["participant"]][-1]["dev_tests"] = team_dev_tests.results(
                 db, spec, row, complete=True, legacy_report=legacy_report)

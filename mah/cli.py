@@ -38,13 +38,13 @@ def _team_commands(groups):
 
     def action(name, help_text):
         exact = name in ("decide", "integrate", "handoff", "apply", "reject", "recover")
-        cmd = team.add_parser(name, help=help_text, allow_abbrev=not exact)
+        cmd = team.add_parser(name, help=help_text, description=help_text, allow_abbrev=not exact)
         cmd.add_argument("--task-id", required=True, help="團隊卡的任務代號")
         cmd.add_argument("--controller-id", required=True, help="目前的主控代號")
         cmd.add_argument("--lease", help="交接後推進任務時，提供 team takeover 的當前租約")
         return cmd
 
-    prepare = action("prepare", "建立主控工作副本與團隊卡，不核准也不派工")
+    prepare = action("prepare", "建立團隊卡，分列共同唯讀、各自修改與另可唯讀的檔案，不核准也不派工")
     prepare.add_argument("--import-ref", action="append", help="作者核准的參考資料，不是指令。review_id:context_sha256，最多三份")
     prepare.add_argument("--repo", type=Path, required=True, help="目標 Git 專案根目錄")
     prepare.add_argument("--task-file", type=Path, required=True, help="UTF-8 任務原文，所有輪次共用")
@@ -55,7 +55,7 @@ def _team_commands(groups):
                          help="兩筆 Worker JSON，各含 participant、write_scope，可指定 depends、max_rounds、"
                               "adapter、model、effort、timeout_seconds。預設為離線替身")
     prepare.add_argument("--ttl-minutes", type=int, default=120, help="授權有效分鐘數，預設 120")
-    action("status", "唯讀查看團隊卡與輪次")
+    action("status", "唯讀查看團隊卡、輪次與 Claude CLI 回報模型")
     dispatch = action("dispatch", "派指定輪次，重跑時沿用原卡")
     dispatch.add_argument("--worker", required=True, choices=("worker-1", "worker-2"), help="本輪負責人")
     dispatch.add_argument("--round", type=int, required=True, help="這位 Worker 的輪次，從 1 開始")
@@ -64,7 +64,7 @@ def _team_commands(groups):
     instructions.add_argument("--instructions-file", type=Path, help="UTF-8 多行指示，重跑時須相同")
     dispatch.add_argument("--edits-file", type=Path, help="離線替身的修改 JSON，未改檔用 {}")
     dispatch.add_argument("--posts-file", type=Path, help="離線替身的 posts 欄位原文")
-    accept = action("accept-worker", "收件並核對範圍與封存，不執行測試")
+    accept = action("accept-worker", "收件並核對範圍與封存，顯示 Claude CLI 回報模型與差異提醒")
     accept.add_argument("--run-id", required=True, help="dispatch 回傳的 Run 代號")
     accept.add_argument("--close-reason", help="已查看不合格留言，記錄結案理由，不代為發布")
     post = action("post", "發布主控訊息或技術裁決")
@@ -83,7 +83,7 @@ def _team_commands(groups):
     for cmd in (integrate, handoff):
         cmd.add_argument("--confirm-controller-sha256", help="檢閱主控檔案差異後，提供 takeover 的確認雜湊")
     action("accept", "按原計畫獨立驗收整合候選，過期後重驗同一份候選")
-    report = action("report", "顯示完整團隊報告、雜湊與修補檔路徑")
+    report = action("report", "顯示完整團隊報告、每輪模型回報、雜湊與修補檔路徑")
     report.add_argument("--self-tests-file", type=Path,
                         help="選填開發自測 JSON，按 controller、worker-1、worker-2 列出 [{test_id, status}]")
     for name, label in (("apply", "作者明確「採納並套用」後寫回"), ("reject", "記錄作者拒絕，不寫回")):
@@ -148,7 +148,9 @@ def parser():
     for action, text in (("status", "目前狀態與下一步"), ("accept-worker", "主控驗收 Worker 的部分"),
                          ("integrate", "封存並由 mah 確定性整合，過安全閘門"),
                          ("accept", "依核准時凍結的計畫做獨立驗收，過期後可重驗"), ("recover", "寫回中斷時復原")):
-        joint.add_parser(action, help=text).add_argument("--task-id", required=True, help="出卡時的共同開發任務代號")
+        detail = text + ("，含 Claude CLI 回報模型" if action in ("status", "accept-worker") else "")
+        command = joint.add_parser(action, help=text, description=detail)
+        command.add_argument("--task-id", required=True, help="出卡時的共同開發任務代號")
     joint_dispatch = joint.add_parser("dispatch", help="依已核准的共同開發卡派 Worker 一次")
     joint_dispatch.add_argument("--task-id", required=True, help="出卡時的共同開發任務代號")
     joint_dispatch.add_argument("--task-file", type=Path, required=True, help="與出卡時位元組相同的任務原文檔案")
@@ -156,7 +158,7 @@ def parser():
                                 help="必須與核准卡相同，預設為離線替身")
     joint_dispatch.add_argument("--edits-file", type=Path,
                                 help="離線替身 Worker 的修改內容 JSON：{相對路徑: 文字}")
-    joint_report = joint.add_parser("report", help="產生交給使用者決定的報告")
+    joint_report = joint.add_parser("report", description="顯示驗收與 Claude CLI 回報模型，名稱不同只提醒", help="產生交給使用者決定的報告")
     joint_report.add_argument("--task-id", required=True, help="出卡時的共同開發任務代號")
     joint_report.add_argument("--summary-file", type=Path, help="選填，報告摘要 JSON")
     for action, text in (("apply", "使用者明確「採納並套用」後寫回"), ("reject", "使用者拒絕，不寫回")):
@@ -225,11 +227,11 @@ def parser():
     dispatch.add_argument("--timeout", type=int)
     dispatch.add_argument("--requirements-file", type=Path)
     dispatch.add_argument("--bundle-smoke", action="store_true", help=argparse.SUPPRESS)
-    status = groups.add_parser("status")
+    status = groups.add_parser("status", description="查看派工狀態與 Claude 實作模型回報")
     selector = status.add_mutually_exclusive_group(required=True)
     selector.add_argument("run_id", nargs="?")
     selector.add_argument("--active", action="store_true")
-    collect = groups.add_parser("collect")
+    collect = groups.add_parser("collect", description="收件並顯示 Claude 實作模型回報，名稱不同只提醒")
     collect.add_argument("run_id")
     collect.add_argument("--replay-output", action="store_true", help="僅用原始 agy 收據重收集結構化輸出衝突")
     verify = groups.add_parser("verify")
@@ -261,7 +263,7 @@ def parser():
     cleanup = groups.add_parser("cleanup", allow_abbrev=False, help="列出（預設）或刪除過期的 Run 目錄與 Disposable Worktree")
     cleanup.add_argument("--older-than-days", type=int, help="預設為 privacy.retain_run_dirs_days")
     cleanup.add_argument("--apply", action="store_true", help="實際刪除；未指定時只列出，不寫入任何東西")
-    audit = groups.add_parser("audit", help="唯讀查詢派工時間軸與證據完整性")
+    audit = groups.add_parser("audit", help="唯讀查詢派工時間軸與證據完整性", description="核對派工證據與 Claude 實作模型回報")
     audit.add_argument("run_id")
     audit.add_argument("--json", action="store_true", help="輸出結構化稽核資料")
     models = groups.add_parser("models", help="列出模型目錄與帳號偵測結果（唯讀）")

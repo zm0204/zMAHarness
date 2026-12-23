@@ -250,7 +250,9 @@ def _team_participants(subject, summary):
             _require(_text(part["adapter"]) and type(rounds) is list and 1 <= len(rounds) <= 3, "無效的輪次紀錄")
             latest = None
             for number, row in enumerate(rounds, start=1):
-                _fields(row, "run_id", "round", "changed", *_METRICS, optional=("dev_tests", "worker_report"))
+                _fields(row, "run_id", "round", "changed", *_METRICS, optional=("dev_tests", "worker_report", "model_info"))
+                if "model_info" in row:
+                    _check_model(row["model_info"])
                 if "worker_report" in row:
                     _worker_report(row["worker_report"], "worker_report")
                 if "dev_tests" in row:
@@ -324,6 +326,14 @@ def _discussion_blockers(discussion):
     return blockers
 
 
+def _check_model(info):
+    from .worker_result import model_info
+
+    _fields(info, "requested", "observed", "mismatch", "message")
+    _require(_text(info["requested"]) and type(info["mismatch"]) is bool
+             and info == model_info(info["requested"], info["observed"]), "模型回報格式不符")
+
+
 def _worker_report(row, path):
     """A non-completed Worker's own statement. It is displayed, and never decides adoption."""
     _fields(row, "status", "label", "reason")
@@ -385,10 +395,12 @@ def validate_summary(row):
     for role in ("controller", "worker"):
         part, path = row[role], "summary." + role
         # Older sealed reports have no duration basis. Rebuild their original text unchanged.
-        optional = (*_METRICS, "duration_basis", "worker_report") if role == "worker" else _METRICS
+        optional = (*_METRICS, "duration_basis", "worker_report", "model_info") if role == "worker" else _METRICS
         _summary_fields(part, path, "goal", "changes", "self_tests", optional=optional)
         if "duration_basis" in part:
             _require(part["duration_basis"] == "launch_to_delivery", f"{path}.duration_basis 預期 launch_to_delivery")
+        if "model_info" in part:
+            _check_model(part["model_info"])
         if "worker_report" in part:
             _worker_report(part["worker_report"], path + ".worker_report")
         _summary_text(part["goal"], path + ".goal")
@@ -562,6 +574,8 @@ def _render_team(r):
         for row in part.get("rounds", ()):
             change = "有改檔" if row["changed"] else "未改檔（確認輪）"
             lines.append(f"  第 {row['round']} 輪　{change}　{_usage(row)}")
+            if "model_info" in row:
+                lines.append("    " + row["model_info"]["message"])
             if "worker_report" in row:
                 lines.append("    " + _render_report(row["worker_report"]))
             if row.get("dev_tests"):
@@ -638,6 +652,8 @@ def _render(r, gate_issues):
         lines.extend(["開發自測（不列入驗收）　" + ("、".join(tests) or "無紀錄"), _usage(part)])
         if part.get("duration_basis") == "launch_to_delivery":
             lines.append("Worker 用時從啟動算到交付完成，包含等待收件與檢查的時間。")
+        if "model_info" in part:
+            lines.append(part["model_info"]["message"])
         if "worker_report" in part:
             lines.append(_render_report(part["worker_report"]))
 
