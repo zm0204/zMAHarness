@@ -275,7 +275,7 @@ def _capture(db, journal, row):
     return artifact._json(raw)
 
 
-def _rounds(db, journal, parent, head):
+def _rounds(db, journal, parent, head, *, legacy_report=False):
     rows = db.execute("""SELECT r.*, c.content_json, d.receipt_sha256 FROM runs r JOIN grants g USING(grant_id)
                          JOIN cards c USING(card_id) LEFT JOIN deliveries d ON d.run_id=r.run_id
                          WHERE g.approval_evidence=? AND r.dispatch_consumed=1 ORDER BY r.rowid""",
@@ -297,7 +297,8 @@ def _rounds(db, journal, parent, head):
             total_tokens=capture.get("total_tokens"), cost_usd=capture.get("cost_usd")))
         spec = next(w for w in parent["team"]["workers"] if w["participant"] == joint["participant"])
         if changed and spec.get("dev_tests"):
-            rounds[joint["participant"]][-1]["dev_tests"] = team_dev_tests.results(db, spec, row, complete=True)
+            rounds[joint["participant"]][-1]["dev_tests"] = team_dev_tests.results(
+                db, spec, row, complete=True, legacy_report=legacy_report)
     return rounds
 
 
@@ -323,9 +324,9 @@ def _discussion(db, journal, state, *, publishing=False):
     return audit, head
 
 
-def _build(db, journal, state, reported_at, *, publishing=False, self_tests=None):
+def _build(db, journal, state, reported_at, *, publishing=False, self_tests=None, legacy_report=False):
     audit, head = _discussion(db, journal, state, publishing=publishing)
-    rounds = _rounds(db, journal, state.parent, head)
+    rounds = _rounds(db, journal, state.parent, head, legacy_report=legacy_report)
     summary = joint_report.team_summary(state.parent["team"], rounds, audit, self_tests=self_tests)
     return joint_report.build_team_report(**_acceptance(state), summary=summary, reported_at=reported_at)
 
@@ -347,6 +348,11 @@ def _rebuild(db, journal, state, document):
     self_tests = {role: part["self_tests"] for role, part in summary["workers"].items()}
     self_tests["controller"] = summary["controller"]["self_tests"]
     rebuilt = _build(db, journal, state, r["reported_at"], self_tests=self_tests)
+    if rebuilt["receipt"]["summary"]["workers"] != summary["workers"]:
+        # Old output-based labels are valid only for the exact journal pin.
+        pin = _latest_joint_report(db, state.view["run_id"])
+        _require(pin and pin["report_sha256"] == document["report_sha256"], _LATEST, 10)
+        rebuilt = _build(db, journal, state, r["reported_at"], self_tests=self_tests, legacy_report=True)
     if "requirements" not in summary["discussion"] and "requirements" in rebuilt["receipt"]["summary"]["discussion"]:
         pin = _latest_joint_report(db, state.view["run_id"])
         _require(pin and pin["report_sha256"] == document["report_sha256"], _LATEST, 10)

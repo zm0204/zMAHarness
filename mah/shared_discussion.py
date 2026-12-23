@@ -58,10 +58,13 @@ _PRIVATE = re.compile(
 )
 # Mask recognized tokens in place. For private keys, headers and assignments
 # the value can span arbitrary delimiters, so mask through the end of the field.
+_FIELD = r"""(?:api[ _-]?key|password|passwd|secret|token|authorization|cookie|密碼|金鑰|令牌)["']?\s*[:=]"""
+_OPTION = r"--(?:api-key|password|secret|token)"
+_EMPTY_FIELD = re.compile(rf"(?:{_FIELD}|{_OPTION})\s*\Z", re.I)
 _SENSITIVE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY.*|"
-    r"""(?:api[ _-]?key|password|passwd|secret|token|authorization|cookie|密碼|金鑰|令牌)["']?\s*[:=].*|"""
-    r"--(?:api-key|password|secret|token)\s+.*|\bbearer\s+\S+|\bbasic\s+[a-z0-9+/]{8,}=*|"
+    rf"{_FIELD}.*|{_OPTION}\s+.*|"
+    r"\bbearer\s+\S+|\bbasic\s+[a-z0-9+/]{8,}=*|"
     r"\b[a-z][a-z0-9+.-]{0,31}://[^\s/]*@\S+|"
     r"(?<![a-z0-9])(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-|AIza)[A-Za-z0-9_-]{8,}|"
     r"(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+|"
@@ -96,7 +99,7 @@ def _approval_ref(value):
 
 def _text(value, limit):
     _require(type(value) is str and 0 < len(value) <= limit and value.strip()
-             and not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]", value)
+             and not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]", value)
              and not _BIDI.search(value),
              "Invalid discussion text")
     normalized = normalize("NFKC", value)

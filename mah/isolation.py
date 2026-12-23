@@ -6,8 +6,8 @@ container used for the export is never started. check() creates one empty
 container and verifies every isolation condition. ready_image() only looks.
 None of them falls back to the host, starts Docker or changes its settings.
 
-Containers and images are only ever removed by a random name that was written
-to the state directory before it was created.
+Container names are recorded before creation. Image cleanup also requires
+the immutable ID returned by import and a matching, exclusive tag.
 """
 from contextlib import contextmanager
 import errno
@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
@@ -191,38 +192,68 @@ def _forget(folder):
     (folder / "pending.json").unlink(missing_ok=True)
 
 
+def _retain(folder, tag, image, reason):
+    # Keep the evidence without blocking future setup or retrying a disputed ID.
+    atomic_write(folder / f"retained-{tag.split(':')[1]}.json",
+                 dw.canonical(dict(tag=tag, image_id=image, reason=reason)))
+    print(f"已保留映像檔，未刪除 {tag}（{image or '識別碼未知'}）。{reason}。請手動核對。", file=sys.stderr)
+
+
+def _remove_image(folder, docker, tag, image):
+    found = _tagged(docker, tag)
+    if not image:
+        if found:  # An interrupted import, or a legacy tag-only entry.
+            _retain(folder, tag, None, "沒有匯入時的識別碼")
+        return
+    if found != image:
+        _retain(folder, tag, image, "標籤已指向別的映像檔" if found else "查不到原標籤")
+        return
+    try:
+        item, = decode_json(docker.call(["image", "inspect", image]))
+    except ir._Blocked as exc:
+        if str(exc) != "image_failed":
+            raise
+        _retain(folder, tag, image, "查不到映像檔詳細資料")
+        return
+    if item.get("Id") != image or item.get("RepoTags") != [tag]:
+        _retain(folder, tag, image, "識別碼或標籤清單與紀錄不符")
+        return
+    # Even a tag transfer after the last check cannot redirect this removal.
+    docker.call(["image", "rm", image], timeout=60)
+
+
 def _remove_leftovers(folder, docker):
-    """Finish an interrupted command. Only names recorded here are touched."""
+    """Finish interrupted work without inferring ownership from a tag."""
     pending = _read(folder / "pending.json", "cleanup_unconfirmed")
     if pending is None:
         return
-    ir._require(type(pending) is dict and pending.keys() <= {"container", "tag"}
-                and all(type(value) is str for value in pending.values()), "cleanup_unconfirmed")
+    ir._require(type(pending) is dict and pending.keys() <= {"container", "tag", "image_id"}
+                and all(type(value) is str for value in pending.values())
+                and ("tag" not in pending or _TAG.fullmatch(pending["tag"]))
+                and ("image_id" not in pending or ("tag" in pending and _IMAGE_ID.fullmatch(pending["image_id"]))),
+                "cleanup_unconfirmed")
     if "container" in pending:
         ir._require(ir._CONTAINER_NAME.fullmatch(pending["container"]), "cleanup_unconfirmed")
         docker.remove(pending["container"])
     if "tag" in pending:
-        ir._require(_TAG.fullmatch(pending["tag"]), "cleanup_unconfirmed")
         try:
-            current = _record(folder)["tag"]
-        except ir._Blocked:
+            current = _record(folder)
+        except ir._Blocked as exc:
+            if str(exc) != "not_prepared":
+                _retain(folder, pending["tag"], pending.get("image_id"), "無法核對目前使用的映像檔紀錄")
+                _forget(folder)
+                return
             current = None
-        # Interrupted just after the record was written: the image is in use.
-        if pending["tag"] != current and _tagged(docker, pending["tag"]):
-            docker.call(["image", "rm", pending["tag"]], timeout=60)
+        tag, image = pending["tag"], pending.get("image_id")
+        # A crash between publication and forgetting must never remove the live ID.
+        if not current or (tag != current["tag"] and image != current["image_id"]):
+            _remove_image(folder, docker, tag, image)
     _forget(folder)
 
 
 def _remove_previous(folder, docker, previous):
-    """Remove the replaced image, but not a name that somebody else took over."""
-    if _tagged(docker, previous["tag"]) == previous["image_id"]:
-        _remember(folder, tag=previous["tag"])
-        _remove_leftovers(folder, docker)
-        return
-    # The recorded image lost its name. Another name means another owner.
-    item, = decode_json(docker.call(["image", "inspect", previous["image_id"]]))
-    if item["Id"] == previous["image_id"] and not item["RepoTags"]:
-        docker.call(["image", "rm", previous["image_id"]], timeout=60)
+    _remember(folder, tag=previous["tag"], image_id=previous["image_id"])
+    _remove_leftovers(folder, docker)
 
 
 def _probe(docker, image, before_create):
@@ -269,13 +300,17 @@ def _build(folder, docker):
     docker.call(["create", "--name", name, "--pull=never", "--network=none", SOURCE], timeout=60)
     docker.call(["export", "--output", str(archive), name], timeout=300)
     docker.remove(name)
-    docker.call(["import", str(archive), tag], timeout=300)
+    _remember(folder, tag=tag)
+    raw = docker.call(["import", str(archive), tag], timeout=300)
+    ir._require(re.fullmatch(rb"sha256:[0-9a-f]{64}(?:\r?\n)?", raw), "import_failed")
+    image = raw.strip().decode("ascii")
+    _remember(folder, tag=tag, image_id=image)
     archive.unlink()
-    image = _tagged(docker, tag)
-    ir._require(image and _IMAGE_ID.fullmatch(image), "import_failed")
+    ir._require(_tagged(docker, tag) == image, "image_changed")
     _require_clean(docker, image)
-    # Record the image only once a real container has passed every condition.
-    _probe(docker, image, lambda container: _remember(folder, container=container, tag=tag))
+    _probe(docker, image, lambda container: _remember(folder, container=container, tag=tag, image_id=image))
+    ir._require(_tagged(docker, tag) == image, "image_changed")
+    _require_clean(docker, image)
     return dict(image_id=image, tag=tag, source=SOURCE, source_digest=SOURCE_DIGEST, created_at=timestamp(utc_now()))
 
 
@@ -312,13 +347,13 @@ def setup(state, *, progress=lambda text: None):
             try:
                 _remove_previous(folder, docker, previous)
             except ir._Blocked:
-                pass  # Still used by a running test, or already gone.
+                print("無法核對或移除舊映像檔，已保留待清理紀錄。請再執行 mah isolation check。", file=sys.stderr)
         return record, downloaded, True
 
 
 def add_commands(groups):
     actions = groups.add_parser("isolation", help="準備與檢查隔離自測環境").add_subparsers(dest="action", required=True)
-    prepare = actions.add_parser("setup", help="列出要下載的內容，加上確認參數才會準備環境")
+    prepare = actions.add_parser("setup", allow_abbrev=False, help="列出要下載的內容，加上確認參數才會準備環境")
     prepare.add_argument(CONFIRM, action="store_true", help="同意下載官方映像檔並建立本機映像檔")
     actions.add_parser("check", help="建立一個空容器，核對全部隔離條件後移除")
 

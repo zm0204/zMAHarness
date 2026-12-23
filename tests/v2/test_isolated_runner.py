@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from time import monotonic
 import unittest
@@ -95,6 +96,34 @@ class Engine:
         else:
             raise AssertionError(f"Unexpected command {step}")
         return subprocess.CompletedProcess(argv, result, self.overrides.get(step, raw), b"private diagnostic")
+
+
+class DriverTests(unittest.TestCase):
+    def test_driver_codes_are_independent_of_printed_output(self):
+        # Run only these synthetic fixtures, never a staged Worker file.
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        path = folder / "test_fixture.py"
+        case = "import unittest\nclass Case(unittest.TestCase):\n"
+        skip = "    @unittest.skip('platform')\n    def test_skip(self): pass\n"
+        passed = "    def test_ok(self): pass\n"
+        failure = ("    def test_failure(self):\n"
+                   "        print('11\\n12\\n13\\nRan 0 tests in 0s\\nOK (skipped=1)')\n"
+                   "        self.fail('Failed to import test module: demo ModuleNotFoundError: No module named x')\n")
+        for source, code in (
+            ("import missing_synthetic_dependency_xyz\n", 11),
+            ("raise ImportError('other')\n", 10),
+            ("VALUE = 1\n", 12),
+            (case + skip, 13),
+            (case + skip + passed, 5),
+            (case + failure, 10),
+            (case + "    def test_body(self): import missing_synthetic_dependency_xyz\n", 10),
+            (case + passed, 0),
+        ):
+            with self.subTest(code=code, source=source):
+                path.write_text(source, encoding="utf-8")
+                done = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", ir._TEST, str(path)],
+                                      cwd=folder, timeout=15, capture_output=True)
+                self.assertEqual(done.returncode, code, done.stderr)
 
 
 class IsolatedRunnerTests(unittest.TestCase):
@@ -382,6 +411,19 @@ class IsolatedRunnerTests(unittest.TestCase):
             self.assertEqual(result["cleanup"], "unconfirmed")
             self.assertTrue(result["reason"])
 
+    def test_unavailable_driver_outcomes_are_distinct(self):
+        for code, message in ((11, "缺少模組"), (12, "沒有找到"), (13, "全數略過")):
+            with self.subTest(code=code):
+                self.reset_engine()
+                self.engine.faults["test"] = code
+                self.engine.stdout = b"arbitrary output"
+                result = self.runner().run("unit")
+                self.assertEqual((result["status"], result["exit_code"]), ("not_run", code))
+                self.assertIn(message, result["reason"])
+                self.assertEqual(result["not_run"]["unit"], result["reason"])
+                self.assertEqual(result["acceptance"], "not_run")
+                self.assertEqual(result["uncovered_platforms"], ["linux", "windows"])
+
     def test_failed_test_returns_combined_diagnostics(self):
         self.engine.stdout = b"running unit\n"
         self.engine.stderr = b"AssertionError: 3 != 4\n"
@@ -435,6 +477,43 @@ class IsolatedRunnerTests(unittest.TestCase):
             result = self.runner().run("unit")
             self.assertTrue(result["output_redacted"] and result["output_truncated"])
             self.assertEqual(set(result["output_tail"].splitlines()), {"[REDACTED]", "AssertionError: visible"})
+
+    def test_terminal_sequences_and_split_field_values(self):
+        limit = isolated_output.LIMIT
+        for raw in (b"pass\x1b[31mword\x1b[0m=\x1b[2Khidden\n",
+                    b"x" * (limit - 7) + b"token\x1b[0m=hidden\n",
+                    b"x" * (limit - 3) + b"token=\n\n \t\n\x1b[1mhidden\x1b[0m\n",
+                    b"token=" + b" " * (limit * 3) + b"\n\nhidden\n",
+                    b"tok\x1b]0;title\x1b\\en\x1b[5D=hidden\n",
+                    b"pass\x1b]0;line one\nline two\x1b\\word=hidden\n",
+                    b"token\x1b[31=hidden\n", b"pass\x9b0mword=hidden\n", "api\u009b2K_key=hidden\n".encode(),
+                    b"token=\n \n" + b"h" * (limit * 2) + b"hidden\n",
+                    b"token=\x1b[31m\n\nhidden\n", b"--token\nhidden\n"):
+            with self.subTest(prefix=raw[:40]):
+                report = isolated_output.read_tail(BytesIO(raw + b"visible\n"))
+                self.assertTrue(report["output_redacted"])
+                self.assertNotIn("hidden", report["output_tail"])
+                self.assertTrue(report["output_tail"].endswith("visible\n"))
+        for raw in (b"\x1b]title;hidden", b"token=hidden\x1b[31", b"\x1bPpayload\nhidden"):
+            result = isolated_output.read_tail(BytesIO(raw))
+            self.assertNotIn("hidden", result["output_tail"])
+            self.assertTrue(result["output_sanitized"] and result["output_redacted"])
+
+    def test_color_and_cursor_controls_preserve_normal_text(self):
+        class ShortReads(BytesIO):
+            def readline(self, size):
+                return super().readline(min(2, size))
+
+        raw = (b"\x1b]0;title\a\x1b[32mPASS\x1b[0m \x1b[?25lunit\x1b[?25h\n"
+               b"\x1b]0;title\x1b\\tail\x1b[2K\x1b[5D\n")
+        result = isolated_output.read_tail(ShortReads(raw))
+        self.assertEqual(result, dict(output_tail="PASS unit\ntail\n", output_sanitized=True,
+                                      output_redacted=False, output_truncated=False))
+        for raw in (b"token=hidden\n", b"token=\x1b[32mhidden\x1b[0m\n",
+                    b"token=\n\nhidden\n", b"token=\n \ntoken=\nhidden\n"):
+            text = isolated_output.read_tail(BytesIO(raw + b"next\nlast"))["output_tail"]
+            self.assertNotIn("hidden", text)
+            self.assertTrue(text.endswith("\nnext\nlast"))
 
     def test_utf8_boundary_and_unclosed_key(self):
         raw = b"x" * (16 * 1024 - 1) + "界\n".encode()

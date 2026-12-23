@@ -37,7 +37,8 @@ def _team_commands(groups):
     team = groups.add_parser("team", help="團隊開發與輪次驗收").add_subparsers(dest="action", required=True)
 
     def action(name, help_text):
-        cmd = team.add_parser(name, help=help_text)
+        exact = name in ("decide", "integrate", "handoff", "apply", "reject", "recover")
+        cmd = team.add_parser(name, help=help_text, allow_abbrev=not exact)
         cmd.add_argument("--task-id", required=True, help="團隊卡的任務代號")
         cmd.add_argument("--controller-id", required=True, help="目前的主控代號")
         cmd.add_argument("--lease", help="交接後推進任務時，提供 team takeover 的當前租約")
@@ -157,7 +158,7 @@ def parser():
     joint_report.add_argument("--task-id", required=True, help="出卡時的共同開發任務代號")
     joint_report.add_argument("--summary-file", type=Path, help="選填，報告摘要 JSON")
     for action, text in (("apply", "使用者明確「採納並套用」後寫回"), ("reject", "使用者拒絕，不寫回")):
-        decide = joint.add_parser(action, help=text)
+        decide = joint.add_parser(action, help=text, allow_abbrev=False)
         decide.add_argument("--task-id", required=True, help="出卡時的共同開發任務代號")
         decide.add_argument("--decision-ref", required=True, help="指向這次使用者決定的識別碼，例如 final:20261220-1")
         decide.add_argument("--reason", required=True, help="記錄使用者給的決定理由")
@@ -165,6 +166,8 @@ def parser():
                             ("（必填）" if action == "apply" else "（目前驗收有報告時必填）"))
     from .joint_handoff import add_commands
     add_commands(joint)
+    for name in ("handoff", "integrate", "recover"):
+        joint.choices[name].allow_abbrev = False
     handoff_help = {"task_id": "出卡時的共同開發任務代號", "to": "接手主控的公開代稱",
                     "operation_id": "本次交接的唯一代號，中斷重送時沿用"}
     for name in ("handoff", "takeover"):
@@ -198,11 +201,11 @@ def parser():
     show.add_argument("--json", action="store_true", help="供主控讀取帳本中的卡片與核准雜湊")
     card.add_parser("reject").add_argument("card_id")
     grant = groups.add_parser("grant").add_subparsers(dest="action", required=True)
-    approve = grant.add_parser("approve")
+    approve = grant.add_parser("approve", allow_abbrev=False)
     approve.add_argument("card_id")
     approve.add_argument("--sha", required=True)
     approve.add_argument("--via", required=True, choices=("manual_cli", "codex_prompt"))
-    window = grant.add_parser("approve-window", help="以本機 Windows 視窗核准單次合成派工")
+    window = grant.add_parser("approve-window", allow_abbrev=False, help="以本機 Windows 視窗核准單次合成派工")
     window.add_argument("card_id")
     window.add_argument("--sha", required=True)
     for action in ("show", "close"):
@@ -231,7 +234,7 @@ def parser():
     verify.add_argument("run_id")
     verify.add_argument("--evidence-file", type=Path, help="主控獨立驗收證據（分析或實作交付）")
     for action in ("accept", "reject", "reject-result"):
-        adoption = groups.add_parser(action)
+        adoption = groups.add_parser(action, allow_abbrev=False)
         adoption.add_argument("run_id")
         adoption.add_argument("--reason")
         adoption.add_argument("--decision-file", type=Path)
@@ -247,13 +250,13 @@ def parser():
     resolve.add_argument("--reason", help="--mark-failed 的原因；標記實作交付或 COLLECTING Run 時必填")
     delivery = groups.add_parser('delivery', help='交付查詢、檢查、匯出與覆寫').add_subparsers(dest='action', required=True)
     for action in ('show', 'check', 'export', 'override'):
-        command = delivery.add_parser(action)
+        command = delivery.add_parser(action, allow_abbrev=action != 'override')
         command.add_argument('delivery_id')
         if action == 'export':
             command.add_argument('--output', type=Path, required=True)
         if action == 'override':
             command.add_argument('--decision-file', type=Path, required=True)
-    cleanup = groups.add_parser("cleanup", help="列出（預設）或刪除過期的 Run 目錄與 Disposable Worktree")
+    cleanup = groups.add_parser("cleanup", allow_abbrev=False, help="列出（預設）或刪除過期的 Run 目錄與 Disposable Worktree")
     cleanup.add_argument("--older-than-days", type=int, help="預設為 privacy.retain_run_dirs_days")
     cleanup.add_argument("--apply", action="store_true", help="實際刪除；未指定時只列出，不寫入任何東西")
     audit = groups.add_parser("audit", help="唯讀查詢派工時間軸與證據完整性")

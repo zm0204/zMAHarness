@@ -6,7 +6,7 @@ provide OS sandboxing or protect against adversarial handle replacement.
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from hashlib import sha256
+from hashlib import sha1, sha256
 import json
 import os
 from pathlib import Path
@@ -290,7 +290,7 @@ def _entry(raw):
             "lines": raw.count(b"\n") + int(bool(raw) and not raw.endswith(b"\n"))}
 
 
-def inventory(root, limits=None, *, allow_empty=False, check_streams=False):
+def inventory(root, limits=None, *, allow_empty=False, check_streams=False, include_directories=False):
     """Full filesystem manifest; never consult Git ignore rules or follow links."""
     limits = _limits(limits)
     root = _directory(root)
@@ -321,6 +321,8 @@ def inventory(root, limits=None, *, allow_empty=False, check_streams=False):
     required = {p for f in files for p in (str(a) for a in Path(f).parents) if p != "."}
     if not allow_empty and directories != {p.replace("\\", "/") for p in required}:
         _fail("Snapshot contains extra empty directories")
+    if include_directories:
+        return {"files": files, "directories": sorted(directories)}
     return {"files": files}
 
 
@@ -430,6 +432,13 @@ class _Blobs:
             raw += chunk
         if raw.pop() != 10:
             _fail("Read-only source Git query failed")
+        if len(oid) not in (40, 64):
+            _fail("Read-only source Git query failed")
+        digest = sha1(usedforsecurity=False) if len(oid) == 40 else sha256()
+        digest.update(f"blob {size}\0".encode("ascii"))
+        digest.update(raw)
+        if digest.hexdigest().encode("ascii") != oid:
+            _fail("Read-only source Git query failed: blob content does not match object ID")
         return bytes(raw)
 
 
@@ -439,7 +448,7 @@ def _trees(repo):
         repo, "rev-parse", "--show-object-format", "HEAD", "HEAD^{tree}",
         "--path-format=absolute", "--git-path", "info/exclude").decode().split("\n", 3)
     head_files = {}
-    for row in _git(repo, "ls-tree", "-rz", "--full-tree", "HEAD").split(b"\0")[:-1]:
+    for row in _git(repo, "ls-tree", "-rz", "--full-tree", head_tree).split(b"\0")[:-1]:
         meta, name = row.split(b"\t", 1)
         mode, kind, oid = meta.decode("ascii").split()
         head_files[name.decode("utf-8")] = {"mode": mode, "oid": oid}

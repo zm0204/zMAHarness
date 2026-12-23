@@ -13,7 +13,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from mah import isolated_runner as ir, isolation
-from mah.cli import _command_hint, main
+from mah.cli import _command_hint, main, parser
 from mah.ledger import LedgerError
 from test_isolated_runner import Engine
 
@@ -68,6 +68,7 @@ class Images:
             if args[1] == "rm":
                 if args[-1] in self.images:
                     del self.images[args[-1]]
+                    self.names = {tag: value for tag, value in self.names.items() if value != args[-1]}
                     return 0, b""
                 image = self.names.pop(args[-1], None)
                 if image and image not in self.names.values():
@@ -85,7 +86,7 @@ class Images:
         if step == "import":
             Path(args[1]).read_bytes()
             self.names[args[2]] = self.add({})
-            return 0, b""
+            return 0, self.names[args[2]].encode() + b"\n"
         if step == "create":
             engine = Engine()
             engine.live |= self.live
@@ -153,6 +154,34 @@ class IsolationTests(unittest.TestCase):
 
     def record(self):
         return json.loads((self.folder / "image.json").read_bytes())
+
+    def test_setup_rejects_abbreviations_without_side_effects(self):
+        for option in ("--c", "--confirm", "--confirm-downloa"):
+            with self.subTest(option=option), self.assertRaises(SystemExit) as caught:
+                self.cli("setup", option)
+            self.assertEqual(caught.exception.code, 2)
+            self.call.assert_not_called()
+            self.assertFalse(self.state.exists())
+
+    def test_exact_confirmation_options_on_other_commands(self):
+        cli = parser()
+        for command, option in (
+            ("cleanup --apply", "--apply"),
+            ("grant approve card --sha abc --via manual_cli", "--sha"),
+            ("grant approve-window card --sha abc", "--sha"),
+            ("joint integrate --task-id t --confirm-controller-sha256 abc", "--confirm-controller-sha256"),
+            ("team integrate --task-id t --controller-id me --confirm-controller-sha256 abc",
+             "--confirm-controller-sha256"),
+            ("team apply --task-id t --controller-id me --reason ok --decision-ref ref --report-sha256 abc",
+             "--report-sha256"),
+            ("joint apply --task-id t --reason ok --decision-ref ref --report-sha256 abc", "--decision-ref"),
+            ("delivery override id --decision-file file", "--decision-file"),
+        ):
+            with self.subTest(command=command), redirect_stderr(StringIO()):
+                cli.parse_args(command.split())
+                with self.assertRaises((LedgerError, SystemExit)):
+                    cli.parse_args(command.replace(option, option[:-1]).split())
+        self.call.assert_not_called()
 
     def test_plan_only_lists_the_download(self):
         code, out, err = self.cli("setup")
@@ -248,11 +277,12 @@ class IsolationTests(unittest.TestCase):
             self.assertIn(SETUP, self.fails("image_changed", action, 30))
         third, _, _ = self.setup_image()
         self.assertEqual(self.ready(), third["image_id"])
-        # Somebody else's image keeps the name it was given. The recorded
-        # images that lost their names are gone.
+        # Preserve both the new owner and any images whose tags no longer match.
         self.assertEqual(self.engine.names[second["tag"]], foreign)
         self.assertEqual(self.engine.images.keys(),
-                         {foreign, third["image_id"], self.engine.names[isolation.SOURCE]})
+                         {foreign, record["image_id"], second["image_id"], third["image_id"],
+                          self.engine.names[isolation.SOURCE]})
+        self.assertFalse(any(args[:2] == ["image", "rm"] for args in self.engine.calls))
         # A recorded image that somebody renamed is left alone.
         self.engine.names["kept:1"] = self.engine.names.pop(third["tag"])
         self.setup_image()
@@ -329,7 +359,15 @@ class IsolationTests(unittest.TestCase):
                 self.engine.containers["other"] = {}
                 record, _, _ = self.setup_image()
                 self.assertEqual(self.engine.containers.keys(), {"other"})
-                self.assertEqual(self.engine.names.keys(), {isolation.SOURCE, record["tag"]})
+                expected = {isolation.SOURCE, record["tag"]}
+                if step == "import":
+                    # The response was lost before an ID could be recorded.
+                    retained, = self.folder.glob("retained-*.json")
+                    old = json.loads(retained.read_bytes())
+                    self.assertIsNone(old["image_id"])
+                    self.assertEqual(self.engine.names.keys(), expected | {old["tag"]})
+                    del self.engine.names[old["tag"]]
+                self.assertEqual(self.engine.names.keys(), expected)
                 (self.folder / "image.json").unlink()
                 del self.engine.names[record["tag"]]
         self.setup_image()
@@ -341,6 +379,104 @@ class IsolationTests(unittest.TestCase):
         self.check()
         self.assertEqual(self.engine.containers.keys(), {"other"})
 
+    def test_import_identity_must_match_before_and_after_probe(self):
+        real = self.engine.run
+        for step in ("import", "start"):
+            with self.subTest(step=step), redirect_stderr(StringIO()) as warning:
+                def switch(args, argv, kwargs):
+                    code, raw = real(args, argv, kwargs)
+                    if args[0] == step:
+                        tag = next(name for name in self.engine.names if name.startswith("mah-isolation:"))
+                        self.engine.names[tag] = self.engine.add({})
+                    return code, raw
+
+                self.engine.calls.clear()
+                with patch.object(self.engine, "run", switch):
+                    self.fails("image_changed", self.setup_image, 30)
+                self.assertIn("指向別的映像檔", warning.getvalue())
+                self.assertFalse((self.folder / "image.json").exists())
+                self.assertFalse(any(args[:2] == ["image", "rm"] for args in self.engine.calls))
+                self.assertEqual(self.engine.count("start"), int(step == "start"))
+                tag = next(name for name in self.engine.names if name.startswith("mah-isolation:"))
+                self.assertIn(self.engine.names.pop(tag), self.engine.images)
+
+    def test_invalid_import_response_never_adopts_a_tag(self):
+        real = self.engine.run
+
+        def invalid(args, argv, kwargs):
+            code, raw = real(args, argv, kwargs)
+            return code, b"not-an-id" if args[0] == "import" else raw
+
+        with patch.object(self.engine, "run", invalid), redirect_stderr(StringIO()) as warning:
+            self.fails("import_failed", self.setup_image)
+        self.assertIn("沒有匯入時的識別碼", warning.getvalue())
+        self.assertFalse((self.folder / "image.json").exists())
+        self.assertEqual(self.engine.count("start"), 0)
+        self.assertFalse(any(args[:2] == ["image", "rm"] for args in self.engine.calls))
+
+    def test_interrupted_import_cannot_remove_a_new_owner(self):
+        for step in ("import", "start"):
+            with self.subTest(step=step):
+                self.engine.after = {step: KeyboardInterrupt()}
+                with self.assertRaises(KeyboardInterrupt):
+                    self.setup_image()
+                pending = json.loads((self.folder / "pending.json").read_bytes())
+                tag = pending["tag"]
+                if step == "start":
+                    self.assertEqual(pending["image_id"], self.engine.names[tag])
+                else:
+                    self.assertNotIn("image_id", pending)
+                foreign = self.engine.add({})
+                self.engine.names[tag] = foreign
+                self.engine.after, self.engine.dead = {}, False
+                self.engine.calls.clear()
+                with redirect_stderr(StringIO()) as warning:
+                    record, _, _ = self.setup_image()
+                self.assertIn("已保留", warning.getvalue())
+                self.assertEqual(self.engine.names[tag], foreign)
+                self.assertIn(foreign, self.engine.images)
+                self.assertFalse(any(args[:2] == ["image", "rm"] for args in self.engine.calls))
+                self.assertNotEqual(record["image_id"], foreign)
+                self.assertEqual(self.ready(), record["image_id"])
+                (self.folder / "image.json").unlink()
+
+    def test_missing_image_inspection_preserves_pending_identity(self):
+        self.setup_image()
+        image = "sha256:" + "8" * 64
+        tag = "mah-isolation:" + uuid4().hex
+        self.engine.names[tag] = image
+        isolation._remember(self.folder, tag=tag, image_id=image)
+        with redirect_stderr(StringIO()) as warning:
+            self.check()
+        self.assertIn("查不到映像檔詳細資料", warning.getvalue())
+        self.assertEqual(self.engine.names[tag], image)
+        self.assertFalse(any(args[:2] == ["image", "rm"] for args in self.engine.calls))
+        retained, = self.folder.glob("retained-*.json")
+        self.assertEqual(json.loads(retained.read_bytes())["image_id"], image)
+
+    def test_cleanup_requires_exclusive_identity_and_removes_by_id(self):
+        self.setup_image()
+        for case in ("missing", "shared", "owned"):
+            with self.subTest(case=case):
+                image = self.engine.add({})
+                tag = "mah-isolation:" + uuid4().hex
+                if case != "missing":
+                    self.engine.names[tag] = image
+                if case == "shared":
+                    self.engine.names["other:1"] = image
+                isolation._remember(self.folder, tag=tag, image_id=image)
+                self.engine.calls.clear()
+                with redirect_stderr(StringIO()) as warning:
+                    self.check()
+                removals = [args for args in self.engine.calls if args[:2] == ["image", "rm"]]
+                if case == "owned":
+                    self.assertEqual(removals, [["image", "rm", image]])
+                    self.assertNotIn(image, self.engine.images)
+                else:
+                    self.assertIn("已保留", warning.getvalue())
+                    self.assertEqual(removals, [])
+                    self.assertIn(image, self.engine.images)
+
     def test_interruption_after_recording_keeps_the_image(self):
         record, _, _ = self.setup_image()
         isolation._remember(self.folder, container="mah-test-" + uuid4().hex, tag=record["tag"])
@@ -350,7 +486,8 @@ class IsolationTests(unittest.TestCase):
     def test_unexpected_pending_names_are_never_removed(self):
         self.setup_image()
         self.engine.containers["other"] = {}
-        for pending in ({"container": "other"}, {"tag": "python:latest"}, {"tag": isolation.SOURCE}, {"image": "x"}, []):
+        for pending in ({"container": "other"}, {"tag": "python:latest"}, {"tag": isolation.SOURCE}, {"image": "x"},
+                        {"image_id": "sha256:" + "a" * 64}, {"tag": self.record()["tag"], "image_id": "x"}, []):
             (self.folder / "pending.json").write_text(json.dumps(pending))
             self.engine.calls.clear()
             self.fails("cleanup_unconfirmed", self.check, 30)

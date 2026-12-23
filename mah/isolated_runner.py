@@ -216,14 +216,54 @@ _TEST = r"""
 import os, sys, unittest
 sys.path.insert(0, "/work")
 folder, filename = os.path.split(sys.argv[1])
-suite = unittest.defaultTestLoader.discover(folder, pattern=filename)
-result = unittest.TextTestRunner().run(suite)
-# Keep a normal assertion failure distinct from a Docker CLI error.
+class Loader(unittest.TestLoader):
+    missing = False
+
+    def _get_module_from_name(self, name):
+        try:
+            return super()._get_module_from_name(name)
+        except ModuleNotFoundError:
+            self.missing = True
+            raise
+
+class Result(unittest.TextTestResult):
+    skipped_cases = 0
+
+    def startTest(self, test):
+        self.current = test
+        super().startTest(test)
+
+    def addSkip(self, test, reason):
+        # A skipped subtest or class is not a skipped individual case.
+        if test is getattr(self, "current", None):
+            self.skipped_cases += 1
+        super().addSkip(test, reason)
+
+loader = Loader()
+suite = loader.discover(folder, pattern=filename)
+result = unittest.TextTestRunner(resultclass=Result).run(suite)
 if not result.wasSuccessful():
+    # Discovery represents an import error as a single synthetic failed case.
+    if loader.missing and result.testsRun == len(result.errors) == 1 and not result.failures:
+        sys.exit(11)
     sys.exit(10)
-if not result.testsRun or result.skipped:
+if result.skipped and result.skipped_cases == result.testsRun:
+    sys.exit(13)
+if not result.testsRun:
+    sys.exit(12)
+if result.skipped:
     sys.exit(5)
 """
+
+# Only the driver's exit code carries the outcome. stdout/stderr are diagnostics.
+_OUTCOMES = {
+    0: ("passed", None),
+    5: ("incomplete", None),
+    10: ("failed", None),
+    11: ("not_run", "測試載入時回報缺少模組，容器僅提供 Linux Python 標準函式庫"),
+    12: ("not_run", "沒有找到可執行的測試"),
+    13: ("not_run", "測試在 Linux 全數略過"),
+}
 
 
 class _Docker:
@@ -313,9 +353,9 @@ class _Docker:
             with capture_output(report, staging=self.root) as output:
                 code = self.call(args, output=output)
             _require(report["output_tail"] is not None, "output_capture_failed")
-            _require(code in (0, 10, 5), "test_execution_unknown")
-            report.update(status={0: "passed", 10: "failed", 5: "incomplete"}[code],
-                          exit_code=code, platform="linux")
+            _require(code in _OUTCOMES, "test_execution_unknown")
+            status, reason = _OUTCOMES[code]
+            report.update(status=status, reason=reason, exit_code=code, platform="linux", driver_version=2)
         finally:
             # A lost create response can leave a container behind. Never interpolate
             # malformed daemon output into a cleanup command.
@@ -435,7 +475,7 @@ class IsolatedRunner:
         if report["mode"] == RESTRICTED:
             if report["status"] == "ready":
                 report["status"] = "not_run"
-            elif report["status"] != "not_run":
+            elif report["status"] != "not_run" or report.get("exit_code") is not None:
                 report["status"] = "unknown"
                 report["platform"] = None
                 report["uncovered_platforms"] = ["linux", "windows"]
@@ -443,6 +483,8 @@ class IsolatedRunner:
             report["not_run"][test_id] = (
                 "cleanup_unconfirmed" if report["reason"] == "cleanup_unconfirmed" else "execution_unconfirmed"
             )
+        elif report["mode"] == ISOLATED and report["status"] == "not_run":
+            report["not_run"][test_id] = report["reason"]
         elif report["mode"] == ISOLATED and report["platform"] == "linux":
             report["uncovered_platforms"] = ["windows"]
             del report["not_run"][test_id]

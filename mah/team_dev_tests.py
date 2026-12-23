@@ -80,9 +80,10 @@ def validate(worker, paths, plan):
                     raise LedgerError(2, "獨立驗收測試檔不能由這位 Worker 修改，請移至唯讀範圍")
 
 
-def _verdict(result):
-    # Only describe unavailable tests for display. Preserve the original runner
-    # verdict and evidence in the journal. Text never authorizes any operation.
+def _verdict(result, *, legacy_report=False):
+    """Keep the recorded status except when reproducing a pinned old document."""
+    if not legacy_report or "driver_version" in result:
+        return result["status"], result["reason"]
     tail = result.get("output_tail") or ""
     if (result["status"] == "failed" and "Failed to import test module:" in tail
             and "ModuleNotFoundError: No module named" in tail):
@@ -95,7 +96,7 @@ def _verdict(result):
     return result["status"], result["reason"]
 
 
-def results(db, spec, pin, *, complete=False, output=False):
+def results(db, spec, pin, *, complete=False, output=False, legacy_report=False):
     """Only the latest changed Run supplies feedback, including after no-op rounds."""
     if not pin or not spec.get("dev_tests"):
         return []
@@ -112,7 +113,7 @@ def results(db, spec, pin, *, complete=False, output=False):
                 or digest(dump(list(row)[:-1])) != row["result_sha256"]):
             raise LedgerError(20, "隔離自測與封存收據或帳本雜湊不符")
         result = json.loads(row["result_json"])
-        status, reason = _verdict(result)
+        status, reason = _verdict(result, legacy_report=legacy_report)
         item = test | dict(status=status, reason=reason)
         if output:
             item.update({k: v for k, v in result.items() if k.startswith("output_")})

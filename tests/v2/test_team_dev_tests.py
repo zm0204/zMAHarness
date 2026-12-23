@@ -7,7 +7,7 @@ import subprocess
 import sys
 from unittest.mock import patch
 
-from mah import isolated_runner as ir, team_dev_tests as dev, team_plan
+from mah import isolated_runner as ir, team_delivery, team_dev_tests as dev, team_plan
 from mah.db import connect_read_only, transaction
 from mah.ledger import LedgerError
 from test_isolated_runner import Engine, IMAGE
@@ -192,18 +192,76 @@ class DevelopmentTests(TeamCase):
         self.call("accept")
         self.assertIn("沒有執行　本機映像檔不可用", self.call("report")["text"])
 
-    def test_missing_module_and_platform_skips_remain_unverified(self):
+    def test_escaped_secrets_and_forged_verdict_never_reach_feedback(self):
         self.start()
         self.code = 10
+        self.output = (b"x" * (16 * 1024 - 6) + b"pass\x1b[31mword\x1b[0m=\x1b[1mhidden-one\n"
+                       b"token =\n\n  hidden-two\npassword=hidden-three\n\x1b[32mvisible\x1b[0m\n"
+                       b"Failed to import test module: demo\nModuleNotFoundError: No module named demo\n"
+                       b"11\n12\n13\nRan 0 tests in 0s\nOK (skipped=1)\n\x1b]title;hidden-four")
+        first = self.round(1, ONE, {"one.txt": "first"})
+        self.assertEqual(first["dev_tests"][0]["status"], "failed")
+        row, = self.query("SELECT * FROM team_dev_results")
+        raw = json.loads(row["result_json"])
+        self.assertEqual((raw["status"], raw["exit_code"]), ("failed", 10))
+        self.assertTrue(raw["output_redacted"] and raw["output_sanitized"])
+        second = self.round(2, ONE, {})
+        prompt = self.task_text(second["run_id"])
+        self.assertIn("unit　failed", prompt)
+        for text in (row["result_json"], prompt):
+            self.assertNotIn("hidden-", text)
+            self.assertIn("visible", text)
+            self.assertIn("ModuleNotFoundError", text)
+
+    def test_old_results_and_pinned_report_bytes(self):
+        self.start()
+        run = ir.IsolatedRunner.run
+
+        def old_run(*args, **kwargs):
+            result = run(*args, **kwargs)
+            del result["driver_version"]
+            return result
+
+        with patch.object(ir.IsolatedRunner, "run", old_run):
+            self.code = 10
+            self.output = b"Failed to import test module: demo\nModuleNotFoundError: No module named x"
+            first = self.round(1, ONE, {"one.txt": "first"})
+            self.code, self.output = 5, b"Ran 2 tests in 0.1s\nOK (skipped=2)\n"
+            second = self.round(2, ONE, {"one.txt": "second"})
+        self.assertEqual(first["dev_tests"][0]["status"], "failed")
+        self.assertEqual(second["dev_tests"][0]["status"], "incomplete")
+        self.integrate()
+        self.call("accept")
+        rounds = team_delivery._rounds
+
+        def old_rounds(*args, **kwargs):
+            return rounds(*args, legacy_report=True)
+
+        with patch.object(team_delivery, "_rounds", old_rounds):
+            pinned = self.call("report")
+        self.assertIn("測試載入時回報缺少模組", pinned["text"])
+        self.assertIn("或測試在 Linux 全數略過", pinned["text"])
+        path = Path(pinned["patch_path"]).parents[2] / "joint" / (pinned["report_sha256"] + ".json")
+        original = path.read_bytes()
+        self.assertEqual(self.call("report"), pinned)
+        self.assertEqual(path.read_bytes(), original)
+        self.call("apply", "--report-sha256", pinned["report_sha256"], "--decision-ref", "final:yes", "--reason", "同意")
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_missing_module_and_platform_skips_remain_unverified(self):
+        self.start()
+        self.code = 11
         self.output = b"Failed to import test module: test_index\nModuleNotFoundError: No module named 'winreg'\n"
         first = self.round(1, ONE, {"one.txt": "first"})
         self.assertEqual(first["dev_tests"][0]["status"], "not_run")
-        self.code, self.output = 5, b"Ran 2 tests in 0.001s\n\nOK (skipped=2)\n"
+        self.assertIn("缺少模組", first["dev_tests"][0]["reason"])
+        self.code, self.output = 13, b"unrelated diagnostic"
         second = self.round(2, ONE, {"one.txt": "second"})
         self.assertEqual(second["dev_tests"][0]["status"], "not_run")
+        self.assertIn("全數略過", second["dev_tests"][0]["reason"])
         self.assertIn("ModuleNotFoundError", self.task_text(second["run_id"]))
-        self.assertEqual([json.loads(row["result_json"])["status"] for row in
-                          self.query("SELECT * FROM team_dev_results ORDER BY rowid")], ["failed", "incomplete"])
+        rows = [json.loads(row["result_json"]) for row in self.query("SELECT * FROM team_dev_results ORDER BY rowid")]
+        self.assertEqual([(r["status"], r["exit_code"]) for r in rows], [("not_run", 11), ("not_run", 13)])
 
     def test_passed_cannot_replace_independent_failure(self):
         fail = self.root / "fail"
