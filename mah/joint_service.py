@@ -8,8 +8,8 @@ that first approval:
     -> integrate (seal review, deterministic writer, gate) -> accept (frozen plan, fresh copy)
     -> report -> apply | reject
 
-The Worker defaults to an offline double. Only explicit Claude cards use the managed write
-path. Integration always uses mah's deterministic writer.
+The Worker defaults to an offline double. Only explicit Claude or Codex cards use the managed
+write path. Integration always uses mah's deterministic writer.
 """
 
 from contextlib import closing
@@ -26,9 +26,10 @@ from uuid import uuid4
 
 from . import candidate_review, collaboration, delegate_workspace as dw, import_context, joint_checkpoint
 from . import joint_report, safe_apply
+from .adapters.registry import PROPOSAL_PROFILE, WRITE_PROFILES
 from .atomic_io import atomic_write
 from .delegate_card import delegate_card_text, delegate_card_view
-from .delegate_prepare import check_t5_cooldown, check_write_version, claude_write_adapter
+from .delegate_prepare import check_t5_cooldown, check_write_version, write_adapter
 from .db import connect_read_only
 from .delivery_artifact import DeliveryLimits, check_state_path, _modes, _authorization as artifact_authorization
 from .delivery_ledger import (CLOCK_ERROR, ENDED, bind_joint_verification, current_report, joint_expiry,
@@ -36,6 +37,7 @@ from .delivery_ledger import (CLOCK_ERROR, ENDED, bind_joint_verification, curre
 from .delivery_service import DeliveryService, digest as service_digest, snapshot_scope
 from .joint_integration_recovery import pending_proposal
 from .ledger import DELEGATE_TEMPLATE, IDENTIFIER, SHA256, TEMPLATE_TIMEOUTS, LedgerError, timestamp, valid_id
+from .proposal import check_card as check_prompt_size
 from .run_manager import _publish, check_write_task
 from .worker_result import failure_text, model_info, report_of
 
@@ -124,7 +126,7 @@ def prepare(manager, storage, repo, *, task_id, task, controller_files, worker_f
     plan = normalize_plan(acceptance_plan)
     warnings = check(plan, controller_files + worker_files, shared)
     if timeout_seconds is None:
-        timeout_seconds = 180 if worker_adapter == "claude-print" else 60
+        timeout_seconds = 180 if worker_adapter in WRITE_PROFILES else 60
     limit = TEMPLATE_TIMEOUTS[DELEGATE_TEMPLATE]
     _require(type(timeout_seconds) is int and 1 <= timeout_seconds <= limit,
              f"Worker 逾時必須是 1～{limit} 的整數秒數", 2)
@@ -137,22 +139,26 @@ def prepare(manager, storage, repo, *, task_id, task, controller_files, worker_f
         extra = import_context.overhead(dict(version=1, imports=imports))
         _require(len(task) + extra <= limit, "任務與參考資料合計超過任務輸入上限，請縮短任務或減少引用", 16)
         target["imports"] = imports
-    if worker_adapter == "claude-print":
+    if worker_adapter in WRITE_PROFILES:
         _require(config is not None and worker_model is not None and worker_effort is not None,
-                 "claude-print 需要本機設定、--worker-model 及 --worker-effort", 2)
+                 f"{worker_adapter} 需要本機設定、--worker-model 及 --worker-effort", 2)
         _require(valid_id(IDENTIFIER, task_id) and type(ttl_minutes) is int
                  and 1 <= ttl_minutes <= config.ledger_limits.ttl_minutes,
                  "任務識別碼或有效期間不符設定", 2)
-        check_t5_cooldown(config, now=_now(manager))
-        adapter = claude_write_adapter(config, worker_model, worker_effort)
+        check_t5_cooldown(config, now=_now(manager), adapter=worker_adapter)
+        adapter = write_adapter(worker_adapter, config, worker_model, worker_effort)
         check_write_task(task, adapter.max_task_bytes)
         if imports:
             _require(len(task) + extra <= adapter.max_task_bytes, "任務與參考資料超過 Worker 上限", 16)
+        if WRITE_PROFILES[worker_adapter] == PROPOSAL_PROFILE:
+            # The Worker's snapshot holds every file of the pair, the Controller's included.
+            check_prompt_size(repo, dw._paths([*controller_files, *worker_files, *shared]), worker_files,
+                              len(task) + (extra if imports else 0))
         version = check_write_version(adapter, config, repo, storage, manager.root)
         target.update(adapter=adapter.id, model=worker_model, effort=worker_effort, cli_version=version)
     else:
         _require(worker_adapter == "fake" and worker_model is None and worker_effort is None,
-                 "只有明確指定 claude-print 才能選擇 Worker 模型與思考程度", 2)
+                 "只有明確指定 claude-print 或 codex-exec 才能選擇 Worker 模型與思考程度", 2)
     pair = collaboration.prepare_pair(
         repo, storage, task_id=task_id, controller_files=controller_files,
         worker_files=worker_files, shared=shared,
@@ -350,9 +356,9 @@ def dispatch_worker(manager, storage, task_id, *, task, edits=None, scenario="su
     _require(record.grant_id is not None, "The joint card has not been approved", 10)
     _require(worker_adapter == record.adapter, "Worker adapter 與核准卡不符", 10)
     adapter = None
-    if record.adapter == "claude-print":
-        _require(config is not None, "claude-print 需要本機設定", 2)
-        adapter = claude_write_adapter(config, record.model, record.effort, manager=manager)
+    if record.adapter in WRITE_PROFILES:
+        _require(config is not None, f"{record.adapter} 需要本機設定", 2)
+        adapter = write_adapter(record.adapter, config, record.model, record.effort, manager=manager)
     return asdict(collaboration.dispatch_joint_worker(
         manager, storage, grant_id=record.grant_id, task=task, edits=edits, scenario=scenario, adapter=adapter,
     ))
@@ -487,7 +493,7 @@ def accept_worker(manager, storage, task_id):
     record = _record(manager, state)
     _require(manager.ledger.get_run(record.worker_run_id) is not None, "Worker has not run", 10)
     _require(_can_continue(record, timestamp(_now(manager))), "Joint approval expired or closed", 12)
-    if record.adapter == "claude-print":
+    if record.adapter in WRITE_PROFILES:
         worker = collaboration.inspect_joint_task(manager, storage, card_id=record.card_id)
         _require(worker.worker_state == "ready", "；".join(worker.reasons) or "Worker delivery is not ready", 30)
     service = DeliveryService(manager)
@@ -807,11 +813,11 @@ def _measured_summary(manager, record, run, sealed, summary):
     metrics = {"duration_seconds": _elapsed(worker["launched_at"], worker["finished_at"]),
                "total_tokens": None, "cost_usd": None}
     observed = {}
-    if record.adapter == "claude-print":
+    if record.adapter in WRITE_PROFILES:
         # The reviewed worker archive, including this capture, was rehashed by verify_candidate.
         capture = json.loads(dw._read(sealed.path / "worker", "evidence/capture.json", check_streams=True))
         if "models_observed" in capture:
-            observed["model_info"] = model_info(record.model, capture["models_observed"])
+            observed["model_info"] = model_info(record.model, capture["models_observed"], record.adapter)
         for key in ("total_tokens", "cost_usd"):
             metrics[key] = capture.get(key)
     # Both evidence files were rehashed by verify_candidate. The summary author cannot set or drop this label.

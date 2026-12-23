@@ -11,10 +11,11 @@ import json
 from pathlib import Path
 from uuid import uuid4
 
-from . import import_context
+from . import import_context, proposal
 from . import collaboration, delegate_workspace as dw, joint_service, team_dev_tests, team_graph, team_posts
 from .adapters.claude_print import CLAUDE_EFFORTS
-from .adapters.registry import refused_model_reason
+from .adapters.codex_exec import CODEX_EFFORTS
+from .adapters.registry import PROPOSAL_PROFILE, WRITE_PROFILES, refused_model_reason
 from .db import connect_read_only, transaction
 from .delivery_artifact import DeliveryLimits
 from .ledger import (DELEGATE_TEMPLATE, DESKTOP_APPROVAL_EVIDENCE, EFFORT_LEVELS,
@@ -25,6 +26,7 @@ from .run_manager import check_write_task
 
 WORKERS = ("worker-1", "worker-2")
 MAX_INSTRUCTIONS = 8192
+_EFFORTS = {"claude-print": CLAUDE_EFFORTS, "codex-exec": CODEX_EFFORTS}
 DEFAULT_WORKER = dict(adapter="fake", model="offline-double", effort="low", profile="offline-joint-v1",
                       max_rounds=2, timeout_seconds=60)
 REASONS = {
@@ -78,10 +80,10 @@ def _worker(raw, limits):
     _require(type(timeout) is int and 1 <= timeout <= TEMPLATE_TIMEOUTS[DELEGATE_TEMPLATE],
              f"請將單輪逾時設為 1 到 {TEMPLATE_TIMEOUTS[DELEGATE_TEMPLATE]} 秒", 2)
     adapter, model, effort = worker["adapter"], worker["model"], worker["effort"]
-    _require(adapter in ("fake", "claude-print") and valid_id(TARGET_ID, model)
+    _require(isinstance(adapter, str) and (adapter == "fake" or adapter in WRITE_PROFILES) and valid_id(TARGET_ID, model)
              and not refused_model_reason(adapter, model), "請選用支援實作的轉接器和模型", 2)
     _require(effort in EFFORT_LEVELS and EFFORT_LEVELS.index(effort) <= EFFORT_LEVELS.index(limits.max_effort)
-             and (adapter != "claude-print" or effort in CLAUDE_EFFORTS),
+             and effort in _EFFORTS.get(adapter, EFFORT_LEVELS),
              "思考程度無效或超出上限，請依本機設定調整", 16)
     try:
         collaboration._check_worker_profile(adapter, worker)
@@ -670,6 +672,10 @@ def issue_derived(ledger, card, *, discussion_data=None):
             now = timestamp(ledger.clock())
             parent = _parent(db, scope["joint_task"]["joint_grant_id"])
             task = _check_card(db, parent, card, now, receipt=receipt, discussion_data=discussion_data)
+            if scope["profile"] == PROPOSAL_PROFILE:
+                # Accepted rounds can grow the files. Refuse before a card exists, not at dispatch.
+                proposal.check_size(len(proposal.snapshot_prompt(task, snapshot, posts=True))
+                                    + import_context.overhead(parent["team"]))
             card_sha = ledger._insert_card(db, card, now, derived=True)
             grant_id = uuid4().hex
             db.execute("""INSERT INTO grants

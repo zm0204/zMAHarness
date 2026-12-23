@@ -111,6 +111,14 @@ def _codex_failure(directory):
     return None
 
 
+def _codex_proposal_failure(directory):
+    """An implementation Run keeps no stream. Its sealed capture names the CLI's own error."""
+    capture = _object(_receipt(directory, "capture.json", CODEX_STDOUT_MAX_BYTES))
+    if any(CODEX_USAGE_LIMIT_RE.match(item["problem"]) for item in capture["failure_details"]):
+        return WorkerFailure("quota_exhausted", "chatgpt", None, None, "codex:usage_limit")
+    return None
+
+
 def _retry_after(value, finished_at):
     if not isinstance(value, str) or not (value := value.strip()):
         return None
@@ -165,6 +173,8 @@ def classify_worker_failure(run, directory, *, catalog=None):
         directory = Path(directory)
         if adapter == "openai-api" and reason == "api_rate_limited":
             return _api_failure(run, directory, finished_at)
+        if adapter == "codex-exec" and reason == "cli_reported_error":
+            return _codex_proposal_failure(directory)
         if reason not in ("process_failed", "worker_status_not_success"):
             return None
         if adapter == "codex-exec":

@@ -331,7 +331,8 @@ def _check_model(info):
 
     _fields(info, "requested", "observed", "mismatch", "message")
     _require(_text(info["requested"]) and type(info["mismatch"]) is bool
-             and info == model_info(info["requested"], info["observed"]), "模型回報格式不符")
+             and info in [model_info(info["requested"], info["observed"], adapter)
+                          for adapter in ("claude-print", "codex-exec")], "模型回報格式不符")
 
 
 def _worker_report(row, path):

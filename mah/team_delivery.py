@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from . import delegate_workspace as dw, delivery_artifact as artifact, joint_report, joint_service
 from . import joint_recovery, safe_apply, team_dev_tests, team_discussion, team_plan, team_stage, worker_result
+from .adapters.registry import WRITE_PROFILES
 from .db import connect_read_only
 from .delivery_ledger import (CLOCK_ERROR, ENDED, TEAM_ONLY, TERMINAL_EVIDENCE, JointConfirmation,
                               _decision_grant, _events, _latest_joint_report, _require_joint_approval,
@@ -253,7 +254,7 @@ def _acceptance(state):
 
 def _evidence(db, journal, row):
     """Only read the usage and Worker status whose exact bytes are pinned by this round."""
-    if row["adapter"] != "claude-print":
+    if row["adapter"] not in WRITE_PROFILES:
         return {}, {}
     if row["receipt_sha256"]:
         sealed = journal._seal(row)
@@ -301,9 +302,9 @@ def _rounds(db, journal, parent, head, *, legacy_report=False):
             **(dict(worker_report=report) if report else {})))
         spec = next(w for w in parent["team"]["workers"] if w["participant"] == joint["participant"])
         # The absence of the capture field identifies pre-observation evidence.
-        if spec["adapter"] == "claude-print" and "models_observed" in capture:
+        if spec["adapter"] in WRITE_PROFILES and "models_observed" in capture:
             rounds[joint["participant"]][-1]["model_info"] = worker_result.model_info(
-                spec["model"], capture["models_observed"])
+                spec["model"], capture["models_observed"], spec["adapter"])
         if changed and spec.get("dev_tests"):
             rounds[joint["participant"]][-1]["dev_tests"] = team_dev_tests.results(
                 db, spec, row, complete=True, legacy_report=legacy_report)

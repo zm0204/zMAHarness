@@ -10,6 +10,9 @@ import re
 from .base import AdapterPolicy
 
 DEFAULT_POLICY = AdapterPolicy()
+PROPOSAL_PROFILE = "proposal-write-v1"
+# The permission profile a delegate-implement card must name for each real Worker.
+WRITE_PROFILES = {"claude-print": "claude-write-v1", "codex-exec": PROPOSAL_PROFILE}
 
 # agy lists Orchestrator models that start their own subagents. Whether the --settings deny rules
 # also bind those subagents has not been verified, so the read-only guarantee cannot be claimed for them.
@@ -23,7 +26,7 @@ AGY_ORCHESTRATOR_REASON = ("agy-print 不接受 Orchestrator 模型 {model}：Or
 ADAPTER_POLICIES = {
     "codex-exec": AdapterPolicy(
         user_configurable=True, requires_dispatch_scope=True, attended_approval_only=True,
-        template_verified=True, run_id_prefix="codex",
+        template_verified=True, run_id_prefix="codex", implements_by_proposal=True,
     ),
     "gui-terra": AdapterPolicy(user_configurable=True, gui_submission=True),
     "agy-print": AdapterPolicy(
@@ -245,6 +248,17 @@ def is_registered(name):
 def policy_for(name):
     """Return the policy, or DEFAULT_POLICY for any unregistered (e.g. historical) name."""
     return ADAPTER_POLICIES.get(name, DEFAULT_POLICY)
+
+
+def can_implement(name, delivery_scope):
+    """True when this Adapter may run delegate-implement under this approved delivery scope."""
+    policy = policy_for(name)
+    if policy.allows_delegate_implement:
+        return True
+    scope = delivery_scope if isinstance(delivery_scope, dict) else {}
+    joint = scope.get("joint_task")
+    return (policy.implements_by_proposal and scope.get("profile") == WRITE_PROFILES.get(name)
+            and isinstance(joint, dict) and not joint.get("integrated"))
 
 
 def refused_model_reason(name, model):

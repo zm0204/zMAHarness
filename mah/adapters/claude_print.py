@@ -14,7 +14,7 @@ from ..ledger import LedgerError, TARGET_ID, valid_id
 from ..model_detect import parse_cli_version
 from ..process_tree import run_contained
 from ..run_manager import _bytes
-from .cli_common import WORKER_ENV, _count, _json, _response_schema, _text, _uuid
+from .cli_common import WORKER_ENV, _count, _json, _raw_members, _response_schema, _text, _uuid
 from .cli_worker import CliWorkerAdapter
 
 CLAUDE_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
@@ -346,42 +346,6 @@ def _outside_workspace(workspace, file_path):
         return os.path.commonpath((root, target)) != root
     except ValueError:
         return True  # Different drives, or a relative path with no absolute root.
-
-
-def _raw_members(text):
-    """Split just one object level, leaving the bytes of each value for its own decoder.
-
-    Skip strings and track nesting iteratively so even excessively deep posts
-    can be isolated. The CLI envelope and all other fields still go through _json.
-    """
-    if not text.startswith("{") or not text.endswith("}"):
-        raise ValueError("Expected JSON object")
-    if not text[1:-1].strip(" \r\n\t"):
-        return
-    start = index = 1
-    depth = 0
-    while index < len(text):
-        char = text[index]
-        if char == '"':
-            _, index = json.decoder.scanstring(text, index + 1)
-            continue
-        if depth == 0 and (char == "," or index == len(text) - 1):
-            member = text[start:index].lstrip(" \r\n\t")
-            if not member.startswith('"'):
-                raise ValueError("Missing JSON key")
-            key, end = json.decoder.scanstring(member, 1)
-            value = member[end:].lstrip(" \r\n\t")
-            if not value.startswith(":"):
-                raise ValueError("Missing JSON separator")
-            yield key, value[1:].strip(" \r\n\t")
-            start = index + 1
-        elif char in "[{":
-            depth += 1
-        elif char in "]}":
-            depth -= 1
-        index += 1
-    if start != len(text):
-        raise ValueError("Unbalanced JSON object")
 
 
 def _round_event(text):

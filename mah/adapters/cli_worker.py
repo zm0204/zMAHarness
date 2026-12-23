@@ -155,6 +155,9 @@ class CliWorkerAdapter:
     replays_output = False
     # The Ledger evidence key and RUNNING reason that _apply records.
     evidence_key = "capture_sha256"
+    # Write Workers only: the name used in messages, and whether the prompt stays out of the Run directory.
+    write_label = "Claude"
+    transient_prompt = False
     conversation_reason = "conversation_observed"
     # Error messages of the shared launch and recovery steps; {id} is the Adapter ID.
     messages = {
@@ -300,6 +303,23 @@ class CliWorkerAdapter:
     def collect_sealed(self, run_id, capture, *, process_receipt_sha256, replay_output):
         return self.collect(run_id, capture, process_receipt_sha256=process_receipt_sha256)
 
+    def preflight_write(self, run_id, task, snapshot, *, model, effort, executable, version):
+        """Checks a write Worker needs before the Grant is spent. Nothing is started or recorded."""
+
+    def write_prompt(self, task, snapshot, *, team_round):
+        return task + b"\n\n" + WRITE_INSTRUCTIONS.encode()
+
+    def write_metadata(self, argv):
+        """The recorded argument vector, plus any adapter-specific invocation fields."""
+        return dict(argv=list(argv))
+
+    def write_cwd(self, plan):
+        return plan.cwd
+
+    def apply_write(self, snapshot, audit):
+        """Turn an accepted result into file changes. A Worker with its own edit tool already made them."""
+        return None, []
+
     # Looked up at call time, so a test can replace this module's Popen, _invocation_snapshot or monotonic.
     def _spawn(self, argv, **options):
         return Popen(argv, **options)
@@ -441,13 +461,13 @@ class CliWorkerAdapter:
         model, effort = run["model_requested"], run["effort_requested"]
         team_round = _team_kind({"delivery_scope": scope}) == "round"
         argv = self.build_write_argv(executable, run_id=run_id, model=model, effort=effort, team_round=team_round)
-        transient = "imports" in scope.get("joint_task", {})
-        prompt = task + b"\n\n" + WRITE_INSTRUCTIONS.encode()
+        transient = self.transient_prompt or "imports" in scope.get("joint_task", {})
+        prompt = self.write_prompt(task, snapshot, team_round=team_round)
         prompt_path = directory / self._file("prompt.txt")
         auth = artifact._authorization(run | dict(card_sha256=card_hash,
             permission_profile_sha256=digest(scope["profile"]), delivery_limits=scope["limits"]), snapshot)
         binding = dict(run_id=run_id, task_sha256=run["task_sha256"])
-        metadata = dict(**binding, argv=list(argv), cwd=str(cwd), workspace_path=str(cwd),
+        metadata = dict(**binding, **self.write_metadata(argv), cwd=str(cwd), workspace_path=str(cwd),
             workspace_format=scope["workspace_format"], template=run["template"], timeout_s=timeout_s,
             authorization_sha256=digest(auth), snapshot_receipt_sha256=snapshot.receipt_sha256,
             cli_version=version, stdin_file=None if transient else prompt_path.name,
@@ -470,10 +490,12 @@ class CliWorkerAdapter:
                     owner, exit_code, termination = self._run_write(plan, audit, Path(temporary), prompt_path=prompt_path)
                 if termination == "not_started":
                     return service.result(run_id) | audit.counts()
-                failure, problems = audit.failure, []
+                failure, problems = audit.failure, list(getattr(audit, "problems", ()))
                 result = None
                 if termination == "exited" and failure in (None, "stream_invalid"):
                     result, failure, problems = self._judge_write(audit, exit_code, run)
+                    if failure is None:
+                        failure, problems = self.apply_write(snapshot, audit)
                     if failure is None:
                         try:
                             # Never trust the Worker's own list of files, whatever its status says.
@@ -487,10 +509,10 @@ class CliWorkerAdapter:
             except (OSError, ValueError, subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
                 if termination in {"interrupted", "timeout"}:
                     manager.record_write_exit(run_id, exit_code, termination, None)
-                    raise LedgerError(20, "Claude 程序樹已清空，但無法封存執行證據") from exc
+                    raise LedgerError(20, f"{self.write_label} 程序樹已清空，但無法封存執行證據") from exc
                 if manager.mark_write_submission_unknown(run_id) == "FAILED":
                     return service.result(run_id) | audit.counts()
-                raise LedgerError(21, "無法封存 Claude 執行證據，請保留 Run 檢查") from exc
+                raise LedgerError(21, f"無法封存 {self.write_label} 執行證據，請保留 Run 檢查") from exc
         if raw is not None:
             with service.collect_lock(run_id):
                 manager.record_write_exit(run_id, exit_code, termination, failure)
@@ -521,7 +543,7 @@ class CliWorkerAdapter:
 
     def _run_write(self, plan, audit, folder, *, prompt_path=None):
         if sys.platform not in ("win32", "linux"):
-            raise LedgerError(17, "Claude 寫入需要 Windows 或 Linux 的程序樹隔離")
+            raise LedgerError(17, f"{self.write_label} 寫入需要 Windows 或 Linux 的程序樹隔離")
         windows = os.name == "nt"
         windows_scope = contained_runner.process_scope.WindowsJob() if windows else nullcontext()
         argv = [sys.executable, "-I", "-B", "-S", str(contained_runner.LAUNCHER)]
@@ -542,7 +564,7 @@ class CliWorkerAdapter:
         environment = self.worker_environment()
         with windows_scope as job, out_path.open("xb") as stdout, err_path.open("xb") as stderr, out_path.open("rb") as reader:
             try:
-                process = self._spawn(argv, cwd=plan.cwd, env=environment, shell=False,
+                process = self._spawn(argv, cwd=self.write_cwd(plan), env=environment, shell=False,
                     stdin=subprocess.PIPE, stdout=stdout, stderr=stderr, start_new_session=not windows,
                     creationflags=subprocess.CREATE_NO_WINDOW if windows else 0)
             except OSError as exc:
@@ -642,7 +664,7 @@ class CliWorkerAdapter:
             capture_complete=complete, timed_out=termination == "timeout", rate_limited=False,
             cancelled=termination == "interrupted", partial=not complete, truncated=failure == "capture_truncated",
             command_violation=failure == "command_violation", agents=audit.agents, plugins=audit.plugins,
-            **audit.counts(), **audit.metrics(), **audit.model_evidence())
+            **audit.counts(), **audit.metrics(), **audit.model_evidence(), **getattr(audit, "evidence", {}))
         if not complete:
             if failure is not None:
                 capture["failure_reason"] = failure

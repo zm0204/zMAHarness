@@ -21,6 +21,7 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 from . import candidate_review, delegate_workspace as dw, delivery_artifact as artifact, joint_ledger
+from .adapters.registry import WRITE_PROFILES
 from .atomic_io import atomic_write
 from .audit import audit_run
 from .db import connect_read_only
@@ -39,7 +40,6 @@ from .worker_result import DELIVERABLE, failure_text
 
 _MAX_TASK_BYTES = 32 * 1024
 _JOINT_PROFILE = "offline-joint-v1"
-_CLAUDE_PROFILE = "claude-write-v1"
 _OFFLINE_SCENARIOS = frozenset({
     "success", "failed", "timeout", "interrupted", "invalid_result",
     "no_change", "wrong_changed_files", "command_violation", "partial_status",
@@ -660,7 +660,7 @@ def _snapshot_dict(binding):
 def _check_worker_profile(adapter, scope):
     version = scope.get("cli_version")
     _require((adapter == "fake" and scope.get("profile") == _JOINT_PROFILE and "cli_version" not in scope)
-             or (adapter == "claude-print" and scope.get("profile") == _CLAUDE_PROFILE
+             or (adapter in WRITE_PROFILES and scope.get("profile") == WRITE_PROFILES[adapter]
                  and isinstance(version, str) and parse_cli_version(version) == version),
              "Joint Worker adapter, profile and CLI version do not match", code=10)
 
@@ -669,7 +669,7 @@ def propose_joint_task(manager, pair, *, task, model="offline-double", effort="l
                        timeout_seconds=60, ttl_minutes=60, card_id=None, adapter="fake",
                        acceptance_plan=(), integration_plan=None, cli_version=None, imports=None):
     """Persist a joint task proposal in GrantLedger. Does not approve or dispatch anything."""
-    profile = {"profile": _JOINT_PROFILE if adapter == "fake" else _CLAUDE_PROFILE}
+    profile = {"profile": WRITE_PROFILES.get(adapter, _JOINT_PROFILE)}
     if cli_version is not None:
         profile["cli_version"] = cli_version
     _check_worker_profile(adapter, profile)
@@ -1045,7 +1045,7 @@ def _read_worker_result(manager, worker_run, *, worker_sealed=None, delivery_rec
         if not (invocation_ok and capture_ok and receipt_ok and done_ok):
             return None, "Worker delegate execution evidence is incomplete or invalid"
         # A denied access can still yield a valid delegate delivery. Joint staging is stricter.
-        if worker_run["adapter"] == "claude-print" and capture.get("boundary_attempts") != 0:
+        if worker_run["adapter"] in WRITE_PROFILES and capture.get("boundary_attempts") != 0:
             return None, "Worker attempted access outside the approved workspace or lacks boundary evidence"
         if worker_sealed is not None:
             if worker_run["completion_evidence"] != "verified":
@@ -1376,8 +1376,9 @@ def dispatch_joint_worker(manager, storage, *, grant_id, task, edits=None, scena
     record = load_joint_record(manager.ledger, grant_id=grant_id)
     _require(record.adapter == ("fake" if adapter is None else getattr(adapter, "id", None)),
              "Worker adapter differs from the approved card", code=10)
-    if record.adapter == "claude-print":
-        _require(edits is None and scenario == "success", "Claude does not accept offline edits or scenarios", code=2)
+    if record.adapter in WRITE_PROFILES:
+        _require(edits is None and scenario == "success",
+                 f"{record.adapter} does not accept offline edits or scenarios", code=2)
     _require(record.worker_runs_root == manager.root,
              "Worker control directory does not match this Run Manager", code=10)
     _require(manager.ledger.get_run(record.worker_run_id) is None,
@@ -1397,7 +1398,7 @@ def dispatch_joint_worker(manager, storage, *, grant_id, task, edits=None, scena
     _, pair = open_joint_pair(manager, storage, grant_id=grant_id)
     dw.check_snapshot(pair.worker)
 
-    if record.adapter == "claude-print":
+    if record.adapter in WRITE_PROFILES:
         manager.dispatch(
             adapter, grant_id=grant_id, run_id=record.worker_run_id, repo_root=record.repo,
             template=DELEGATE_TEMPLATE, model=record.model, effort=record.effort, task=task,

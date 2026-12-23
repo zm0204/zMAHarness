@@ -4,8 +4,22 @@
 
 目前的限制：
 
-- 預設 Worker 是離線替身 `fake`。只有在使用者明確要求真實 Worker、看過完整卡片並核准這次派工後，才可派 `claude-print`。前一次同意不適用於新的派工。
+- 預設 Worker 是離線替身 `fake`。只有在使用者明確要求真實 Worker、看過完整卡片並核准這次派工後，才可派 `claude-print` 或 `codex-exec`。前一次同意不適用於新的派工。
 - 只支援修改既有的 UTF-8 文字檔，不支援新增或刪除檔案。
+
+## 選哪一位真實 Worker
+
+| | `claude-print` | `codex-exec` |
+| --- | --- | --- |
+| 做法 | 自己在工作副本讀寫檔案 | 提案式。只收到卡上列出的檔案內容，回傳修改，由 mah 檢查後套用 |
+| 送往 | Claude 帳號 | OpenAI，使用 Codex CLI 的 ChatGPT 登入 |
+| 適合 | 檔案多或大，需要自己查找 | 主控是 Claude 或 Claude 額度吃緊，檔案不多，改動能寫清楚 |
+| 輸入上限 | 任務檔上限 | 另加任務和全部檔案內容合計 262,144 位元組，超過就不能出卡 |
+| 思考程度 | `low` 到 `max`，受本機上限限制 | `low` 到 `xhigh`，受本機上限限制 |
+| 用量 | 用量、費用和模型依 CLI 回報 | 只有用量，費用和模型顯示未知 |
+| 平台 | Windows、Linux | 只有 Windows |
+
+兩者都不能執行測試或指令。`codex-exec` 只要有一筆修改對不上原文、超出範圍或重複，整輪都不寫入，派工次數不退回。任務檔請寫明要改哪個檔案的哪個部分。主控是 Codex 時選 `codex-exec` 會用同一份 ChatGPT 額度。
 
 ## 規則
 
@@ -33,9 +47,9 @@
    python -B -m mah joint prepare --repo <repo> --task-id <任務識別碼> --task-file <任務檔> --controller-file <主控檔案> --worker-file <Worker 檔案> --shared-file <共用唯讀檔> --plan-file <驗收計畫.json>
    ```
 
-   檔案參數都可以重複。只有使用者明確要求真實 Worker 時，才在上述準備指令加上 `--worker-adapter claude-print --worker-model <模型 ID> --worker-effort <思考程度>`。此時會檢查本機設定、執行檔與 Claude CLI 版本，不派工。
+   檔案參數都可以重複。只有使用者明確要求真實 Worker 時，才在上述準備指令加上 `--worker-adapter <claude-print 或 codex-exec> --worker-model <模型 ID> --worker-effort <思考程度>`。此時會檢查本機設定、執行檔與 CLI 版本，不派工。`codex-exec` 另檢查檔案內容大小。派工前先用 `python -B -m mah preflight --repo <repo> --adapter codex-exec --model <模型 ID>` 確認登入和額度。
 
-   可加 `--worker-timeout 300` 指定 Worker 逾時秒數。只接受正整數，上限依 `delegate-implement` 模板（目前 2700 秒）。`claude-print` 預設 180 秒，離線替身預設 60 秒。逾時在出卡時凍結，派工時不能更改。寫入派工在放行前，剩餘授權時間須足夠涵蓋一次完整逾時。執行以逾時或授權到期較早者為限。
+   可加 `--worker-timeout 300` 指定 Worker 逾時秒數。只接受正整數，上限依 `delegate-implement` 模板（目前 2700 秒）。真實 Worker 預設 180 秒，離線替身預設 60 秒。思考程度較高時請加長。逾時在出卡時凍結，派工時不能更改。寫入派工在放行前，剩餘授權時間須足夠涵蓋一次完整逾時。執行以逾時或授權到期較早者為限。
 
    設定檔 `[approval]` 的 `grant_ttl_minutes` 是授權期限上限。`prepare` 預設 120 分鐘，從核准時起算。可加 `--ttl-minutes 60` 指定分鐘數。若上限低於 120，需明確指定不超過上限的正整數。
 
@@ -56,10 +70,10 @@
    真實 Worker 使用卡上的模型和 effort，不加 `--edits-file`。CLI 版本若與核准時不同，派工會在扣除額度前停止。不得自行換模型或重試。
 
    ```text
-   python -B -m mah joint dispatch --task-id <任務識別碼> --task-file <任務檔> --worker-adapter claude-print
+   python -B -m mah joint dispatch --task-id <任務識別碼> --task-file <任務檔> --worker-adapter <卡上的 Adapter>
    ```
 
-   `dispatch` 會等到 Worker 結束，期間沒有輸出。主控可以放到背景執行，同時在 `controller_workspace` 修改自己的部分。等待原指令完成，勿重複派工。再查看 `status` 的 `next`。若 Worker 嘗試越界、回報失敗或結果不符格式，停止並檢查 `joint.reasons`，依 `next_instruction` 用 `mah audit <run_id>` 查看原因，不得繼續整合。Worker 回報 `partial` 或 `blocked` 但有改檔時照常收件，`joint.worker_run.worker_report` 和 `review_reminder` 會提醒先核對缺少的部分，報告也會列出。能不能採納仍看獨立驗收和作者的決定。
+   `dispatch` 會等到 Worker 結束，期間沒有輸出。主控可以放到背景執行，同時在 `controller_workspace` 修改自己的部分。等待原指令完成，勿重複派工。再查看 `status` 的 `next`。若 Worker 嘗試越界、回報失敗或結果不符格式，停止並檢查 `joint.reasons`，依 `next_instruction` 用 `mah audit <run_id>` 查看原因，不得繼續整合。原因是 `proposal_rejected` 時會寫明哪一筆修改不合格，專案和工作副本都沒有改變。Worker 回報 `partial` 或 `blocked` 但有改檔時照常收件，`joint.worker_run.worker_report` 和 `review_reminder` 會提醒先核對缺少的部分，報告也會列出。能不能採納仍看獨立驗收和作者的決定。
 
 4. 主控在 `controller_workspace` 完成自己的修改，然後依序執行：
 
@@ -75,7 +89,7 @@
    - `report` 的 `patch_path` 可直接開啟整合修補檔。`changes` 列出每個檔案的路徑、增加行數和刪除行數。把修補檔路徑和行數一起交給作者檢閱，保留報告本文原樣。
 
    `report` 可以加 `--summary-file summary.json`，提供雙方目標、修改、開發自測、風險、異議與未知事項。見下方[摘要檔範例](#摘要檔範例)。
-   Worker 用時從啟動算到交付完成，包含等待收件與檢查的時間。本機整合用時採帳本的啟動與結束時間。整體用時從 Worker 啟動算到整合交付，包含等待。主控沒有獨立 Run。報告只在 Claude CLI 的最後結果提供可信數字時，才列出 Worker 用量或費用。失敗的派工沒有報告，請從 `status` 或 `mah audit` 查看。缺少資料的欄位保留「未知」。
+   Worker 用時從啟動算到交付完成，包含等待收件與檢查的時間。本機整合用時採帳本的啟動與結束時間。整體用時從 Worker 啟動算到整合交付，包含等待。主控沒有獨立 Run。報告只在 Worker 的 CLI 提供可信數字時，才列出 Worker 用量或費用。失敗的派工沒有報告，請從 `status` 或 `mah audit` 查看。缺少資料的欄位保留「未知」。
 
    **獨立驗收自通過起有效 30 分鐘。** 重新出報告不會延長效期。驗收過期後如要採納，`next` 回到 `accept` 時，直接執行以下兩步。
 

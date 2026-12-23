@@ -32,6 +32,7 @@ OLD_NAME_CHECKS = {
     "template_verified": {"fake", "agy-print"},
     "allows_delegate_implement": {"claude-print", "fake"},
     "closes_grant_on_refund": set(),
+    "implements_by_proposal": set(),
 }
 
 
@@ -109,6 +110,7 @@ class RegistryTableTests(unittest.TestCase):
                                 "template_verified",
                             }
                         )
+                        or (name == "codex-exec" and flag == "implements_by_proposal")
                         or (name == "openai-api" and flag in {"refunds_unstarted_process", "closes_grant_on_refund"})
                     )
                     self.assertIs(getattr(registry.policy_for(name), flag), expected)

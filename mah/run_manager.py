@@ -11,7 +11,7 @@ from pathlib import Path
 from stat import S_ISREG
 from subprocess import TimeoutExpired
 
-from .adapters.registry import policy_for
+from .adapters.registry import WRITE_PROFILES, can_implement, policy_for
 from .atomic_io import atomic_write
 from .catalog import load_catalog
 from .context_bundle import _head, bundle_manifest
@@ -350,12 +350,12 @@ class RunManager:
         observed = self.ledger.get_run(run_id)
         delegate = observed is not None and observed['template'] == 'delegate-implement'
         if delegate:
-            if not policy_for(observed['adapter']).allows_delegate_implement:
+            grant = self.ledger.get_grant(observed['grant_id'])
+            scope = json.loads(grant['dispatch_scope_json']) if grant['dispatch_scope_json'] else None
+            if not can_implement(observed['adapter'], (scope or {}).get('delivery_scope')):
                 raise LedgerError(10, '正式 Worker 尚未開放實作派工')
             if observed['state'] != 'PREPARED' or self._task_evidence(observed) != 'verified':
                 raise LedgerError(20, "A prepared run with an intact task is required")
-            grant = self.ledger.get_grant(observed['grant_id'])
-            scope = json.loads(grant['dispatch_scope_json']) if grant['dispatch_scope_json'] else None
             self._require_snapshot_head(observed, scope, observed['workspace_path'])
         with self._launch_transaction(run_id) as (db, run, grant, now):
             if run["state"] != "PREPARED" or (not delegate and self._task_evidence(run) != "verified"):
@@ -431,8 +431,9 @@ class RunManager:
         if adapter.manager is not self:
             raise LedgerError(20, "Adapter is bound to a different Run Manager")
         self._directory(run_id)
-        if (template == "delegate-implement" and adapter.id == "claude-print"
-                and policy_for(adapter.id).allows_delegate_implement):
+        policy = policy_for(adapter.id)
+        if (template == "delegate-implement" and adapter.id in WRITE_PROFILES
+                and (policy.allows_delegate_implement or policy.implements_by_proposal)):
             return self._dispatch_write(adapter, grant_id, run_id, repo_root, model, effort, task,
                                         workspace, worktree_root, timeout_s)
         # Before prepare_invocation, whose --version/--help probe already runs the executable.
@@ -506,14 +507,15 @@ class RunManager:
         delivery_scope = scope.get("delivery_scope", {})
         if delivery_scope.get("workspace_format") != "directory-v1":
             raise LedgerError(10, "缺少 directory-v1 實作快照授權")
-        if delivery_scope.get("profile") != "claude-write-v1":
-            raise LedgerError(10, "授權必須使用 claude-write-v1 設定，請重新出卡")
-        checked_snapshot(delivery_scope, run_id, self.root, path_identity(workspace), before_dispatch=True)
+        profile = WRITE_PROFILES[adapter.id]
+        if delivery_scope.get("profile") != profile:
+            raise LedgerError(10, f"授權必須使用 {profile} 設定，請重新出卡")
+        snapshot = checked_snapshot(delivery_scope, run_id, self.root, path_identity(workspace), before_dispatch=True)
         timeout_s = scope["timeout_seconds"] if timeout_s is None else timeout_s
         if type(timeout_s) is not int or not 1 <= timeout_s <= TEMPLATE_TIMEOUTS["delegate-implement"]:
             raise LedgerError(2, "Worker timeout exceeds template limits")
         if not valid_id(TARGET_ID, model) or effort not in adapter.efforts:
-            raise LedgerError(2, "Invalid Claude model or effort")
+            raise LedgerError(2, f"Invalid {adapter.write_label} model or effort")
         check_write_task(task, adapter.max_task_bytes)
         from .import_context import worker_task
         expanded = worker_task(self.database, delivery_scope.get("joint_task", {}), task)
@@ -525,7 +527,9 @@ class RunManager:
         refuse_inside_roots(executable, (repo_root, workspace, worktree_root, self.root))
         version = adapter.check_write_version(executable)
         if delivery_scope.get("cli_version") != version:
-            raise LedgerError(10, "Claude CLI 版本與核准卡片不同，請重新出卡")
+            raise LedgerError(10, f"{adapter.write_label} CLI 版本與核准卡片不同，請重新出卡")
+        adapter.preflight_write(run_id, expanded, snapshot, model=model, effort=effort, executable=executable,
+                                version=version)
         if failure is None:
             self.ledger.check_and_reserve(grant_id, run_id, repo_root=repo_root, template="delegate-implement",
                 adapter=adapter.id, model=model, effort=effort, workspace_kind="disposable_worktree",

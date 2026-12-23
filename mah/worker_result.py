@@ -31,7 +31,10 @@ RESULT_REASONS = {
 }
 REASONS = RESULT_REASONS | {
     "worker_failed": "Worker 自己回報這次工作失敗",
-    "cli_reported_error": "Claude CLI 回報這次執行沒有成功",
+    "cli_reported_error": "Worker 的 CLI 回報這次執行沒有成功",
+    "structured_output_conflict": "Worker 的兩份輸出內容不一致，無法確認結果",
+    "proposal_rejected": "Worker 提出的修改有一筆以上不合格，整輪都沒有寫入",
+    "proposal_apply_failed": "mah 把修改寫入工作副本時失敗，已還原",
     "nonzero_exit": "Worker 程序的結束碼不是 0",
     "worker_exited_nonzero": "Worker 程序的結束碼不是 0",
     "schema_invalid": "Worker 的回傳不符格式，這筆紀錄沒有細分是哪個欄位",
@@ -290,7 +293,7 @@ def reported(directory, run):
     return report_of(document)
 
 
-def model_info(requested, models):
+def model_info(requested, models, adapter="claude-print"):
     """Exact ID comparison only. Alias resolution would be a guess."""
     if not (type(models) is list and len(models) <= 64 and all(valid_id(TARGET_ID, m) for m in models)):
         models = []
@@ -298,19 +301,24 @@ def model_info(requested, models):
     if len(models) > 1:
         actual = "多個（" + actual + "）"
     mismatch = bool(models) and models != [requested]
-    message = f"要求模型 {requested}，Claude CLI 回報模型 {actual}"
+    if adapter == "codex-exec":
+        # Codex names no model, so there is nothing to compare. This is also where a report says who applied the edits.
+        message = (f"這位是提案式 Worker，由模型提出修改，mah 檢查後套用。要求模型 {requested}，"
+                   f"Codex CLI 回報模型 {actual if models else UNKNOWN}")
+    else:
+        message = f"要求模型 {requested}，Claude CLI 回報模型 {actual}"
     if mismatch:
         message += "。提醒主控與作者，回報的模型名稱與要求不同，請核對。"
     return dict(requested=requested, observed=models, mismatch=mismatch, message=message)
 
 
 def model_view(directory, run):
-    if (run["template"] != DELEGATE_TEMPLATE or run["adapter"] != "claude-print" or not run["launched_at"]
+    if (run["template"] != DELEGATE_TEMPLATE or run["adapter"] == "fake" or not run["launched_at"]
             or run["state"] in ("LAUNCHING", "RUNNING", "CANCELLED")):
         return None
     capture, _ = _document(directory, "capture.json")
     models = capture.get("models_observed") if capture and capture.get("run_id") == run["run_id"] else None
-    return model_info(run["model_requested"], models)
+    return model_info(run["model_requested"], models, run["adapter"])
 
 
 def usage(directory, run):

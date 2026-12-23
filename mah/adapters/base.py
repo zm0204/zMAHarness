@@ -41,6 +41,9 @@ class AdapterPolicy:
     # delegate-implement is a deferred phase: cards, approvals and reservations refuse it for every
     # Adapter without this flag. Only the internal test double sets it.
     allows_delegate_implement: bool = False
+    # The Worker cannot touch files: it returns edits and mah applies them (mah/proposal.py). Accepted
+    # only for a joint or team card with the proposal profile, never for a plain delegate card or a route.
+    implements_by_proposal: bool = False
 
 
 @runtime_checkable
