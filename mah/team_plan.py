@@ -8,6 +8,7 @@ from dataclasses import asdict
 from datetime import datetime, timedelta
 from hashlib import sha256
 import json
+import re
 from pathlib import Path
 from uuid import uuid4
 
@@ -94,9 +95,51 @@ def _target(worker):
     return dict(adapter=worker["adapter"], model=worker["model"], effort_max=worker["effort"])
 
 
+def read_only(team):
+    return sorted(team["shared"] + team.get("acceptance_only", []))
+
+
 def _all_paths(team):
+    return sorted(worker_paths(team) + team.get("acceptance_only", []))
+
+
+def worker_paths(team):
     return sorted(team["shared"] + team["controller"]["write_scope"]
                   + [p for w in team["workers"] for p in w["write_scope"]])
+
+
+def private_inputs(team, repo, *, check_visible=False):
+    """Recheck the complete approved source before using the smaller Worker snapshot."""
+    if not team.get("acceptance_only"):
+        return {}
+    source, blobs, _ = dw._source(Path(repo).resolve(), _all_paths(team), {}, dw.SnapshotLimits())
+    _require(dw._digest(source) == team["baseline"], "來源已變動，請重新出卡")
+    private = {path: blobs[path] for path in team["acceptance_only"]}
+    if check_visible:
+        names = {Path(p).name.casefold() for p in private}
+        contents = {data for data in private.values() if data.strip()}
+        for path in worker_paths(team):
+            text = blobs[path].decode("utf-8", "replace").casefold()
+            _require(blobs[path] not in contents and Path(path).name.casefold() not in names
+                     and not any(name in text for name in names),
+                     "可見檔案提及獨立驗收檔名或複製其內容，請先分開", 2)
+    return private
+
+
+def mentions_private(files, text):
+    text = text.casefold()
+    for path, raw in files.items():
+        content = raw.decode("utf-8", "replace").casefold().strip()
+        if (Path(path).name.casefold() in text or (content and content in text)
+                or any(m[1] in text for m in re.finditer(r"""["']([^"'\r\n]{8,})["']""", content))
+                or any(len(line.strip()) >= 12 and line.strip() in text for line in content.splitlines())):
+            return True
+    return False
+
+
+def protect(team, repo, text, *, check_visible=False):
+    _require(not mentions_private(private_inputs(team, repo, check_visible=check_visible), text),
+             "給 Worker 的文字含獨立驗收檔名或內容，請移除後再試", 2)
 
 
 def _instructions(text):
@@ -113,7 +156,7 @@ def _round_bytes(team, worker, number, inputs, instructions, discussion_data, fe
     """Preserve the supplied byte strings. Only the fixed-width, absent marker delimits sections."""
     original = team["task"].encode("utf-8")
     writes = worker["write_scope"]
-    reads = sorted(set(_all_paths(team)) - set(writes))
+    reads = sorted(set(worker_paths(team)) - set(writes))
     sources = "、".join(f"{item['participant']} 第 {item['round']} 輪" for item in inputs) or "無"
     # Even a quoted copy of a previous task cannot introduce one of this round's labels.
     # The marker width never changes, so the available byte budget is exact.
@@ -121,6 +164,7 @@ def _round_bytes(team, worker, number, inputs, instructions, discussion_data, fe
     if "imports" in team:
         supplied += "\n".join(writes + reads).encode()
     marker = next(s for i in range(100000) if (s := f"【mah#{i:05d}】").encode() not in supplied)
+    notice = "另有獨立驗收\n" if team.get("acceptance_only") else ""
     header = (
         f"\n\n{marker} 輪次任務\n"
         f"上方是任務原文。以下只有行首的 {marker} 才是段落標記。\n"
@@ -129,7 +173,7 @@ def _round_bytes(team, worker, number, inputs, instructions, discussion_data, fe
         f"負責修改　{'、'.join(writes)}\n"
         f"可讀不可改　{'、'.join(reads)}\n"
         f"已包含成果　{sources}\n"
-        f"{marker} 主控本輪指示\n{instructions}\n"
+        f"{notice}{marker} 主控本輪指示\n{instructions}\n"
         f"{marker} 討論\n"
     )
     if feedback:
@@ -146,6 +190,9 @@ def _round_task(team, worker, number, inputs, instructions, section, tests):
     task = _round_bytes(*args)
     limit = team["max_task_bytes"] - import_context.overhead(team)
     if tests:
+        if team.get("acceptance_only"):
+            # Never forward raw program output or exception text across this boundary.
+            tests = [{k: t[k] for k in ("test_id", "status")} for t in tests]
         available = limit - len(task) - _FEEDBACK_HEADER_BYTES
         task = _round_bytes(*args, team_posts.feedback(tests, available))
     _require(len(task) <= limit, "輪次任務超過位元組上限，請縮短指示或討論", 16)
@@ -182,7 +229,7 @@ def parallel_rounds(team):
 
 
 def _team_card(card_id, repo, task_id, ttl, task, controller, shared, workers, baseline, plan, limits,
-               max_task_bytes, *, legacy=False, imports=None):
+               max_task_bytes, *, legacy=False, imports=None, acceptance_only=()):
     _require(valid_id(IDENTIFIER, card_id) and valid_id(IDENTIFIER, task_id), "請使用有效的卡片與任務代號", 2)
     _require(type(ttl) is int and 1 <= ttl <= limits.ttl_minutes, "請依本機設定調整團隊卡有效分鐘數", 16)
     _require(type(max_task_bytes) is int and 0 < max_task_bytes <= collaboration._MAX_TASK_BYTES,
@@ -208,10 +255,15 @@ def _team_card(card_id, repo, task_id, ttl, task, controller, shared, workers, b
         team["imports"] = imports
     if not legacy and not any(w["depends"] for w in workers):
         team["parallel_rounds"] = True
+    if acceptance_only:
+        team["acceptance_only"] = _paths(acceptance_only)
     paths = _all_paths(team)
     _require(len(dw._paths(paths)) == len(paths), "寫入或共用範圍重疊，請將每個檔案只指派一次", 2)
     for worker in workers:
-        team_dev_tests.validate(worker, paths, team["integration_acceptance_plan"])
+        team_dev_tests.validate(worker, worker_paths(team), team["integration_acceptance_plan"])
+    if acceptance_only:
+        team["worker_baseline"] = collaboration._baseline(Path(repo).resolve(), worker_paths(team))
+        protect(team, Path(repo), team["task"], check_visible=True)
     members = [team["controller"] | {"participant": "controller"}, *workers]
     try:
         jobs = tuple(team_graph.Job(m["participant"], m["participant"], team_graph.digest(m),
@@ -238,7 +290,8 @@ def validate_team(content, limits):
         expected = _team_card(content["card_id"], content["repo_root"], content["task_key"], content["ttl_minutes"],
                               team["task"].encode(), team["controller"], team["shared"], team["workers"],
                               team["baseline"], plan, limits, team["max_task_bytes"],
-                              legacy="parallel_rounds" not in team, imports=team.get("imports"))
+                              legacy="parallel_rounds" not in team, imports=team.get("imports"),
+                              acceptance_only=team.get("acceptance_only", ()))
         _require(dump(expected) == dump(content), "團隊卡與核准範圍不符，請重新出卡")
     except LedgerError:
         raise
@@ -265,7 +318,7 @@ def unrelated_team_card(row, original_id):
 
 def propose_team(ledger, *, controller, task_id, task, workers, integration_acceptance_plan,
                  shared=(), ttl_minutes=120, card_id=None, override_suggestion_limit=False,
-                 max_task_bytes=collaboration._MAX_TASK_BYTES, manager=None, imports=None):
+                 max_task_bytes=collaboration._MAX_TASK_BYTES, manager=None, imports=None, acceptance_only=()):
     """Propose only. The caller displays delegate_card_text and uses the normal approve API."""
     _require(isinstance(controller, dw.SnapshotBinding), "請先準備主控快照", 2)
     receipt = dw._load(controller)[0]
@@ -274,11 +327,11 @@ def propose_team(ledger, *, controller, task_id, task, workers, integration_acce
     card_id = card_id if card_id is not None else "team-" + uuid4().hex
     card = _team_card(card_id, path_identity(controller.repo), task_id, ttl_minutes, task, info, shared,
                       workers, receipt["source_manifest_sha256"], integration_acceptance_plan, ledger.limits,
-                      max_task_bytes, imports=imports)
+                      max_task_bytes, imports=imports, acceptance_only=acceptance_only)
     from .acceptance_paths import check
     team = card["delivery_scope"]["joint_task"]
     paths = _all_paths(team)
-    warnings = check(team["integration_acceptance_plan"], set(paths) - set(team["shared"]), team["shared"])
+    warnings = check(team["integration_acceptance_plan"], set(paths) - set(read_only(team)), read_only(team))
     _require(receipt["write_scope"] == dict.fromkeys(info["write_scope"], "modify")
              and receipt["read_scope"] == sorted(set(paths) - set(info["write_scope"])),
              "主控只能修改負責的既有檔案，請將其餘任務檔案列為唯讀")
@@ -324,9 +377,10 @@ def _inactive(parent, now=None):
         return "expired"
 
 
-def _origin_fields(parent):
+def _origin_fields(parent, kind):
     team = parent["team"]
-    return dict(version=2, task_id=team["task_id"], baseline=team["baseline"], shared=team["shared"],
+    baseline = team.get("worker_baseline", team["baseline"]) if kind == "round" else team["baseline"]
+    return dict(version=2, task_id=team["task_id"], baseline=baseline, shared=team["shared"],
                 joint_card_id=parent["card_id"], joint_card_sha256=parent["sha"],
                 joint_grant_id=parent["grant_id"], **({"imports": team["imports"]} if "imports" in team else {}))
 
@@ -341,7 +395,7 @@ def require_origin(db, grant, *, completed_integration=False):
         raise LedgerError(12, REASONS[inactive])
     _require(joint.get("kind") in ("round", "integration")
              and joint.get("imports") == parent["team"].get("imports")
-             and all(joint.get(k) == v for k, v in _origin_fields(parent).items())
+             and all(joint.get(k) == v for k, v in _origin_fields(parent, joint["kind"]).items())
              and grant["approval_evidence"] == "derived:" + parent["grant_id"]
              and grant["approved_via"] == parent["approved_via"]
              and grant["approved_at"] == parent["approved_at"]
@@ -558,7 +612,7 @@ def _expected(db, parent, status, card_id, snapshot, workspace, request, *, disc
              and snapshot.run_id != team["controller"]["run_id"] and path_identity(snapshot.repo) == parent["repo_root"]
              and workspace["workspace_path"] == path_identity(snapshot.workspace),
              "快照與團隊專案或 Run 不符，請重新準備快照")
-    joint = _origin_fields(parent) | dict(kind=kind)
+    joint = _origin_fields(parent, kind) | dict(kind=kind)
     task = None
     if kind == "round":
         role = request.get("participant")
@@ -582,6 +636,7 @@ def _expected(db, parent, status, card_id, snapshot, workspace, request, *, disc
         else:
             section = _section(joint["discussion"], discussion_data)
             task = _round_task(team, worker, joint["round"], joint["inputs"], joint["instructions"], section, tests)
+            protect(team, parent["repo_root"], task.decode())
             check_write_task(task, team["max_task_bytes"])
             task_sha = sha256(task).hexdigest()
         writes, plan, timeout = worker["write_scope"], [], worker["timeout_seconds"]
@@ -602,11 +657,12 @@ def _expected(db, parent, status, card_id, snapshot, workspace, request, *, disc
                      integrated_task_sha256=digest(team["task"]),
                      integrated_review_sha256=review, integrated_review_path=path)
         task_sha = sha256(joint_service._integration_task(team["task_id"], review)).hexdigest()
-        writes = sorted(set(_all_paths(team)) - set(team["shared"]))
+        writes = sorted(set(_all_paths(team)) - set(read_only(team)))
         plan, timeout = team["integration_acceptance_plan"], team["integration_timeout_seconds"]
         target, profile = dict(joint_service.INTEGRATOR), {"profile": "offline-fake-v1"}
+    visible = worker_paths(team) if kind == "round" else _all_paths(team)
     delivery = dict(workspace_format="directory-v1", snapshot=collaboration._snapshot_dict(snapshot),
-                    write_scope=dict.fromkeys(writes, "modify"), read_scope=sorted(set(_all_paths(team)) - set(writes)),
+                    write_scope=dict.fromkeys(writes, "modify"), read_scope=sorted(set(visible) - set(writes)),
                     policy=scope["policy"], limits=scope["limits"], acceptance_plan=plan, joint_task=joint, **profile)
     return dict(card_id=card_id, repo_root=parent["repo_root"], task_key=team["task_id"], trigger_ids=["T5"],
                 prepare_mode="explicit", allowed_templates=[DELEGATE_TEMPLATE], allowed_targets=[target],
@@ -644,7 +700,7 @@ def _check_card(db, parent, card, now, *, verifying=None, receipt=None, discussi
         field = _different_field(card, expected)
         raise LedgerError(10, f"衍生卡的 {field} 不符，請依團隊卡與最新已驗收成果重新出卡")
     if receipt is not None:
-        _require(receipt["source_manifest_sha256"] == parent["team"]["baseline"]
+        _require(receipt["source_manifest_sha256"] == scope["joint_task"]["baseline"]
                  and scope["read_scope"] == receipt["read_scope"] and scope["write_scope"] == receipt["write_scope"]
                  and workspace == workspace_binding(snapshot.workspace),
                  "快照的基準或讀寫範圍不符，請依團隊卡重新準備快照")
@@ -735,6 +791,8 @@ def launch_failure(db, grant, now):
     reason = _project(db, parent, now)["stop_reason"] or _inactive(grant, now)
     if not reason:
         _, card = require_origin(db, grant)
+        if card["delivery_scope"]["joint_task"]["kind"] == "round":
+            private_inputs(parent["team"], parent["repo_root"])
         if not enough_time(parent["expires_at"], now, card["timeout_seconds"]):
             reason = "insufficient_time"
     if reason:
@@ -746,6 +804,8 @@ def verify_run(db, run, sealed, now, *, completed_integration=False, rejecting=F
     allow_expired = completed_integration or rejecting
     parent, card = require_origin(db, grant, completed_integration=allow_expired)
     scope = card["delivery_scope"]
+    if scope["joint_task"]["kind"] == "round":
+        private_inputs(parent["team"], parent["repo_root"])
     if rejecting:
         _require(scope["joint_task"]["kind"] == "integration", "只有團隊整合交付可由作者拒絕")
     if completed_integration:
@@ -756,7 +816,7 @@ def verify_run(db, run, sealed, now, *, completed_integration=False, rejecting=F
         _require(scope["joint_task"]["kind"] == "integration" and first and first[0] < parent["expires_at"]
                  and parent["status"] in ("ACTIVE", "EXPIRED") and not parent["superseded_by"],
                  "只有原團隊授權期限內已通過驗收的整合交付可繼續", 12)
-    _require(sealed["source_manifest_sha256"] == parent["team"]["baseline"]
+    _require(sealed["source_manifest_sha256"] == scope["joint_task"]["baseline"]
              and sealed["policy_sha256"] == dw._digest(scope["policy"])
              and sealed["modules"] == scope["policy"]["modules"]
              and sealed["permission_profile_sha256"] == dw._digest(scope["profile"]),

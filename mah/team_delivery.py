@@ -100,6 +100,8 @@ def _match_candidate(team, scope, review, receipt):
                for c in receipt["changes"]}
     _require(review["controller_snapshot_sha256"] == controller["receipt_sha256"]
              and review["controller_run_id"] == controller["run_id"]
+             and review.get("acceptance_only") == team.get("acceptance_only")
+             and review.get("worker_baseline") == team.get("worker_baseline")
              and review["dependencies"] == {w["participant"]: w["depends"] for w in team["workers"]}
              and review["source_head"] == receipt["source_head"]
              and review["base_manifest_sha256"] == receipt["base_manifest_sha256"]

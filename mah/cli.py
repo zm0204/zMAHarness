@@ -51,6 +51,8 @@ def _team_commands(groups):
     prepare.add_argument("--plan-file", type=Path, required=True, help="整合驗收計畫 JSON 陣列，每項含 test_id、argv，可附 cwd_relative")
     prepare.add_argument("--controller-file", action="append", required=True, help="主控負責修改的既有檔案，可重複")
     prepare.add_argument("--shared-file", action="append", default=[], help="共用唯讀檔案，可重複")
+    prepare.add_argument("--acceptance-only-file", action="append", default=[],
+                         help="只供主控與整合驗收讀取的既有檔案，Worker 看不到，不得兼作自測，可重複")
     prepare.add_argument("--workers-file", type=Path, required=True,
                          help="兩筆 Worker JSON，各含 participant、write_scope，可指定 depends、max_rounds、"
                               "adapter、model、effort、timeout_seconds。預設為離線替身")
@@ -734,7 +736,8 @@ def team_command(manager, config, args):
         return service.prepare(manager, args.repo, **common, task=args.task_file.read_bytes(),
                                workers=_team_json(args.workers_file), import_refs=args.import_ref,
                                plan=_team_json(args.plan_file), controller_files=args.controller_file,
-                               shared=args.shared_file, ttl_minutes=args.ttl_minutes, config=config)
+                               shared=args.shared_file, acceptance_only=args.acceptance_only_file,
+                               ttl_minutes=args.ttl_minutes, config=config)
     if args.action == "status":
         return service.status(manager, **common)
     if args.action == "dispatch":

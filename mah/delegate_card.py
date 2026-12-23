@@ -63,6 +63,8 @@ def _team_card_text(card, joint, limits, analysis):
         f"【有效期限】核准後有效 {card['ttl_minutes']} 分鐘",
         f"【主控負責】{'、'.join(controller)}",
     ]
+    if joint.get("acceptance_only"):
+        lines.append("【僅供獨立驗收，Worker 看不到】" + "、".join(joint["acceptance_only"]))
     common = paths.difference(*(w["write_scope"] for w in workers))
     lines.append("【兩位 Worker 共同唯讀】" + ("、".join(sorted(common)) or "無"))
     for worker in workers:
