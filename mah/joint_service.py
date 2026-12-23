@@ -355,13 +355,19 @@ def _clean_env():
 def _candidate_changes(root, manifest, modes):
     expected = manifest["files"]
     try:
-        files = dw.inventory(root, allow_empty=True, check_streams=True)["files"]
+        observed = dw.inventory(root, allow_empty=True, check_streams=True, include_directories=True)
+        files = observed["files"]
         actual = _modes(root, files, modes)
     except (OSError, ValueError) as exc:
         # Invalid paths, links and unreadable files must also stop the plan.
         return [f"無法核對驗收副本 ({exc})"]
-    return sorted(p for p in expected.keys() | files.keys()
-                  if expected.get(p) != files.get(p) or modes.get(p) != actual.get(p))
+    # Sealed file-only manifests forbid empty directories, so every parent is implied.
+    parents = {parent.as_posix() for name in expected for parent in Path(name).parents if parent != Path(".")}
+    directories = set(manifest.get("directories", parents))
+    changed = {p for p in expected.keys() | files.keys()
+               if expected.get(p) != files.get(p) or modes.get(p) != actual.get(p)}
+    changed.update(d + "/" for d in directories.symmetric_difference(observed["directories"]))
+    return sorted(changed)
 
 
 def _run_tests(root, plan, logs, manifest, modes, remaining=None):

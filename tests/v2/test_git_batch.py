@@ -1,5 +1,5 @@
 """Batched Git queries: same results and refusals, without one process per file."""
-from hashlib import sha256
+from hashlib import sha1, sha256
 from pathlib import Path
 import subprocess
 import sys
@@ -242,6 +242,33 @@ class SourceBatchTests(RepoCase):
                     target.write_bytes(stored)
             self.source(list(committed))
 
+    def test_valid_blob_under_wrong_id_is_refused(self):
+        for fmt in ("sha1", "sha256"):
+            with self.subTest(fmt=fmt):
+                self.repo = self.init(fmt, "--object-format=" + fmt)
+                self.commit({"a": b"alpha", "b": b"bravo"})
+                self.source(["a"])
+                self.object_file(b"alpha").write_bytes(self.object_file(b"bravo").read_bytes())
+                with self.assertRaisesRegex(LedgerError, "Git query failed"):
+                    self.source(["a"])
+
+    def test_head_moves_before_listing(self):
+        self.commit({"a": b"old"})
+        head, tree, oid = self.git("rev-parse", "HEAD", "HEAD^{tree}", "HEAD:a").decode().splitlines()
+        query = dw._git
+
+        def move(repo, *args, **kwargs):
+            if args[0] == "ls-tree":
+                self.commit({"a": b"new"})
+                self.assertEqual(args[-1], tree)
+            return query(repo, *args, **kwargs)
+
+        with patch.object(dw, "_git", move):
+            observed, _, _ = self.source(["a"])
+        self.assertNotEqual(head, self.git("rev-parse", "HEAD").decode().strip())
+        self.assertEqual((observed["source_head"], observed["head_tree"]), (head, tree))
+        self.assertEqual(observed["files"]["a"]["head"]["oid"], oid)
+
     def test_non_blob_object_is_refused(self):
         self.commit({"a.txt": b"x\n"})
         tree = self.git("rev-parse", "HEAD^{tree}").decode().strip()
@@ -285,7 +312,7 @@ class SourceBatchTests(RepoCase):
 
 
 class BlobProcessTests(unittest.TestCase):
-    OID = "a" * 40
+    OID = sha1(b"blob 3\0abc", usedforsecurity=False).hexdigest()
 
     def read(self, script, limit=100, count=1):
         script = "import sys, time\nout = sys.stdout.buffer\nask = sys.stdin.buffer.readline\n" + script

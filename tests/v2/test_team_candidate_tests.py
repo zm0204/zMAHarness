@@ -79,6 +79,39 @@ class CandidateTests(TeamCase):
             joint.report(*case.args)
         f.assert_source_untouched()
 
+    def test_empty_directory_changes_stop_the_plan(self):
+        tests = joint.normalize_plan(plan("one.txt", b"one"))
+        for operation in ("add", "delete", "before", "last"):
+            with self.subTest(operation=operation):
+                root, logs = self.root / operation, self.root / (operation + "-logs")
+                root.mkdir()
+                logs.mkdir()
+                (root / "one.txt").write_bytes(b"one")
+                folder = root / "empty"
+                if operation == "delete":
+                    folder.mkdir()
+                manifest = dw.inventory(root, allow_empty=True, include_directories=True)
+                if operation != "delete":
+                    del manifest["directories"]  # The sealed file-only format.
+                if operation == "before":
+                    folder.mkdir()
+
+                def execute(*args, **kwargs):
+                    if operation == "delete":
+                        folder.rmdir()
+                    elif operation == "add" or run.call_count == len(tests):
+                        folder.mkdir()
+                    return subprocess.CompletedProcess(args[0], 0, b"", b"")
+
+                with patch.object(subprocess, "run", side_effect=execute) as run:
+                    actual = joint._run_tests(root, tests, logs, manifest, {"one.txt": "100644"})
+                index = len(tests) - 1 if operation == "last" else 0
+                self.assertEqual(run.call_count, 0 if operation == "before" else index + 1)
+                self.assertEqual(actual[index]["changed_files"], ["empty/"])
+                status = "error" if operation == "before" else "failed"
+                self.assertEqual([t["status"] for t in actual],
+                                 ["passed"] * index + [status] + ["not_run"] * (len(tests) - index - 1))
+
     def test_add_delete_mode_timeout_and_read_only_evidence(self):
         logs = self.root / "logs"
         logs.mkdir()

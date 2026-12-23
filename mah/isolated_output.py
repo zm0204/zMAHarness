@@ -14,6 +14,45 @@ LIMIT = 16 * 1024
 _KEY = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY|-----END [A-Z0-9 ]*PRIVATE KEY-----", re.I)
 
 
+class _Terminal:
+    """Strip ECMA-48 sequences without buffering their parameters or payload."""
+    state = ""
+    ambiguous = False
+    _starts = {"[": "csi", "]": "string", "P": "string", "X": "string", "^": "string", "_": "string"}
+
+    def strip(self, text):
+        if not self.state and text.isascii() and "\x1b" not in text:
+            return text
+        out = []
+        for c in text:
+            # UTF-8 C1 controls and their raw, single-byte equivalents.
+            if "\udc80" <= c <= "\udc9f":
+                c = chr(ord(c) - 0xdc00)
+            if self.state in ("string", "terminator"):
+                if c in "\a\x9c" or (self.state == "terminator" and c == "\\"):
+                    self.state = ""
+                else:
+                    self.state = "terminator" if c == "\x1b" else "string"
+            elif c == "\x1b":
+                self.state = "escape"
+            elif "\x80" <= c <= "\x9f":
+                self.state = self._starts.get(chr(ord(c) - 64), "")
+            elif self.state == "escape":
+                self.state = self._starts.get(c, "intermediate" if " " <= c <= "/" else "")
+            elif self.state == "intermediate":
+                if not " " <= c <= "/":
+                    self.state = ""
+            elif self.state == "csi":
+                # An unfinished color sequence may consume the assignment
+                # separator and the first letter of a value as its final byte.
+                self.ambiguous |= c == "="
+                if "@" <= c <= "~":
+                    self.state = ""
+            else:
+                out.append(c)
+        return "".join(out)
+
+
 def _clean(text, *, inspect=False):
     # surrogateescape keeps invalid bytes distinguishable from valid U+FFFD.
     if text.isascii() and text.isprintable():
@@ -57,7 +96,9 @@ def read_tail(stream, *, staging=None):
     decoder = getincrementaldecoder("utf-8")("surrogateescape")
     redact_paths = _paths(staging, Path.home()) if staging is not None else None
     tail = bytearray()
+    terminal = _Terminal()
     previous = context = ""
+    pending = has_content = False
     in_key = mask = redacted = sanitized = truncated = False
     complete = True
     size = 0
@@ -66,12 +107,22 @@ def read_tail(stream, *, staging=None):
         if not raw and complete:
             break
         newline = raw.endswith(b"\n")
-        complete = newline or len(raw) < LIMIT
+        complete = newline or not raw
         size += len(raw)
         truncated |= size > LIMIT
-        text = decoder.decode(raw.removesuffix(b"\n"), final=complete)
+        decoded = decoder.decode(raw.removesuffix(b"\n"), final=complete)
+        text = terminal.strip(decoded)
         clean = _clean(text)
-        sanitized |= text != clean
+        sanitized |= decoded != clean
+        has_content |= bool(clean.strip())
+        if newline and terminal.state in ("string", "terminator"):
+            # Newlines in a title are payload, not a boundary in visible text.
+            complete = False
+        if complete and terminal.state:
+            # An unterminated command may have swallowed a field separator.
+            mask = True
+            if terminal.state not in ("string", "terminator"):
+                terminal.state = ""
         # Overlap adjacent fragments for split markers. Never release a
         # partial line before seeing whether the rest of it needs masking.
         line = previous + clean
@@ -91,6 +142,12 @@ def read_tail(stream, *, staging=None):
         if not complete:
             previous, context = line[-LIMIT:], inspected[-LIMIT:]
             continue
+        mask |= terminal.ambiguous
+        terminal.ambiguous = False
+        if has_content:
+            mask |= pending
+            pending = bool(discussion._EMPTY_FIELD.search(inspected) or discussion._EMPTY_FIELD.search(line))
+            mask |= pending
         if mask:
             redacted = True
             line = "[REDACTED]"
@@ -103,7 +160,7 @@ def read_tail(stream, *, staging=None):
         if not newline:
             break
         previous = context = ""
-        mask = False
+        mask = has_content = False
     # The retained UTF-8 suffix may begin inside a codepoint.
     return dict(output_tail=tail.decode("utf-8", "ignore"), output_truncated=truncated,
                 output_redacted=redacted, output_sanitized=sanitized)

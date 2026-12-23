@@ -145,9 +145,11 @@ class RealDockerTests(unittest.TestCase):
         self.assertEqual(report["status"], "failed")
         self.assertIn("synthetic import problem", report["output_tail"])
         report = self.attempt("VALUE = 1\n", raw=True)
-        self.assertEqual((report["status"], report["exit_code"]), ("incomplete", 5))
+        self.assertEqual((report["status"], report["exit_code"]), ("not_run", 12))
+        self.assertIn("沒有找到", report["reason"])
         report = self.attempt("@unittest.skip('later')\ndef test_later(self): pass")
-        self.assertEqual((report["status"], report["exit_code"]), ("incomplete", 5))
+        self.assertEqual((report["status"], report["exit_code"]), ("not_run", 13))
+        self.assertIn("全數略過", report["reason"])
 
     def test_no_network_or_dns(self):
         self.passes("""
@@ -406,8 +408,10 @@ def test_processes(self):
             self.unavailable("image_changed")
             second, downloaded, built = isolation.setup(state)
             self.assertEqual((downloaded, built), (False, True))
-            with self.assertRaises(ir._Blocked):
-                self.docker.call(["image", "inspect", first["image_id"]])
+            original, = json.loads(self.docker.call(["image", "inspect", first["image_id"]]))
+            self.assertEqual(original["Id"], first["image_id"])
+            self.assertFalse(original["RepoTags"])
+            self.addCleanup(self.docker.call, ["image", "rm", first["image_id"]])
             # The foreign image keeps the name it was given.
             self.assertEqual(isolation._tagged(self.docker, tag), self.image)
             self.docker.call(["image", "rm", second["tag"]])
