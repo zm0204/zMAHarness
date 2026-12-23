@@ -222,6 +222,8 @@ def _assess(db, database, tid, team, cards, now):
             if run["state"] in ("FAILED", "CANCELLED", "FAILED_PRE_SUBMIT", "ABANDONED"):
                 if not (team and run["state_reason"] == "no_change"):
                     failed = "round_failed"
+            if team and run["state"] == "DELIVERED" and team_plan.terminal_gate(events):
+                failed = "gate_blocked"
             if any(e["kind"] in ("discarded", "invalidated") and e["payload"]["reason"] == "verification_failed"
                    for e in events):
                 failed = "acceptance_failed"
