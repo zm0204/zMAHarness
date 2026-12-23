@@ -8,6 +8,7 @@ Every replacement is matched against the original text, must occur exactly once 
 another one. The whole batch is resolved in memory first: one bad edit means no file is touched.
 """
 from bisect import bisect_left
+from collections import defaultdict, deque
 import os
 from pathlib import Path
 
@@ -141,6 +142,19 @@ def _newline(body, start):
     return "\r\n" if at > 0 and body[at - 1] == "\r" else "\n"
 
 
+def _replacement(old, new, start, dropped, default):
+    """Reuse each repeated line's terminator once, including inside changed context."""
+    endings = defaultdict(deque)
+    for line in old.split("\n")[:-1]:
+        start += len(line)
+        pos = bisect_left(dropped, start)
+        endings[line].append("\r\n" if pos < len(dropped) and dropped[pos] == start else "\n")
+        start += 1
+    lines = new.split("\n")
+    return "".join(line + (endings[line].popleft() if endings[line] else default)
+                   for line in lines[:-1]) + lines[-1]
+
+
 def _rewrite(raw, pieces):
     """New bytes for one file. pieces are (start, end, new) in _view offsets, sorted and disjoint."""
     text = raw.decode("utf-8")
@@ -153,20 +167,21 @@ def _rewrite(raw, pieces):
     view = body.replace("\r\n", "\n")
     out, done = [], 0
     for start, end, new in pieces:
-        # Keep the bytes of any context the model repeated around its change.
+        # Pick the local style after the common prefix, but match complete lines.
+        # A shared suffix may start at the terminator of a line that was deleted.
+        if end == len(view) and body and not body.endswith("\n"):
+            new = new.rstrip("\n")
         old = view[start:end]
-        head = len(os.path.commonprefix((old, new)))
-        tail = len(os.path.commonprefix((old[head:][::-1], new[head:][::-1])))
-        start, end, new = start + head, end - tail, new[head:len(new) - tail]
-        first, last = (offset + bisect_left(dropped, offset) for offset in (start, end))
-        out += [body[done:first], new.replace("\n", _newline(body, first))]
+        change = start + len(os.path.commonprefix((old, new)))
+        first, last, local = (offset + bisect_left(dropped, offset) for offset in (start, end, change))
+        out += [body[done:first], _replacement(old, new, start, dropped, _newline(body, local))]
         done = last
     result = "".join(out) + body[done:]
     if body and result:
         # The end of the file is the original's, not the model's.
-        if not body.endswith("\n"):
-            result = result.rstrip("\r\n") if result.endswith("\n") else result
-        elif not result.endswith("\n"):
+        if not body.endswith("\n") and result.endswith("\n"):
+            _refuse("保留檔尾必須改動片段外的換行，請在 old_text 納入前面的換行")
+        if body.endswith("\n") and not result.endswith("\n"):
             result += "\r\n" if body.endswith("\r\n") else "\n"
     return (text[:len(text) - len(body)] + result).encode("utf-8")
 
@@ -188,7 +203,12 @@ def _plan_file(raw, replacements):
     for before, after in zip(pieces, pieces[1:]):
         if after[0] < before[1] or after[0] == before[0]:
             problems.append((after[3], f"與第 {before[3]} 段重疊"))
-    return None if problems else _rewrite(raw, [piece[:3] for piece in pieces]), problems
+    if problems:
+        return None, problems
+    try:
+        return _rewrite(raw, [piece[:3] for piece in pieces]), []
+    except _Rejected as exc:
+        return None, [(pieces[-1][3], str(exc))]
 
 
 def plan_edits(edits, files, writes):
