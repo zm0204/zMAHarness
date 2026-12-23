@@ -55,14 +55,19 @@ class Excerpts:
             end = max(end, -negative_end)
         return "".join(out) + text[end:]
 
-    def copy(self, value):
+    def copy(self, value, depth=0):
+        # Judgement has already rejected malformed results. Only the display
+        # copy remains, so use the same depth and marker as retained output.
+        from .worker_result import _CUT, _DEPTH_LIMIT, _secret_name
+        if depth > _DEPTH_LIMIT:
+            return _CUT
         if isinstance(value, str):
             return self.text(value)
         if isinstance(value, list):
-            return [self.copy(v) for v in value]
+            return [self.copy(v, depth + 1) for v in value]
         if isinstance(value, dict):
-            from .worker_result import _secret_name
-            return {self.text(k): "[REDACTED]" if _secret_name(k) else self.copy(v) for k, v in value.items()}
+            return {self.text(k): "[REDACTED]" if _secret_name(k) else self.copy(v, depth + 1)
+                    for k, v in value.items()}
         return value
 
     def frame(self, raw):
