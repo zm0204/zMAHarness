@@ -813,7 +813,7 @@ def _publish_snapshot(workspace, control, receipt, source, base, blobs, limits, 
 
 
 def prepare_snapshot(repo, run_id, read_scope, write_scope, limits=None, *, worktree_root, runs_root, excluded=(),
-                     overlays=()):
+                     overlays=(), check_files=None):
     """write_scope is a list of {path, action}; roots are explicit trusted storage.
 
     For a team Worker, pass one OverlaySource per accepted upstream and the
@@ -886,8 +886,11 @@ def prepare_snapshot(repo, run_id, read_scope, write_scope, limits=None, *, work
         if tuple(overlays) != pinned or any(spec != original for spec, original in supplied):
             _fail("Snapshot inputs changed during preparation")
 
+    if check_files is not None:
+        # A new round only. Never adopt a pending or pre-existing Run in this path.
+        check_files(dict(blobs))
     worktree_root.mkdir(parents=True, exist_ok=True)
-    control.parent.mkdir(parents=True, exist_ok=True)
+    control.parent.mkdir(parents=True, exist_ok=check_files is None)
     digest = _publish_snapshot(workspace, control, receipt, source, base, blobs, limits, check_inputs)
     return SnapshotBinding(repo, worktree_root, runs_root, run_id, digest)
 

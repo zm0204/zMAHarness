@@ -416,6 +416,10 @@ def propose_team(ledger, *, controller, task_id, task, workers, integration_acce
              "主控只能修改負責的既有檔案，請將其餘任務檔案列為唯讀")
     _require(collaboration._baseline(controller.repo, paths) == receipt["source_manifest_sha256"],
              "共同基準已變更，請重新準備快照")
+    for worker in team["workers"]:
+        if worker["profile"] == PROPOSAL_PROFILE:
+            proposal.check_card(controller.repo, worker_paths(team), worker["write_scope"], max_task_bytes,
+                                who=worker["participant"])
     if imports and team.get("acceptance_only"):
         entries = []
         import_context.resolve(ledger.database, imports, entries=entries)
@@ -827,6 +831,7 @@ def issue_derived(ledger, card, *, discussion_data=None):
             parent = _parent(db, scope["joint_task"]["joint_grant_id"])
             task = _check_card(db, parent, card, now, receipt=receipt, discussion_data=discussion_data)
             if scope["profile"] == PROPOSAL_PROFILE:
+                proposal.check_binding(card)
                 # Accepted rounds can grow the files. Refuse before a card exists, not at dispatch.
                 proposal.check_size(len(proposal.snapshot_prompt(task, snapshot, posts=True))
                                     + import_context.overhead(parent["team"]))
@@ -896,7 +901,11 @@ def launch_failure(db, grant, now):
     if not reason:
         _, card = require_origin(db, grant)
         if card["delivery_scope"]["joint_task"]["kind"] == "round":
-            private_inputs(parent["team"], parent["repo_root"])
+            try:
+                private_inputs(parent["team"], parent["repo_root"])
+            except LedgerError as exc:
+                # The waiting launcher has not received input. Record a denial before refunding.
+                return exc
         if not enough_time(parent["expires_at"], now, card["timeout_seconds"]):
             reason = "insufficient_time"
     if reason:

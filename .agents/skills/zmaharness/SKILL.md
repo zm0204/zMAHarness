@@ -141,6 +141,8 @@ T4 與 T5 可用 `mah route --task delegate_implement --mode worktree` 檢查具
 
 不要主動提議共同開發。使用者明確要求試用時，依 [共同開發](references/joint.md) 操作，預設使用離線替身。只有使用者明確要求真實 Worker、看過列明範圍、Adapter、模型、effort 與 CLI 版本的完整卡片，並核准這一次派工後，才能使用 `claude-print` 或提案式的 `codex-exec`。
 
+提案式 Worker 的完整提示上限為 256 KiB。團隊沒有留言時填 `"posts": []`。預檢明確拒絕並退回次數後，可修好再送同一輪。狀態不明時禁止重送。用 `mah audit <run_id>` 查提案筆數和已遮蔽、限長的副本位置。副本只供查閱，仍須核對實際差異並獨立驗收。
+
 主控與一位 Worker 各改自己負責的檔案。mah 在本機確定性整合，不呼叫模型，通過安全閘門和獨立驗收後出一份報告。使用者對這份報告明確說「採納並套用」才寫回。
 
 已派工的共同開發要換對話時，依 [主控交接（開發中）](references/handoff.md) 查帳、交接和接手。不得為恢復進度而重派。

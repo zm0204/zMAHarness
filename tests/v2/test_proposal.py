@@ -210,7 +210,7 @@ class ApplyTests(unittest.TestCase):
 class PolicyTests(unittest.TestCase):
     def test_codex_implements_only_by_proposal_inside_a_joint_or_team_scope(self):
         scope = dict(profile=proposal.PROFILE, joint_task=dict(version=1))
-        self.assertTrue(registry.can_implement("codex-exec", scope))
+        self.assertFalse(registry.can_implement("codex-exec", scope))
         for bad in (None, {}, scope | dict(profile="claude-write-v1"), dict(profile=proposal.PROFILE),
                     scope | dict(joint_task=dict(version=1, integrated=True))):
             self.assertFalse(registry.can_implement("codex-exec", bad))

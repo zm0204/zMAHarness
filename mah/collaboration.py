@@ -753,6 +753,7 @@ def propose_joint_task(manager, pair, *, task, model="offline-double", effort="l
         workspace_path=str(pair.worker.workspace),
         task_sha256=task_hash,
         delivery_scope=delivery_scope,
+        proposal_task=task if adapter == "codex-exec" else None,
     )
     return JointProposal(
         card_id=cid,
@@ -764,6 +765,41 @@ def propose_joint_task(manager, pair, *, task, model="offline-double", effort="l
         baseline=pair.baseline,
         task_sha256=task_hash,
     )
+
+
+def joint_fields(scope):
+    """Validate the participant layout independently of card storage."""
+    joint, snapshot = scope["joint_task"], scope["snapshot"]
+    task_id = joint.get("task_id")
+    baseline = joint.get("baseline")
+    pair_receipt = joint.get("pair_receipt_sha256")
+    shared_visibility = joint.get("shared_visibility", False)
+    shared = joint.get("shared")
+    ctrl = joint.get("controller")
+    wrk = joint.get("worker")
+    _require(valid_id(IDENTIFIER, task_id)
+             and valid_id(SHA256, baseline) and valid_id(SHA256, pair_receipt)
+             and type(shared_visibility) is bool
+             and isinstance(shared, list) and all(isinstance(p, str) for p in shared)
+             and isinstance(ctrl, dict) and isinstance(wrk, dict),
+             "Malformed joint task metadata", code=10)
+    for role, item in (("controller", ctrl), ("worker", wrk)):
+        _require(item.keys() == {"run_id", "receipt_sha256", "write_scope"}
+                 and valid_id(RUN_ID, item["run_id"]) and item["run_id"].startswith(role + "-")
+                 and valid_id(SHA256, item["receipt_sha256"])
+                 and isinstance(item["write_scope"], list) and bool(item["write_scope"])
+                 and all(isinstance(p, str) for p in item["write_scope"]),
+                 "Malformed joint participant metadata", code=10)
+    all_paths = [*ctrl["write_scope"], *wrk["write_scope"], *shared]
+    _require(len(dw._paths(all_paths)) == len(all_paths), "Overlapping participant scopes", code=10)
+    expected_worker_reads = sorted((*shared, *ctrl["write_scope"])) if shared_visibility else sorted(shared)
+    _require(snapshot.get("run_id") == wrk["run_id"]
+             and snapshot.get("receipt_sha256") == wrk["receipt_sha256"]
+             and sorted(scope.get("read_scope", [])) == expected_worker_reads
+             and scope.get("write_scope") == {p: "modify" for p in wrk["write_scope"]},
+             "Joint metadata does not match bound worker snapshot", code=10)
+    worker_workspace = Path(snapshot["worktree_root"]) / wrk["run_id"]
+    return task_id, baseline, pair_receipt, shared_visibility, shared, ctrl, wrk, worker_workspace
 
 
 def load_joint_record(ledger, *, card_id=None, grant_id=None):
@@ -811,36 +847,9 @@ def load_joint_record(ledger, *, card_id=None, grant_id=None):
              and isinstance(snapshot, dict),
              "Card is not a valid joint collaboration record", code=10)
     _check_worker_profile(target.get("adapter"), scope)
-    task_id = joint.get("task_id")
-    baseline = joint.get("baseline")
-    pair_receipt = joint.get("pair_receipt_sha256")
-    shared_visibility = joint.get("shared_visibility", False)
-    shared = joint.get("shared")
-    ctrl = joint.get("controller")
-    wrk = joint.get("worker")
-    _require(valid_id(IDENTIFIER, task_id) and task_id == content.get("task_key")
-             and valid_id(SHA256, baseline) and valid_id(SHA256, pair_receipt)
-             and type(shared_visibility) is bool
-             and isinstance(shared, list) and all(isinstance(p, str) for p in shared)
-             and isinstance(ctrl, dict) and isinstance(wrk, dict),
-             "Malformed joint task metadata", code=10)
-    for role, item in (("controller", ctrl), ("worker", wrk)):
-        _require(item.keys() == {"run_id", "receipt_sha256", "write_scope"}
-                 and valid_id(RUN_ID, item["run_id"]) and item["run_id"].startswith(role + "-")
-                 and valid_id(SHA256, item["receipt_sha256"])
-                 and isinstance(item["write_scope"], list) and bool(item["write_scope"])
-                 and all(isinstance(p, str) for p in item["write_scope"]),
-                 "Malformed joint participant metadata", code=10)
-    all_paths = [*ctrl["write_scope"], *wrk["write_scope"], *shared]
-    _require(len(dw._paths(all_paths)) == len(all_paths), "Overlapping participant scopes", code=10)
-    expected_worker_reads = sorted((*shared, *ctrl["write_scope"])) if shared_visibility else sorted(shared)
-    _require(snapshot.get("run_id") == wrk["run_id"]
-             and snapshot.get("receipt_sha256") == wrk["receipt_sha256"]
-             and path_identity(snapshot.get("repo")) == content["repo_root"]
-             and sorted(scope.get("read_scope", [])) == expected_worker_reads
-             and scope.get("write_scope") == {p: "modify" for p in wrk["write_scope"]},
-             "Joint metadata does not match bound worker snapshot", code=10)
-    worker_workspace = Path(snapshot["worktree_root"]) / wrk["run_id"]
+    task_id, baseline, pair_receipt, shared_visibility, shared, ctrl, wrk, worker_workspace = joint_fields(scope)
+    _require(task_id == content.get("task_key") and path_identity(snapshot.get("repo")) == content["repo_root"],
+             "Joint task or repo mismatch", code=10)
     _require(path_identity(worker_workspace) == content["workspace_path"],
              "Worker workspace does not match approved scope", code=10)
 

@@ -335,9 +335,15 @@ class CodexExecAdapter(CliWorkerAdapter):
         run, scope, _, _ = service.context(run_id)
         with TemporaryDirectory(prefix="proposal-") as folder:
             # Checked again right before the launch claim, as a read-only launch does.
-            bound = self._bind_write(folder, run_id, model=run["model_requested"], effort=run["effort_requested"],
-                                     executable=executable, version=version,
-                                     team_round=_team_kind({"delivery_scope": scope}) == "round")
+            team_round = _team_kind({"delivery_scope": scope}) == "round"
+            try:
+                bound = self._bind_write(folder, run_id, model=run["model_requested"], effort=run["effort_requested"],
+                                         executable=executable, version=version, team_round=team_round)
+            except LedgerError:
+                # Only a definite refusal before claim. Interrupted reservations remain resumable.
+                if team_round:
+                    self.manager.cancel(run_id)
+                raise
             for name, content in bound.invocation_files(run_id=run_id, template=DELEGATE_TEMPLATE).items():
                 (bound.write_folder / name).write_bytes(content)
             return super(CodexExecAdapter, bound).dispatch_write(service, run_id, task, executable, version, timeout_s,
@@ -377,6 +383,8 @@ class CodexExecAdapter(CliWorkerAdapter):
         if audit.bad_line is not None:
             number, error, _ = audit.bad_line
             return None, "stream_invalid", [dict(field=f"輸出第 {number} 行", problem=error)]
+        if audit.completions > 1:
+            return None, "stream_invalid", [dict(field="turn.completed", problem="重複出現，用量未知")]
         if audit.error is not None:
             return None, "cli_reported_error", [dict(field=audit.error[0], problem=worker_result._name(audit.error[1]))]
         if exit_code != 0:
@@ -387,6 +395,8 @@ class CodexExecAdapter(CliWorkerAdapter):
             last = _read(self.write_folder / LAST_MESSAGE_FILE).decode("utf-8-sig")
         except (OSError, UnicodeError):
             last = None
+        if audit.conflict:
+            return None, STRUCTURED_OUTPUT_CONFLICT, []
         if not last or audit.message is None:
             return None, "result_missing", []
         if last.strip() != audit.message.strip():
@@ -477,8 +487,11 @@ class CodexProposalAudit:
         self.bad_line = None
         self.boundary_attempts = 0
         self.completed = False
+        self.completions = 0
         self.error = None
         self.message = None
+        self._first_answer = None
+        self.conflict = False
         self.edits = None
         self.usage = None
         self.evidence = dict(preflight=preflight)
@@ -516,14 +529,37 @@ class CodexProposalAudit:
                     self.failure = "boundary_breach"
                     self.problems = [dict(field=TOOL_ITEM_OBSERVED, problem=worker_result._name(name))]
             elif name == "agent_message" and kind == "item.completed":
-                self.message = _text(item.get("text"))
+                self._message(_text(item.get("text")))
         elif kind == "turn.completed":
+            self.completions += 1
             self.completed = True
-            self.usage = event.get("usage")
+            self.usage = event.get("usage") if self.completions == 1 else None
+            if self.completions > 1:
+                self.evidence["completion_events"] = self.completions
+                self.evidence.setdefault("duplicate_completion_line", self._line)
         elif kind in ("turn.failed", "error"):
             detail = event.get("error") if kind == "turn.failed" else event
             text = detail.get("message") if isinstance(detail, dict) else None
             self.error = (kind, text if isinstance(text, str) else "沒有說明")
+
+    def _message(self, text):
+        # Keep the last message for the existing -o check and malformed-result diagnostics.
+        self.message = text
+        if not text or self.conflict:
+            return
+        try:
+            value = _json(text)
+            required = {"schema_version", "run_id", "template", "status", "summary", "blocked_reason",
+                        "open_questions", "template_payload", "edits"}
+            if not isinstance(value, dict) or not required <= value.keys():
+                return  # Progress can itself be JSON.
+            answer = json.dumps(value, sort_keys=True)
+        except (ValueError, RecursionError):
+            return
+        if self._first_answer is None:
+            self._first_answer = answer
+        else:
+            self.conflict = answer != self._first_answer
 
     def judge(self, run, max_summary_chars):
         """Split off edits and posts, then apply the common result rules to the rest."""
@@ -571,6 +607,14 @@ class CodexProposalAudit:
         if self.message:
             raw = self.message.encode("utf-8", "surrogatepass")
             self.message = excerpts.frame(raw).decode("utf-8", "replace")
+
+    def proposal_copy(self, run_id):
+        # Use the import-protected tree, never the original edits used for application.
+        from ..delegate_workspace import canonical
+        keep = worker_result._Keeper()
+        edits = keep.copy(self._result["edits"])
+        return canonical(dict(run_id=run_id, notice=worker_result.OUTPUT_NOTICE, edits=edits,
+                              truncated=keep.truncated))
 
     def diagnostic_output(self):
         """What the Worker returned, for the masked copy of a failed Run. Never a result."""

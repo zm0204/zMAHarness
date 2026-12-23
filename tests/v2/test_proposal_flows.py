@@ -687,6 +687,9 @@ class ProposalImportTests(StandInCase, ImportContextCase):
         self.assertEqual(received["import_file_matches"], [dict(path="one.txt", reference="【匯入1#1】")])
         self.assertEqual(self.evidence(run, "result.json")["summary"], "【匯入1#1】")
         self.assertNotIn(quote, (self.root / "state/runs" / run / "result.json").read_text(encoding="utf-8"))
+        kept = self.evidence(run, worker_result.OUTPUT_FILE)
+        self.assertEqual(kept["edits"][0]["replacements"][0]["new_text"], "【匯入1#1】")
+        self.assertNotIn(quote, str(kept))
         # A refused edit keeps the answer for the reader, without the imported text.
         self.reply(TWO, edits=[edit("two.txt", (quote, "new"))])
         failed = self.call("dispatch", "--worker", TWO, "--round", 1, code=30)

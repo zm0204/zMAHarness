@@ -8,6 +8,7 @@ Every replacement is matched against the original text, must occur exactly once 
 another one. The whole batch is resolved in memory first: one bad edit means no file is touched.
 """
 from bisect import bisect_left
+from collections import defaultdict, deque
 import os
 from pathlib import Path
 
@@ -36,6 +37,82 @@ INSTRUCTIONS = """你沒有任何工具，不能讀取其他檔案，也不能�
 照 JSON Schema 回傳單一結果，changed_files 填有改的檔案，commands_run 必須是空陣列。
 """
 _POSTS = "沒有留言時 posts 填空陣列。\n"
+
+
+def valid_scope(scope):
+    """Shared by card creation, approval, reservation and the final launch claim."""
+    from . import collaboration, import_context
+    from .ledger import IDENTIFIER, RUN_ID, SHA256, valid_id
+
+    try:
+        joint, snap = scope["joint_task"], scope["snapshot"]
+        writes, reads = scope["write_scope"], scope["read_scope"]
+        version = joint["version"]
+        if (scope["workspace_format"] != "directory-v1" or type(version) is not int
+                or "integrated" in joint or not valid_id(IDENTIFIER, joint["task_id"])
+                or not valid_id(SHA256, joint["baseline"]) or not valid_id(RUN_ID, snap["run_id"])
+                or not valid_id(SHA256, snap["receipt_sha256"])
+                or set(snap) != {"repo", "runs_root", "worktree_root", "run_id", "receipt_sha256"}
+                or not all(Path(snap[k]).is_absolute() for k in ("repo", "worktree_root", "runs_root"))
+                or not isinstance(writes, dict) or not writes or set(writes.values()) != {"modify"}
+                or not isinstance(reads, list) or len(dw._paths([*reads, *writes])) != len(reads) + len(writes)
+                or ("imports" in joint and not import_context.valid_metadata(joint["imports"]))):
+            return False
+        if version == 1:
+            collaboration.joint_fields(scope)
+            return "kind" not in joint and "joint_grant_id" not in joint
+        # Team issuance and reservation additionally reconstruct the card from the parent grant.
+        return (version == 2 and joint["kind"] == "round" and joint["participant"] in ("worker-1", "worker-2")
+                and type(joint["round"]) is int and 1 <= joint["round"] <= 3
+                and valid_id(IDENTIFIER, joint["joint_grant_id"]) and valid_id(IDENTIFIER, joint["joint_card_id"])
+                and valid_id(SHA256, joint["joint_card_sha256"]) and isinstance(joint["inputs"], list)
+                and isinstance(joint["shared"], list) and isinstance(joint["instructions"], str)
+                and "discussion" in joint)
+    except (AttributeError, KeyError, TypeError, ValueError, OSError):
+        return False
+
+
+def check_binding(content, *, creating=False, task=None):
+    """Bind a proposal to its actual snapshot and, for joint Workers, the signed pair."""
+    from . import collaboration, import_context, team_plan
+    from .ledger import SHA256, path_identity, valid_id
+
+    scope = content["delivery_scope"]
+    if not valid_scope(scope):
+        raise LedgerError(10, "提案式 Worker 缺少完整的共同開發資料")
+    joint = scope["joint_task"]
+    snapshot = team_plan._binding(scope)
+    if (content["task_key"] != joint["task_id"] or not valid_id(SHA256, content.get("task_sha256"))
+            or content["repo_root"] != path_identity(snapshot.repo)
+            or content.get("workspace_path") != path_identity(snapshot.workspace)):
+        raise LedgerError(10, "提案任務或工作目錄與快照不符")
+    receipt = dw._load(snapshot)[0]
+    if any(receipt[k] != scope[k] for k in ("read_scope", "write_scope")):
+        raise LedgerError(10, "提案的讀寫範圍與快照不符")
+    if joint["version"] == 2:
+        return
+    root = snapshot.worktree_root.parent
+    ctrl = joint["controller"]
+    controller = dw.SnapshotBinding(snapshot.repo, snapshot.worktree_root, root / "control",
+                                    ctrl["run_id"], ctrl["receipt_sha256"])
+    pair = collaboration.Pair(joint["task_id"], controller, snapshot, joint["baseline"],
+                              shared_visibility=joint.get("shared_visibility", False))
+    if (pair.receipt_sha256 != joint["pair_receipt_sha256"]
+            or collaboration._read_receipt(controller.runs_root) != pair._receipt()
+            or dw._load(controller)[0]["write_scope"] != dict.fromkeys(ctrl["write_scope"], "modify")):
+        raise LedgerError(10, "提案的參與者或範圍與共同開發收據不符")
+    if creating:
+        # Digest-only callers must leave room for any permitted task.
+        size = collaboration._MAX_TASK_BYTES
+        if task is not None:
+            from .run_manager import check_write_task
+            check_write_task(task, collaboration._MAX_TASK_BYTES)
+            if dw._hash(task) != content["task_sha256"]:
+                raise LedgerError(10, "提案任務雜湊不符")
+            size = len(task) + import_context.overhead(joint)
+            if size > collaboration._MAX_TASK_BYTES:
+                raise LedgerError(16, "任務與參考資料超過 Worker 上限")
+        check_size(len(prompt(b"", *snapshot_files(snapshot), posts=True)) + size)
 
 
 # ---- Prompt ----------------------------------------------------------------------------------------
@@ -86,6 +163,27 @@ def snapshot_prompt(task, snapshot, *, posts=False):
     raw = prompt(task, *snapshot_files(snapshot), posts=posts)
     check_size(len(raw))
     return raw
+
+
+def audit_copy(directory, run):
+    """Report only new copies bound to this Run. Older captures contain a count alone."""
+    from . import worker_result
+
+    if run["adapter"] not in RECIPIENTS or run["template"] != "delegate-implement":
+        return None
+    capture, _ = worker_result._document(directory, "capture.json")
+    info = (capture or {}).get("proposal")
+    if (not isinstance(info, dict) or "copy_saved" not in info or capture.get("run_id") != run["run_id"]
+            or type(info.get("edits")) is not int or info["edits"] < 0):
+        return None
+    view = dict(edits=info["edits"])
+    if info["copy_saved"] is not True:
+        return view | dict(error="提案副本未能保存")
+    record, raw = worker_result._document(directory, worker_result.OUTPUT_FILE)
+    if (not record or record.get("run_id") != run["run_id"] or not isinstance(record.get("edits"), list)
+            or dw._hash(raw) != capture.get("worker_output_sha256")):
+        return view | dict(error="提案副本遺失或已變動")
+    return view | dict(path=str(directory / worker_result.OUTPUT_FILE), truncated=record.get("truncated") is True)
 
 
 # ---- Answer ----------------------------------------------------------------------------------------
@@ -141,6 +239,19 @@ def _newline(body, start):
     return "\r\n" if at > 0 and body[at - 1] == "\r" else "\n"
 
 
+def _replacement(old, new, start, dropped, default):
+    """Reuse each repeated line's terminator once, including inside changed context."""
+    endings = defaultdict(deque)
+    for line in old.split("\n")[:-1]:
+        start += len(line)
+        pos = bisect_left(dropped, start)
+        endings[line].append("\r\n" if pos < len(dropped) and dropped[pos] == start else "\n")
+        start += 1
+    lines = new.split("\n")
+    return "".join(line + (endings[line].popleft() if endings[line] else default)
+                   for line in lines[:-1]) + lines[-1]
+
+
 def _rewrite(raw, pieces):
     """New bytes for one file. pieces are (start, end, new) in _view offsets, sorted and disjoint."""
     text = raw.decode("utf-8")
@@ -153,20 +264,21 @@ def _rewrite(raw, pieces):
     view = body.replace("\r\n", "\n")
     out, done = [], 0
     for start, end, new in pieces:
-        # Keep the bytes of any context the model repeated around its change.
+        # Pick the local style after the common prefix, but match complete lines.
+        # A shared suffix may start at the terminator of a line that was deleted.
+        if end == len(view) and body and not body.endswith("\n"):
+            new = new.rstrip("\n")
         old = view[start:end]
-        head = len(os.path.commonprefix((old, new)))
-        tail = len(os.path.commonprefix((old[head:][::-1], new[head:][::-1])))
-        start, end, new = start + head, end - tail, new[head:len(new) - tail]
-        first, last = (offset + bisect_left(dropped, offset) for offset in (start, end))
-        out += [body[done:first], new.replace("\n", _newline(body, first))]
+        change = start + len(os.path.commonprefix((old, new)))
+        first, last, local = (offset + bisect_left(dropped, offset) for offset in (start, end, change))
+        out += [body[done:first], _replacement(old, new, start, dropped, _newline(body, local))]
         done = last
     result = "".join(out) + body[done:]
     if body and result:
         # The end of the file is the original's, not the model's.
-        if not body.endswith("\n"):
-            result = result.rstrip("\r\n") if result.endswith("\n") else result
-        elif not result.endswith("\n"):
+        if not body.endswith("\n") and result.endswith("\n"):
+            _refuse("保留檔尾必須改動片段外的換行，請在 old_text 納入前面的換行")
+        if body.endswith("\n") and not result.endswith("\n"):
             result += "\r\n" if body.endswith("\r\n") else "\n"
     return (text[:len(text) - len(body)] + result).encode("utf-8")
 
@@ -188,7 +300,12 @@ def _plan_file(raw, replacements):
     for before, after in zip(pieces, pieces[1:]):
         if after[0] < before[1] or after[0] == before[0]:
             problems.append((after[3], f"與第 {before[3]} 段重疊"))
-    return None if problems else _rewrite(raw, [piece[:3] for piece in pieces]), problems
+    if problems:
+        return None, problems
+    try:
+        return _rewrite(raw, [piece[:3] for piece in pieces]), []
+    except _Rejected as exc:
+        return None, [(pieces[-1][3], str(exc))]
 
 
 def plan_edits(edits, files, writes):

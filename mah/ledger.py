@@ -182,7 +182,11 @@ def _team_kind(content):
 def require_dispatch_scope(db, grant, adapter, *, workspace_path, task_sha256, timeout_seconds):
     via, evidence = grant["approved_via"], grant["approval_evidence"]
     policy = policy_for(adapter)
-    scope = _approved_scope(db, grant)[0] if grant["dispatch_scope_json"] is not None else None
+    scope, content = _approved_scope(db, grant) if grant["dispatch_scope_json"] is not None else (None, None)
+    if (content and policy.implements_by_proposal and DELEGATE_TEMPLATE in content["allowed_templates"]
+            and _team_kind(content) != "team"):
+        from .proposal import check_binding
+        check_binding(content)
     kind = _team_kind(scope) if scope else None
     if kind == "team":
         raise LedgerError(10, "團隊授權不能直接派工，請先建立輪次卡或整合卡")
@@ -405,7 +409,7 @@ class GrantLedger:
                     allowed_templates, allowed_targets, max_dispatches, ttl_minutes,
                     override_suggestion_limit=False, enabled_adapters=None,
                     timeout_seconds=None, workspace_path=None, task_sha256=None, snapshot_head=None, delivery_scope=None,
-                    trigger_evidence=None, controller=None):
+                    trigger_evidence=None, controller=None, proposal_task=None):
         if isinstance(delivery_scope, dict) and _team_kind({"delivery_scope": delivery_scope}):
             raise LedgerError(2, "一般出卡不接受團隊任務，請由團隊計畫建立卡片")
         if not valid_id(IDENTIFIER, card_id) or not valid_id(IDENTIFIER, task_key):
@@ -490,6 +494,9 @@ class GrantLedger:
             "prepare_mode": prepare_mode, "allowed_templates": allowed_templates,
             "allowed_targets": allowed_targets, "max_dispatches": max_dispatches, "ttl_minutes": ttl_minutes,
         } | scope
+        if delivery_scope and policy_for(allowed_targets[0]["adapter"]).implements_by_proposal:
+            from .proposal import check_binding
+            check_binding(content, creating=True, task=proposal_task)
         with transaction(self.database) as db:
             return self._insert_card(db, content, timestamp(self.clock()), override=override_suggestion_limit)
 
@@ -593,6 +600,10 @@ class GrantLedger:
         if delegate_deferred(content["allowed_templates"], [target["adapter"] for target in content["allowed_targets"]],
                              content.get("delivery_scope")):
             raise LedgerError(10, DELEGATE_DEFERRED)
+        if DELEGATE_TEMPLATE in content["allowed_templates"] and any(
+                policy_for(t["adapter"]).implements_by_proposal for t in content["allowed_targets"]):
+            from .proposal import check_binding
+            check_binding(content)
         if SNAPSHOT_HEAD_FIELD in content and (not BOUND_SCOPE_FIELDS <= content.keys()
                                                 or not valid_id(SNAPSHOT_HEAD, content[SNAPSHOT_HEAD_FIELD])):
             raise LedgerError(10, "Card snapshot_head is invalid; create a new card")

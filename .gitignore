@@ -384,6 +384,7 @@
 !/mah/team_plan.py
 !/mah/proposal.py
 !/tests/v2/test_proposal.py
+!/tests/v2/test_proposal_hardening.py
 !/tests/v2/test_proposal_flows.py
 !/tests/v2/test_team_plan.py
 !/tests/v2/test_team_plan_collection.py
