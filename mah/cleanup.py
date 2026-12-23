@@ -40,7 +40,7 @@ from types import SimpleNamespace
 
 from .context_bundle import _git, _git_path, _head
 from .db import connect_read_only
-from .ledger import RUN_ID, TERMINAL_STATES, LedgerError, timestamp, utc_now, valid_id
+from .ledger import EXECUTION_TERMINAL_STATES, RUN_ID, TERMINAL_STATES, LedgerError, timestamp, utc_now, valid_id
 from .run_manager import RunManager, _read
 
 UNACCEPTED_CLEANABLE = {"FAILED", "FAILED_PRE_SUBMIT", "CANCELLED", "ABANDONED"}
@@ -492,6 +492,13 @@ class Cleanup:
         if grouped:
             report["summary"]["tasks"] = sum(t["action"] == action for t in grouped)
             report["summary"]["runs"] += sum(len(t["run_ids"]) for t in grouped if t["action"] == action)
+        # Preserve the active Run view for callers tracking parallel Workers. These
+        # are informational only. The task has already been counted once above.
+        for run in runs:
+            if run["run_id"] in protected and run["state"] not in EXECUTION_TERMINAL_STATES:
+                entries.append(dict(run_id=run["run_id"], state=run["state"], action="keep",
+                                    acceptance_status=run["acceptance_status"], finished_at=run["finished_at"],
+                                    reason="run_not_finished"))
         return report
 
 
