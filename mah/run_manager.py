@@ -695,6 +695,16 @@ class RunManager:
             grant = db.execute("SELECT * FROM grants WHERE grant_id=?", (run["grant_id"],)).fetchone()
             now = timestamp(self.ledger.clock())
             failure = self._write_failure(db, grant, now)
+            if not failure and grant["dispatch_scope_json"]:
+                # Same order as reservation: ledger writer, then review reader.
+                scope, _ = _approved_scope(db, grant)
+                joint = scope.get("delivery_scope", {}).get("joint_task", {})
+                if "imports" in joint and not joint.get("integrated"):
+                    from .import_context import resolve
+                    try:
+                        resolve(self.database, joint["imports"])
+                    except LedgerError:
+                        failure = LedgerError(10, "匯入來源無法核對，未放行 Worker。請作者重新匯入、核准並重新出卡")
             stage = "denied" if failure else "release_pending"
             record = dict(process=process, write_launch=launch | {"stage": stage})
             if failure:
