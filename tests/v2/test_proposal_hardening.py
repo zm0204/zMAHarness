@@ -152,3 +152,58 @@ class AnswerTests(flows.JointCase):
 
     def test_progress_and_identical_answer(self):
         self.answers(False)
+
+
+class CardTests(flows.JointCase):
+    def test_invalid_card_rejected_before_insertion(self):
+        create = flows.GrantLedger.create_card
+
+        def malformed(ledger, card_id, **args):
+            scope = args["delivery_scope"]
+            joint = scope["joint_task"]
+            for key, value in [("empty", {}), ("version", joint | dict(version=3)),
+                               ("role", joint | dict(controller={})), ("task", joint | dict(task_id="")),
+                               ("worker", joint | dict(worker=joint["worker"] | dict(write_scope=[]))),
+                               ("snapshot", joint | dict(worker=joint["worker"] | dict(receipt_sha256="0" * 64)))]:
+                with self.subTest(key=key):
+                    args["delivery_scope"] = scope | dict(joint_task=value)
+                    with self.assertRaises(flows.LedgerError):
+                        create(ledger, key, **args)
+                    self.assertIsNone(ledger.get_card(key))
+            args["delivery_scope"] = scope
+            return create(ledger, card_id, **args)
+
+        with patch.object(flows.GrantLedger, "create_card", malformed):
+            self.approve()
+
+    def test_incomplete_legacy_grant_cannot_launch(self):
+        self.approve()
+        grant = dict(self.ledger.get_grant(self.grant))
+        scope = json.loads(grant["dispatch_scope_json"])
+        scope["delivery_scope"]["joint_task"] = {}
+        grant["dispatch_scope_json"] = json.dumps(scope)
+        adapter = flows.CodexExecAdapter(self.manager)
+        with patch.object(self.ledger, "get_grant", return_value=grant), self.assertRaises(flows.LedgerError) as error:
+            self.manager.dispatch(adapter, grant_id=self.grant, run_id=self.worker_run(), repo_root=self.repo,
+                                  template="delegate-implement", model="gpt-5.6-luna", effort="low",
+                                  task=self.task.read_bytes(), workspace=scope["workspace_path"],
+                                  worktree_root=self.root / "worktrees")
+        self.assertEqual(error.exception.code, 10)
+        self.assert_unspent()
+
+    def test_joint_size_below_cli(self):
+        self.commit(two_txt=b"x" * proposal.MAX_PROMPT_BYTES)
+        with patch("mah.joint_service.check_prompt_size"):
+            self.propose(code=16)
+        self.no_cards()
+
+    def test_team_size_below_cli(self):
+        flows.TeamProposalTests.mixed(self)
+        self.commit(two_txt=b"x" * 230000)
+        with patch("mah.team_service.check_prompt_size"):
+            self.prepare(code=16)
+        self.no_cards()
+
+    def no_cards(self):
+        with flows.transaction(load_config(self.config).database) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM cards").fetchone()[0], 0)

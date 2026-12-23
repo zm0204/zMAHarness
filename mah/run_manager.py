@@ -505,6 +505,8 @@ class RunManager:
         if failure is not None and not team_round:
             raise failure
         delivery_scope = scope.get("delivery_scope", {})
+        if not can_implement(adapter.id, delivery_scope):
+            raise LedgerError(10, "實作授權缺少完整的共同開發範圍，請重新出卡")
         if delivery_scope.get("workspace_format") != "directory-v1":
             raise LedgerError(10, "缺少 directory-v1 實作快照授權")
         profile = WRITE_PROFILES[adapter.id]

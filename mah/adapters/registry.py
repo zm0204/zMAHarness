@@ -256,9 +256,10 @@ def can_implement(name, delivery_scope):
     if policy.allows_delegate_implement:
         return True
     scope = delivery_scope if isinstance(delivery_scope, dict) else {}
-    joint = scope.get("joint_task")
-    return (policy.implements_by_proposal and scope.get("profile") == WRITE_PROFILES.get(name)
-            and isinstance(joint, dict) and not joint.get("integrated"))
+    if not policy.implements_by_proposal or scope.get("profile") != WRITE_PROFILES.get(name):
+        return False
+    from ..proposal import valid_scope
+    return valid_scope(scope)
 
 
 def refused_model_reason(name, model):
