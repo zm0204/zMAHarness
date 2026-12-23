@@ -782,6 +782,8 @@ def _team_output(result, config_path):
 
         format_hints(result, ("next_step", "message", "show_card", "next_instruction", "error"))
         format_hints(result.get("decision_steps", {}), ("apply", "reject"))
+        for item in result.get("closeout", []):
+            format_hints(item, ("next_step",))
         for worker in result.get("workers", {}).values():
             format_hints(worker, ("message",))
         if "packet" in result:

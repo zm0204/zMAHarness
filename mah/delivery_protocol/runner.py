@@ -221,7 +221,7 @@ def _observed_job(scope, closed):
 
 
 def _invoke(argv, staged_request, output, folder, deadline, *, observe_process=None, working_directory=None,
-            observe_launcher=None, before_release=None):
+            observe_launcher=None, before_release=None, remaining=None):
     if sys.platform not in ("linux", "win32"):
         raise ProtocolError("checker runner requires Windows or Linux")
     windows = os.name == "nt"
@@ -275,7 +275,8 @@ def _invoke(argv, staged_request, output, folder, deadline, *, observe_process=N
             if observe_launcher is not None:
                 observe_launcher("released", process)
             while True:
-                if time.monotonic() >= deadline:
+                budget = remaining() if remaining else deadline - time.monotonic()
+                if budget <= 0:
                     raise ProtocolError("checker timed out")
                 if counter.overflow.is_set():
                     raise ProtocolError("checker stdout/stderr exceeds 2 MiB")
@@ -283,7 +284,7 @@ def _invoke(argv, staged_request, output, folder, deadline, *, observe_process=N
                 exit_code = process.poll()
                 if exit_code is not None:
                     break
-                time.sleep(min(0.02, max(0, deadline - time.monotonic())))
+                time.sleep(min(0.02, budget, max(0, deadline - time.monotonic())))
         finally:
             try:
                 _stop(process, job if assigned else None)

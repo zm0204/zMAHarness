@@ -275,7 +275,10 @@ def propose_team(ledger, *, controller, task_id, task, workers, integration_acce
     card = _team_card(card_id, path_identity(controller.repo), task_id, ttl_minutes, task, info, shared,
                       workers, receipt["source_manifest_sha256"], integration_acceptance_plan, ledger.limits,
                       max_task_bytes, imports=imports)
-    paths = _all_paths(card["delivery_scope"]["joint_task"])
+    from .acceptance_paths import check
+    team = card["delivery_scope"]["joint_task"]
+    paths = _all_paths(team)
+    warnings = check(team["integration_acceptance_plan"], set(paths) - set(team["shared"]), team["shared"])
     _require(receipt["write_scope"] == dict.fromkeys(info["write_scope"], "modify")
              and receipt["read_scope"] == sorted(set(paths) - set(info["write_scope"])),
              "主控只能修改負責的既有檔案，請將其餘任務檔案列為唯讀")
@@ -291,7 +294,7 @@ def propose_team(ledger, *, controller, task_id, task, workers, integration_acce
         if enabled:
             team_dev_tests.initialize(db)
         card_sha = ledger._insert_card(db, card, timestamp(ledger.clock()), override=override_suggestion_limit)
-    return dict(card_id=card_id, card_sha256=card_sha)
+    return dict(card_id=card_id, card_sha256=card_sha) | warnings
 
 
 def _parent(db, grant_id):

@@ -227,6 +227,7 @@ def _progress(manager, db, parent, *, now, transferring=False, inspecting=False,
     task = parent["team"]["task_id"]
     state = team_plan._project(db, parent, now)
     closed = inspecting and state["stop_reason"] in ("closed", "superseded")
+    closeout = state["stopped"] and not state["integration_run_id"] and (inspecting or collecting)
     runs, rows = [], []
     phase = integration = None
     for child in service._children(manager, parent, db=db):
@@ -252,6 +253,10 @@ def _progress(manager, db, parent, *, now, transferring=False, inspecting=False,
         rows.append(pin | dict(kind=joint["kind"], grant_status=child["grant_status"],
                                participant=joint.get("participant"), round=joint.get("round"),
                                gate=child["gate"], no_change=run["state_reason"] == "no_change"))
+        if closeout:
+            # A stopped team can inspect its journal even when a peer is no
+            # longer observable. Collection checks the target's exit separately.
+            continue
         if run["state"] == "RUNNING":
             status, evidence = manager._last_process(db, run, "RUNNING")
             if manager._write_launch_detail(db, run, evidence).get("stage") != "release_pending":
@@ -279,7 +284,7 @@ def _progress(manager, db, parent, *, now, transferring=False, inspecting=False,
     # Declining a delivery records a discard. Its terminal receipt must remain
     # observable even though the scheduler will never dispatch another round.
     terminal = phase in _FINISHED or phase == "acceptance_failed"
-    if stop and not collecting and not closed and not terminal and phase != "recover_apply" and not (
+    if stop and not closeout and not collecting and not closed and not terminal and phase != "recover_apply" and not (
             stop == "expired" and integration and (integration["verification_sha256"] or phase == "reject")):
         raise LedgerError(12 if stop in ("expired", "closed") else 10, team_plan.REASONS[stop])
     head = db.execute("SELECT seq, head_sha256 FROM team_discussion_heads WHERE task_id=?", (task,)).fetchone()
@@ -290,7 +295,7 @@ def _progress(manager, db, parent, *, now, transferring=False, inspecting=False,
                 verification_sha256=integration and integration["verification_sha256"])
     last = parent["packet"]
     if last:
-        check_team_progress(last, pins)
+        check_team_progress(last, pins, stopped=closeout)
         if last["discussion_seq"]:
             row = db.execute("SELECT record_sha256 FROM team_discussion_audit WHERE task_id=? AND seq=?",
                              (task, last["discussion_seq"])).fetchone()
@@ -305,8 +310,12 @@ def guard(manager, parent, action, decision=None):
         if action == "reject" and team_plan._inactive(parent) in ("closed", "superseded"):
             raise LedgerError(12, delivery_ledger.ENDED)
         parallel = team_plan.parallel_rounds(parent["team"])
-        pins, _, rows, phase, integration = _progress(
-            manager, db, parent, now=timestamp(manager.ledger.clock()), collecting=parallel and action == "collect")
+        pins, state, rows, phase, integration = _progress(
+            manager, db, parent, now=timestamp(manager.ledger.clock()),
+            collecting=action in ("collect", "accept-worker"))
+        if state["stopped"] and action in ("collect", "accept-worker"):
+            packet.require(not state["integration_run_id"], "Team integration already reserved")
+            return
         if parallel and phase == "observe" and all(r["kind"] == "round" for r in rows):
             # Per-round checks still fence the running participant and its frozen inputs.
             if action in ("post", "decide", "accept-worker", "dispatch", "collect"):
@@ -399,7 +408,9 @@ def _observe(manager, db, parent, *, transferring):
         raise LedgerError(10, "任務已結束或須查核，不能交接")
     team = parent["team"]
     review = {}
-    if integration:
+    if state["stopped"] and not state["integration_run_id"]:
+        checkpoint = {}
+    elif integration:
         checkpoint = dict(controller_changes=integration.get("controller_changes"), controller_files=None)
     else:
         checkpoint, review = _checkpoint(manager, parent)
@@ -417,9 +428,13 @@ def _observe(manager, db, parent, *, transferring):
     discussion = _discussion(board)
     guidance = {}
     if not transferring:
-        current = service._guidance(manager, parent, parent["head"].controller_id, state, rows, board,
-                                    db=db, now=now, checkpoint=checkpoint, review=review)
-        fields = ("next", "next_step", "stage", "decision_steps", "unchanged_controller_files")
+        controller = parent["head"].controller_id if parent["head"] else parent["origin"]
+        if state["stopped"] and not state["integration_run_id"]:
+            current = service._stopped(manager, db, parent, controller, state, rows)
+        else:
+            current = service._guidance(manager, parent, controller, state, rows, board,
+                                        db=db, now=now, checkpoint=checkpoint, review=review)
+        fields = ("next", "next_step", "stage", "decision_steps", "unchanged_controller_files", "closeout")
         guidance = {k: current[k] for k in fields if k in current}
         if current["stage"] == "stopped":
             guidance["stop_reason"] = state["stop_reason"]
@@ -469,8 +484,14 @@ def takeover(manager, task_id, controller_id, *, lease=None):
     with (_checked(), journal._writer(manager, task_id), service._board_writer(manager, task_id),
           transaction(manager.database) as db):
         parent = service._find(manager, task_id, controller_id, lease=lease, read=True, db=db)
-        packet.require(parent and parent["head"], "No controller transfer recorded")
+        packet.require(parent and parent["grant_id"], "No approved team recorded")
+        head = parent["head"]
+        if not head:
+            service._check_controller(db, task_id, controller_id, parent)
+            state = team_plan._project(db, parent, timestamp(manager.ledger.clock()))
+            packet.require(state["stopped"] and not state["integration_run_id"], "No controller transfer recorded")
+            head = ControllerLease(task_id, controller_id, 0, None)
         _, view = _observe(manager, db, parent, transferring=False)
         from .import_context import display
         view.update(display(manager.database, parent["team"], full=True))
-        return journal._result(parent["head"]) | view | dict(packet=parent["packet"])
+        return journal._result(head) | view | dict(packet=parent["packet"])

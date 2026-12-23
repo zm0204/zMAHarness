@@ -1,5 +1,7 @@
 """Independent dispatch commands against a shared synthetic team and real local journal."""
-from datetime import datetime
+from contextlib import closing
+from datetime import datetime, timedelta
+import shlex
 import json
 import os
 import subprocess
@@ -12,7 +14,9 @@ import test_joint_service
 
 from mah import cleanup, collaboration, joint_handoff, joint_service, team_handoff, team_plan
 from mah.config import load_config
-from mah.ledger import LedgerError, digest
+from mah.db import connect_read_only
+from mah.delivery_protocol import runner
+from mah.ledger import LedgerError, digest, execution_busy
 from mah.run_manager import RunManager
 from test_team_messages import MESSAGE, ONE, POSITION, REQUIREMENT, RULING, TECHNICAL, TWO
 from test_team_service import TeamCase
@@ -26,6 +30,19 @@ from mah.run_manager import RunManager
 collaboration._OFFLINE_JOINT_WORKER = sys.argv[1] + collaboration._OFFLINE_JOINT_WORKER
 if sys.argv[2] == 'interrupt':
     RunManager.record_exit = lambda *args, **kwargs: os._exit(77)
+if sys.argv[2] == 'race':
+    from mah.team_handoff import DispatchLock
+    from pathlib import Path
+    from time import monotonic, sleep
+    resume = DispatchLock.resume
+    def held(lock):
+        trigger = Path(sys.argv[4]).parent / 'resume'
+        trigger.with_suffix('.waiting').touch()
+        deadline = monotonic() + 45
+        while not trigger.exists() and monotonic() < deadline:
+            sleep(0.02)
+        resume(lock)
+    DispatchLock.resume = held
 sys.exit(cli.main(sys.argv[3:]))
 """
 
@@ -193,6 +210,134 @@ class ParallelTests(TeamCase):
         self.dispatch(2, TWO, {}, code=10)
         self.call("integrate", code=10)
         self.assertEqual([w["used"] for w in self.call("status")["workers"].values()], [1, 1])
+
+    def stopped_pair(self, *, transfer=True, mode="success"):
+        self.start()
+        a, b = self.background(ONE, mode="fail"), self.background(TWO, mode=mode)
+        self.started(a, b)
+        if transfer:
+            move = self.call("handoff", "--to", "next", "--operation-id", "move")
+            self.common = ["--task-id", "sample", "--controller-id", "next", "--lease", move["lease"]]
+        self.finish(a, 10 if transfer else 30)
+        if mode != "race":
+            self.finish(b, 77 if mode == "interrupt" else 10)
+        return b
+
+    def archive(self, reason):
+        status = self.call("status")
+        self.assertEqual(status["stop_reason"], reason)
+        rid = status["closeout"][0]["run_id"]
+        self.assertIn(rid, status["next_step"])
+        self.assertEqual(self.call("takeover")["next_step"], status["next_step"])
+        args = shlex.split(status["next_step"])[1:]
+        with (patch("mah.team_service._process_posts", side_effect=AssertionError),
+              patch("mah.team_service._check_worker", side_effect=AssertionError),
+              patch("mah.team_service.team_dev_tests.run", side_effect=AssertionError),
+              patch.object(joint_service, "_verify", side_effect=AssertionError),
+              patch.object(collaboration, "_spawn_offline_writer", side_effect=AssertionError)):
+            saved = self.cli(*args)
+            self.assertEqual(saved["notice"], "已封存，團隊已停下，這份成果不會被整合")
+            self.assertEqual((saved["state"], saved["gate"]), ("DELIVERED", "ready"))
+            after = self.call("status")
+            self.assertEqual(after["stop_reason"], reason)
+            self.assertNotIn("closeout", after)
+            self.assertNotIn("accept-worker", self.call("takeover")["next_step"])
+            self.assertEqual(self.cli(*args), saved)
+        self.assertFalse(after["can_integrate"])
+        self.assertFalse(any(w["can_dispatch"] for w in after["workers"].values()))
+        with closing(connect_read_only(self.manager.database)) as db:
+            self.assertFalse(execution_busy(db))
+            self.assertEqual(db.execute("SELECT count(*) FROM deliveries WHERE run_id=?", (rid,)).fetchone()[0], 1)
+            self.assertEqual([r[0] for r in db.execute("SELECT kind FROM delivery_events WHERE delivery_id=? ORDER BY seq",
+                                                      (rid,))], ["sealed", "check_started", "check_finished"])
+        return rid
+
+    def test_stopped_handoff_archives_and_releases_execution_slot(self):
+        self.stopped_pair()
+        self.archive("failed")
+        self.dispatch(2, TWO, {}, code=10)
+        self.call("integrate", code=10)
+        self.common = ["--task-id", "other", "--controller-id", "lead"]
+        self.start()
+        self.assertEqual(self.dispatch(1, ONE, {"one.txt": "other"})["gate"], "ready")
+
+    def test_stopped_original_controller_can_archive_after_exit_interruption(self):
+        self.stopped_pair(transfer=False, mode="interrupt")
+        self.archive("failed")
+
+    def test_incomplete_exit_stays_pending(self):
+        self.stopped_pair()
+        status = self.call("status")
+        rid = status["closeout"][0]["run_id"]
+        marker = self.manager.root / rid / "process.receipt.json"
+        raw = marker.read_bytes()
+        marker.unlink()
+        self.assertIn("保留待查", self.cli(*shlex.split(status["next_step"])[1:], code=30)["error"])
+        self.assertEqual(self.ledger.get_run(rid)["state"], "COLLECTING")
+        self.assertEqual(self.manager.status(rid)["dispatch_consumed"], 1)
+        marker.write_bytes(raw)
+        self.archive("failed")
+
+    def test_old_dispatch_resumes_during_archive(self):
+        b = self.stopped_pair(mode="race")
+        b[1].touch()
+        self.wait_for((self.root / "resume.waiting").exists, b[0])
+        from mah.delivery_service import DeliveryService
+        collect = DeliveryService.collect
+
+        def concurrent(*args, **kwargs):
+            (self.root / "resume").touch()
+            return collect(*args, **kwargs)
+
+        with patch.object(DeliveryService, "collect", concurrent):
+            self.archive("failed")
+        self.assertIn("租約", self.finish(b, 10)["error"])
+
+    def test_closed_expired_and_superseded_accept_status_command(self):
+        for cause in ("closed", "expired", "superseded"):
+            with self.subTest(cause=cause):
+                self.common = ["--task-id", cause, "--controller-id", "lead"]
+                self.start()
+                b = self.background(TWO)
+                self.started(b)
+                move = self.call("handoff", "--to", "next", "--operation-id", "move")
+                self.common = ["--task-id", cause, "--controller-id", "next", "--lease", move["lease"]]
+                self.finish(b, 10)
+                b[1].unlink()
+                b[1].with_suffix(".started").unlink()
+                grant = self.call("status")["grant_id"]
+                if cause == "closed":
+                    self.ledger.close(grant)
+                elif cause == "superseded":
+                    old = self.common
+                    self.common = ["--task-id", "replace", "--controller-id", "lead"]
+                    self.start()
+                    self.common = old
+                now = self.ledger.clock() + (timedelta(days=1) if cause == "expired" else timedelta())
+                with (patch("mah.cleanup.utc_now", return_value=now),
+                      patch("mah.cli.GrantLedger", return_value=self.ledger),
+                      patch.object(self.ledger, "clock", return_value=now)):
+                    self.archive(cause)
+
+    def test_blocked_gate_refunds_prepared_peer_in_same_transaction(self):
+        self.start()
+        with patch.object(RunManager, "claim_launch", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.dispatch(1, TWO, {})
+        rid = self.call("status")["runs"][0]["run_id"]
+        self.assertEqual(self.ledger.get_run(rid)["state"], "PREPARED")
+        gate = runner.run_gate
+
+        def block(*args, **kw):
+            return gate(*args, **kw) | dict(verdict="BLOCKED", category="checker_error", reason="interrupted")
+
+        with patch.object(runner, "run_gate", block), patch.object(RunManager, "scan", side_effect=AssertionError):
+            self.dispatch(1, ONE, {"one.txt": "first"}, code=30)
+            run = self.ledger.get_run(rid)
+            self.assertEqual((run["state"], run["dispatch_consumed"]), ("CANCELLED", 0))
+            self.assertEqual(self.ledger.get_grant(run["grant_id"])["used_dispatches"], 0)
+            with closing(connect_read_only(self.manager.database)) as db:
+                self.assertFalse(execution_busy(db))
+            self.assertEqual(self.call("status")["stop_reason"], "failed")
 
     def deny_release(self, reason):
         self.start()

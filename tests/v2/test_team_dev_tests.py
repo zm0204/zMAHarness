@@ -107,8 +107,12 @@ class DevelopmentTests(DevelopmentCase):
 
     def test_readonly_test_may_also_be_in_acceptance(self):
         self.workers[0]["write_scope"] = ["one.txt"]
+        plan = [dict(test_id="accept-index", argv=[sys.executable, "-I", "-B", TEST["path"]])]
         self.workers[1]["write_scope"].append(TEST["path"])
-        self.start([dict(test_id="accept-index", argv=[sys.executable, "-I", "-B", TEST["path"]])])
+        self.assertIn("共用唯讀", self.prepare(plan, code=2)["error"])
+        self.workers[1]["write_scope"].remove(TEST["path"])
+        self.shared = [TEST["path"]]
+        self.start(plan)
         self.assertNotIn("測試檔由這位 Worker 修改", self.prepared["card_text"])
         result = self.round(1, ONE, {"one.txt": "first"})
         self.assertEqual(result["dev_tests"], [TEST | dict(status="passed", reason=None)])
@@ -336,8 +340,8 @@ class DevelopmentTests(DevelopmentCase):
         received = self.receive(run)
         self.assertEqual(received, self.receive(run))
         attempts = self.query("SELECT * FROM team_dev_containers ORDER BY rowid")
-        self.assertEqual(self.removals, [a["container_name"] for a in attempts[1:-1]])
-        self.assertEqual(len(self.removals), 3)
+        self.assertEqual(self.removals, [a["container_name"] for a in attempts[1:3]])
+        self.assertEqual(len(self.removals), 2)
         self.assertTrue(all(a["removed_at"] for a in attempts))
         self.assertEqual(len(self.engines), 5)
         rows = self.query("SELECT * FROM team_dev_results")
@@ -424,7 +428,8 @@ class DevelopmentTests(DevelopmentCase):
         self.assertIn(run, self.call("takeover")["next_step"])
         self.hook = None
         self.receive(run)
-        self.assertEqual(len(self.removals), 1)
+        self.assertEqual(self.removals, [])
+        self.assertTrue(all(r["removed_at"] for r in self.query("SELECT * FROM team_dev_containers")))
         row, = self.query("SELECT * FROM team_dev_results")
         self.assertEqual((row["controller_id"], row["epoch"]), ("second", 1))
         second = self.round(2, ONE, {})

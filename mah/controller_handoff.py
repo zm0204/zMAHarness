@@ -121,7 +121,7 @@ def _balance_progress(old, new):
             and (left is None or new["remaining_micros"] is not None and new["remaining_micros"] <= left))
 
 
-def check_team_progress(previous, packet):
+def check_team_progress(previous, packet, *, stopped=False):
     """A later team snapshot may add rounds but never erase a debit or rebind its card."""
     require(previous["card_sha256"] == packet["card_sha256"] and previous["grant_sha256"] == packet["grant_sha256"]
             and previous["discussion_seq"] <= packet["discussion_seq"]
@@ -133,7 +133,8 @@ def check_team_progress(previous, packet):
         require(old["run_id"] == new["run_id"] and old["card_sha256"] == new["card_sha256"]
                 and (old["receipt_sha256"] is None or old["receipt_sha256"] == new["receipt_sha256"])
                 and (before == after or (before not in _TERMINAL and
-                     (after == "FAILED" or after in _PHASES and _PHASES.index(before) < _PHASES.index(after)))),
+                     (after == "FAILED" or (stopped and before == "RUNNING" and after in ("TIMED_OUT", "SUBMISSION_UNKNOWN"))
+                      or after in _PHASES and _PHASES.index(before) < _PHASES.index(after)))),
                 "Team Run rebound or regressed")
     if previous["report_sha256"] and previous["verification_sha256"] == packet["verification_sha256"]:
         require(previous["report_sha256"] == packet["report_sha256"], "Pending team report changed")

@@ -675,6 +675,8 @@ class DeliveryLedger:
                     self.ledger._transition(db, run, 'FAILED', reason=reason, evidence=evidence)
                 elif run['state'] == 'COLLECTING':
                     self.ledger._transition(db, run, 'DELIVERED', reason='delivery_gate_complete', evidence=evidence)
+                if not bad and payload['result']['verdict'] != 'READY':
+                    self.ledger._cancel_inactive_teams(db, now, failed_grant=run['grant_id'])
             elif kind == 'verified' and not view['verified']:
                 self.ledger._transition(db, run, 'SUCCEEDED', reason='delivery_verified', evidence=evidence)
             elif kind in {'invalidated', 'discarded'} and run['state'] in {'COLLECTING', 'DELIVERED'}:

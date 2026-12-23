@@ -314,7 +314,7 @@ class _Docker:
             matches = self.call(["ps", "--all", "--filter", "name=" + name, "--quiet"])
             _require(matches == b"", "cleanup_unconfirmed")
 
-    def execute(self, image, inputs, test, report, before_create):
+    def execute(self, image, inputs, test, report, before_create, permit=None):
         self.require_linux()
         work = self.root / "work"
         name = "mah-test-" + uuid4().hex
@@ -333,6 +333,7 @@ class _Docker:
             container = identity
             inspected = self.call(["inspect", "--type=container", container])
             _inspect(inspected, container, image, work)
+            _require(permit is None or permit(), "start_denied")
             self.call(["start", container])
             challenge = uuid4().hex
             live = self.call(["exec", container, _PYTHON, "-I", "-S", "-B", "-c", _PROBE, challenge])
@@ -349,6 +350,7 @@ class _Docker:
             args = ["exec", "--workdir=/work", container, _PYTHON, "-I", "-S", "-B",
                     "-c", _TEST, "/work/" + test.path]
             report["evidence"]["test_argv_sha256"] = _digest(args)
+            _require(permit is None or permit(), "test_denied")
             report["status"] = "unknown"
             with capture_output(report, staging=self.root) as output:
                 code = self.call(args, output=output)
@@ -396,8 +398,8 @@ class IsolatedRunner:
     def probe(self, *, expected_hashes=None, before_create=None):
         return self._attempt(None, expected_hashes, before_create)
 
-    def run(self, test_id, *, expected_hashes=None, before_create=None):
-        return self._attempt(test_id, expected_hashes, before_create, requested=True)
+    def run(self, test_id, *, expected_hashes=None, before_create=None, permit=None):
+        return self._attempt(test_id, expected_hashes, before_create, requested=True, permit=permit)
 
     def cleanup(self, name):
         """Retry just the recorded removal, even if the snapshot no longer exists."""
@@ -413,7 +415,7 @@ class IsolatedRunner:
         except (OSError, ValueError, RuntimeError):
             return dict(cleanup="unconfirmed", reason="cleanup_unconfirmed")
 
-    def _attempt(self, test_id, expected_hashes, before_create, requested=False):
+    def _attempt(self, test_id, expected_hashes, before_create, requested=False, permit=None):
         report = dict(purpose="development", mode=RESTRICTED, status="not_run", reason=None, scope_safe=False,
                       acceptance="not_run", acceptance_plan_sha256=self._frozen,
                       platform=None, uncovered_platforms=["linux", "windows"],
@@ -465,7 +467,7 @@ class IsolatedRunner:
             staging_parent = _staging_parent(self._snapshot, self._staging_root)
             with staging(staging_parent) as root:
                 inputs = _stage(self._snapshot, receipt, base, paths, root / "work", expected_hashes)
-                _Docker(root, self._untrusted).execute(self._image, inputs, test, report, before_create)
+                _Docker(root, self._untrusted).execute(self._image, inputs, test, report, before_create, permit)
                 _require(report["cleanup"] == "removed", "cleanup_unconfirmed")
             report["mode"] = ISOLATED
         except _Blocked as exc:

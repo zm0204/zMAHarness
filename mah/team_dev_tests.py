@@ -77,7 +77,7 @@ def validate(worker, paths, plan):
             for arg in entry["argv"]:
                 path = posixpath.normpath(posixpath.join(entry["cwd_relative"], arg.replace("\\", "/")))
                 if path.endswith(".py") and path in worker["write_scope"]:
-                    raise LedgerError(2, "獨立驗收測試檔不能由這位 Worker 修改，請移至唯讀範圍")
+                    raise LedgerError(2, "獨立驗收測試檔不能由這位 Worker 修改，請把測試放進共用唯讀檔案，由唯讀的測試檔去呼叫開發中的程式")
 
 
 def _verdict(result, *, legacy_report=False):
@@ -130,6 +130,8 @@ def progress(db, team, state):
         pin = worker["latest"]
         tests = results(db, spec, pin)
         worker["dev_tests"] = tests
+        if state["stopped"]:
+            continue
         if any(t["status"] != "passed" for t in tests):
             worker["dev_test_reminder"] = "自測未全數通過，請主控檢查並決定是否另開一輪。自測不算驗收。"
         if pin and len(tests) < len(spec["dev_tests"]):
@@ -147,6 +149,10 @@ def _clean_reason(reason):
     return " ".join(safe.split())[:512] or "隔離環境不可用"
 
 
+class _PeerFailed(LedgerError):
+    """The current controller can record outcomes, but cannot start another test."""
+
+
 class _Session:
     """Serialize retries for one Run. Only short ledger transactions fence transfers."""
 
@@ -159,7 +165,7 @@ class _Session:
         self.epoch = head.handoff_epoch if head else 0
 
     @contextmanager
-    def checked(self):
+    def checked(self, *, launching=False):
         from . import team_plan, team_service
 
         with transaction(self.manager.database) as db:
@@ -180,10 +186,32 @@ class _Session:
                     or run["grant_id"] != grant["grant_id"] or run["task_sha256"] != card["task_sha256"]
                     or run["receipt_sha256"] != self.pin["receipt_sha256"] or team_plan._failed(db, run)):
                 raise LedgerError(10, "自測輪次、授權或封存已變更，請核對帳本")
+            if launching and team_plan._project(db, parent, now)["stopped"]:
+                raise _PeerFailed(10, "同伴輪次失敗或狀態不明，團隊已停下，沒有執行自測")
             yield db, now
 
+    def permit(self, name=None, *, test_id=None, image=None):
+        # Keep the original refusal outside the runner's sanitized report.
+        try:
+            if name is not None:
+                self.record(test_id, image, name)
+            else:
+                with self.checked(launching=True):
+                    pass
+        except LedgerError as exc:
+            self.refusal = exc
+            return False
+        return True
+
+    def removed(self, name):
+        # Cleanup is independent of result publication and survives a transfer.
+        with transaction(self.manager.database) as db:
+            db.execute("""UPDATE team_dev_containers SET removed_at=?
+                          WHERE container_name=? AND run_id=? AND receipt_sha256=? AND removed_at IS NULL""",
+                       (timestamp(self.manager.ledger.clock()), name, self.run_id, self.pin["receipt_sha256"]))
+
     def record(self, test_id, image, name):
-        with self.checked() as (db, now):
+        with self.checked(launching=True) as (db, now):
             db.execute("""INSERT INTO team_dev_containers VALUES (?,?,?,?,?,?,?,?,?,NULL)""",
                        (name, self.run_id, test_id, self.pin["receipt_sha256"], self.receipt["candidate_manifest_sha256"],
                         image, self.controller, self.epoch, now))
@@ -191,9 +219,6 @@ class _Session:
     def finish(self, test_id, image, result):
         name = result.get("container_name")
         with self.checked() as (db, now):
-            if name and result.get("cleanup") == "removed":
-                db.execute("UPDATE team_dev_containers SET removed_at=? WHERE container_name=? AND run_id=?",
-                           (now, name, self.run_id))
             fields = (self.run_id, test_id, self.pin["receipt_sha256"], self.receipt["candidate_manifest_sha256"],
                       image, name, self.controller, self.epoch, now, dump(result))
             db.execute("INSERT INTO team_dev_results VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -219,13 +244,18 @@ class _Session:
             if removed["cleanup"] != "removed":
                 cleanup_pending = True
                 continue
-            with self.checked() as (db, now):
-                db.execute("UPDATE team_dev_containers SET removed_at=? WHERE container_name=?", (now, name))
+            self.removed(name)
         for index, test in enumerate(tests, 1):
             if test.test_id in done:
                 continue
             print(f"隔離自測 {index}/{len(tests)}　{test.test_id}，每項最多 60 秒，含環境核驗可能超過 5 分鐘。",
                   file=sys.stderr, flush=True)
+            try:
+                with self.checked(launching=True):
+                    pass
+            except _PeerFailed as exc:
+                self.finish(test.test_id, None, dict(status="not_run", reason=str(exc), evidence=None))
+                continue
             try:
                 if cleanup_pending:
                     raise LedgerError(30, "上次自測容器尚未確認移除，請修好隔離環境後接續原收件清理")
@@ -235,9 +265,18 @@ class _Session:
                 continue
             hashes = {p: self.receipt["files"]["candidate/" + p]["sha256"] for p in [*inputs, test.path]}
             runner = isolated_runner.IsolatedRunner(snapshot, image_id=image, **policy)
-            result = runner.run(test.test_id, expected_hashes=hashes,
-                                before_create=lambda name: self.record(test.test_id, image, name))
-            if result["reason"] == "name_not_recorded":
+            self.refusal = None
+            result = runner.run(test.test_id, expected_hashes=hashes, permit=self.permit,
+                                before_create=lambda name: self.permit(name, test_id=test.test_id, image=image))
+            if result.get("cleanup") == "removed":
+                self.removed(result["container_name"])
+            if self.refusal:
+                if not isinstance(self.refusal, _PeerFailed):
+                    raise self.refusal
+                if result["reason"] == "name_not_recorded":
+                    result["container_name"] = None
+                result.update(status="not_run", reason=str(self.refusal))
+            elif result["reason"] == "name_not_recorded":
                 # The runner deliberately conceals callback exceptions. Recheck the lease first.
                 with self.checked():
                     raise LedgerError(30, "未記下自測容器名稱，請接續原收件")

@@ -72,7 +72,8 @@ class TeamCase(unittest.TestCase):
     def prepare(self, plan=None, code=0):
         plan = plan or [dict(test_id="smoke", argv=[sys.executable, "-I", "-B", "-c", "pass"])]
         return self.call("prepare", "--repo", self.repo, "--task-file", self.task, "--controller-file", "main.txt",
-                         "--workers-file", self.json_file(self.workers), "--plan-file", self.json_file(plan), code=code)
+                         "--workers-file", self.json_file(self.workers), "--plan-file", self.json_file(plan),
+                         *(arg for name in getattr(self, "shared", ()) for arg in ("--shared-file", name)), code=code)
 
     def start(self, plan=None):
         self.prepared = self.prepare(plan)

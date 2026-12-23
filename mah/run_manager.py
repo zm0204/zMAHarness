@@ -19,7 +19,7 @@ from .db import connect, transaction
 from .executable_path import refuse_inside_roots
 from .ledger import (READ_ONLY_TEMPLATES, BUSY_QUERY, RUN_ID, SHA256, SNAPSHOT_HEAD_FIELD, TARGET_ID, TEMPLATE_TIMEOUTS,
                      EXECUTION_TERMINAL_STATES as TERMINAL_STATES,
-                     LedgerError, _team_kind, dump, event, execution_busy, grant_failure, path_identity,
+                     LedgerError, _approved_scope, _team_kind, dump, event, execution_busy, grant_failure, path_identity,
                      require_dispatch_scope, timestamp, valid_id)
 from .process_identity import probe_process
 
@@ -332,6 +332,12 @@ class RunManager:
                     and (grant["approval_evidence"] or "").startswith("derived:")):
                 now = timestamp(self.ledger.clock())
                 failure = self._cancel_stopped_team(db, run, grant, now)
+            elif run["template"] == "delegate-implement" and run["state"] == "PREPARED" and grant:
+                now = timestamp(self.ledger.clock())
+                failure = self._write_failure(db, grant, now, claim=run)
+                if failure:
+                    self._change(db, run, "CANCELLED", reason="grant_inactive_before_launch",
+                                 evidence={"refusal": str(failure)})
             if failure is None:
                 yield db, run, grant, now
                 return
@@ -386,7 +392,7 @@ class RunManager:
             owner = self._process(getpid())
             # Publication and process observation can cross the approval deadline.
             at = timestamp(self.ledger.clock())
-            failure = self._write_failure(db, grant, at) if delegate else None
+            failure = self._write_failure(db, grant, at, claim=run) if delegate else None
             if not failure:
                 self._change(db, run, "LAUNCHING", evidence={"process": owner}, at=at)
                 return scope
@@ -605,7 +611,7 @@ class RunManager:
             return process
 
     @staticmethod
-    def _write_failure(db, grant, now):
+    def _write_failure(db, grant, now, *, claim=None):
         # A reservation already spent the debit. Do not demand a second one.
         derived = (grant["approval_evidence"] or "").startswith("derived:")
         if derived != bool(_team_kind(json.loads(grant["dispatch_scope_json"] or "{}"))):
@@ -616,10 +622,21 @@ class RunManager:
         if grant["status"] != "ACTIVE" or grant["superseded_by"] or grant["expires_at"] <= now:
             return LedgerError(12, "寫入授權已關閉、被取代或到期，未放行 Worker")
 
+        # Legacy verifier fixtures claim a private fake workspace with no
+        # delivery scope or approved timeout. They never authorize a writer.
+        if (claim is not None and claim["adapter"] == "fake" and claim["workspace_kind"] == "worktree"
+                and grant["dispatch_scope_json"] is None):
+            return None
+        from .team_plan import enough_time, REASONS
+        scope, _ = _approved_scope(db, grant)
+        if not enough_time(grant["expires_at"], now, scope["timeout_seconds"]):
+            return LedgerError(12, REASONS["insufficient_time"])
+
     def team_write_expiry(self, run_id):
+        """All writers use the approval deadline, including non-derived grants."""
         with closing(connect(self.database)) as db:
             row = db.execute("""SELECT expires_at FROM grants JOIN runs USING(grant_id)
-                                WHERE run_id=? AND approval_evidence GLOB 'derived:*'""", (run_id,)).fetchone()
+                                WHERE run_id=?""", (run_id,)).fetchone()
         return datetime.fromisoformat(row[0]) if row else None
 
     def write_remaining(self, deadline, clock, expiry):
@@ -627,6 +644,25 @@ class RunManager:
         if expiry is not None:
             remaining = min(remaining, (expiry - self.ledger.clock()).total_seconds())
         return remaining
+
+    def refund_denied_write(self, db, run):
+        """A contained launcher waiting for stdin cannot spawn children before release."""
+        if run["template"] != "delegate-implement" or run["state"] not in ("RUNNING", "SUBMISSION_UNKNOWN"):
+            return False
+        detail = self._last_event_detail(db, run, "RUNNING")
+        if detail.get("write_launch", {}).get("stage") != "denied":
+            return False
+        evidence = self.write_launch_end_evidence(db, run)
+        rid = run["run_id"]
+        folder = self._directory(rid)
+        if (evidence["process"]["pid"] != run["pid"] or not detail.get("refusal")
+                or any(lexists(folder / name) for name in ("DONE", "result.json", "capture.json",
+                                                         "process.receipt.json", "delivery/" + rid,
+                                                         ".pending/delivery-" + rid + "/SEALED"))
+                or db.execute("SELECT 1 FROM deliveries WHERE run_id=?", (rid,)).fetchone()):
+            raise LedgerError(21, "拒絕放行與執行證據不符，請保留 Run 待查")
+        self._change(db, run, "CANCELLED", reason="write_release_denied", evidence=detail | {"tree_empty": True})
+        return True
 
     @contextmanager
     def write_guard(self, run_id):
@@ -636,12 +672,13 @@ class RunManager:
         except WriteReleaseDenied:
             with transaction(self.database) as db:
                 run = self._run(db, run_id)
-                detail = self._last_event_detail(db, run, "RUNNING")
-                if (run["state"] != "RUNNING" or detail.get("write_launch", {}).get("stage") != "denied"
-                        or self._last_process(db, run, "RUNNING")[0] != "gone"):
-                    raise LedgerError(21, "無法確認未放行的啟動器已結束，請保留 Run 檢查")
-                self._change(db, run, "CANCELLED", reason="write_release_denied",
-                             evidence=detail | {"tree_empty": True})
+                if run["state"] == "CANCELLED" and run["state_reason"] == "write_release_denied":
+                    raise
+                try:
+                    if not self.refund_denied_write(db, run):
+                        raise LedgerError(21, "缺少拒絕放行紀錄")
+                except LedgerError as exc:
+                    raise LedgerError(21, "無法確認未放行的啟動器已結束，請保留 Run 檢查") from exc
             raise
 
     def mark_write_releasing(self, run_id, process):
@@ -874,7 +911,7 @@ class RunManager:
             launch_evidence = self.write_launch_end_evidence(db, run)
         except LedgerError:
             return None
-        if "process" not in launch_evidence or "write_launch" not in launch_evidence:
+        if launch_evidence.get("write_launch", {}).get("stage") != "release_pending":
             return None
         if self._task_evidence(run) != "verified":
             return None
@@ -1003,6 +1040,12 @@ class RunManager:
                     return self._run(db, run["run_id"])
                 return run
             if state in ("LAUNCHING", "RUNNING", "TIMED_OUT", "SUBMISSION_UNKNOWN"):
+                if for_scan:
+                    try:
+                        if self.refund_denied_write(db, run):
+                            return self._run(db, run["run_id"])
+                    except LedgerError:
+                        return run  # Keep the denial and conflicting or incomplete evidence for inspection.
                 owner_status, _ = self._last_process(db, run, "LAUNCHING")
                 worker_status, worker = (self._last_process(db, run, "RUNNING")
                                          if state != "LAUNCHING" else ("missing", None))
