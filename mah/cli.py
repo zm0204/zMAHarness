@@ -83,7 +83,7 @@ def _team_commands(groups):
     for cmd in (integrate, handoff):
         cmd.add_argument("--confirm-controller-sha256", help="檢閱主控檔案差異後，提供 takeover 的確認雜湊")
     action("accept", "按原計畫獨立驗收整合候選，過期後重驗同一份候選")
-    report = action("report", "顯示完整團隊報告、每輪模型回報、雜湊與修補檔路徑")
+    report = action("report", "顯示團隊報告、增刪行數、每輪模型回報與自述、雜湊及修補檔路徑")
     report.add_argument("--self-tests-file", type=Path,
                         help="選填開發自測 JSON，按 controller、worker-1、worker-2 列出 [{test_id, status}]")
     for name, label in (("apply", "作者明確「採納並套用」後寫回"), ("reject", "記錄作者拒絕，不寫回")):

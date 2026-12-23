@@ -231,7 +231,7 @@ def _team_participants(subject, summary):
              and re.fullmatch("[0-9a-f]{40}(?:[0-9a-f]{24})?", subject["source_head"]),
              "無效的團隊任務或共同基準")
     _fields(subject["workers"], *_WORKERS)
-    _fields(summary, "controller", "workers", "discussion")
+    _fields(summary, "controller", "workers", "discussion", optional=("line_counts",))
     _fields(summary["workers"], *_WORKERS)
     runs = {subject["controller_run_id"]}
     assigned = set()
@@ -250,7 +250,12 @@ def _team_participants(subject, summary):
             _require(_text(part["adapter"]) and type(rounds) is list and 1 <= len(rounds) <= 3, "無效的輪次紀錄")
             latest = None
             for number, row in enumerate(rounds, start=1):
-                _fields(row, "run_id", "round", "changed", *_METRICS, optional=("dev_tests", "worker_report", "model_info"))
+                _fields(row, "run_id", "round", "changed", *_METRICS, optional=("dev_tests", "worker_report", "model_info", "statement"))
+                if "statement" in row:
+                    statement = row["statement"]
+                    _fields(statement, "risk", "questions")
+                    _require((statement["risk"] == "" or _text(statement["risk"]))
+                             and _strings(statement["questions"]), "Worker 自述無效")
                 if "model_info" in row:
                     _check_model(row["model_info"])
                 if "worker_report" in row:
@@ -286,6 +291,15 @@ def _team_participants(subject, summary):
         for test in part["self_tests"]:
             _fields(test, "test_id", "status")
             _require(_text(test["test_id"]) and test["status"] in tuple(_RESULTS), "無效的開發自測")
+
+    if "line_counts" in summary:
+        counts = summary["line_counts"]
+        paths = set(subject["controller_changes"])
+        for selected in subject["workers"].values():
+            paths.update(selected["changes"])
+        _require(type(counts) is dict and counts.keys() == paths and all(
+            type(pair) is list and len(pair) == 2 and all(type(n) is int and n >= 0 for n in pair)
+            for pair in counts.values()), "團隊增刪行數無效")
 
 
 def _discussion_blockers(discussion):
@@ -566,6 +580,9 @@ def _render_team(r):
         lines.extend(["", f"【{label}】", "負責檔案　" + "、".join(part["write_scope"])])
         for path, diff in sorted(changes.items()):
             edits = ["修改內容"] if diff["before_sha256"] != diff["after_sha256"] else []
+            if "line_counts" in summary:
+                added, deleted = summary["line_counts"][path]
+                edits = [f"+{added} / -{deleted} 行"]
             if diff["before_mode"] != diff["after_mode"]:
                 edits.append(f"檔案模式 {diff['before_mode']} → {diff['after_mode']}")
             lines.append(f"  • {path}　" + "、".join(edits))
@@ -578,6 +595,12 @@ def _render_team(r):
                 lines.append("    " + row["model_info"]["message"])
             if "worker_report" in row:
                 lines.append("    " + _render_report(row["worker_report"]))
+            if "statement" in row:
+                statement = row["statement"]
+                lines.append("    Worker 自述（不算驗收）")
+                if statement["risk"]:
+                    lines.append("    風險：" + statement["risk"])
+                lines.extend("    未解問題：" + q for q in statement["questions"])
             if row.get("dev_tests"):
                 lines.append("    mah 在隔離容器執行（不算驗收）")
                 for test in row["dev_tests"]:

@@ -293,3 +293,5 @@ python -B -m mah team status --task-id sample --controller-id lead
 | `gate_blocked` | 閘門阻擋，查整合 Run 的原因並告知作者，不寫回 |
 
 團隊收件後，自測全過就先檢閱程式，仍可手動再派。未全過先查 `team status` 的結果與 `message`，由主控決定是否再派或整合。
+
+團隊報告按分工列出整合後各檔案的增刪行數。逐輪列出的風險和未解問題是 Worker 自述，已遮蔽並限制長度，不算驗收。
