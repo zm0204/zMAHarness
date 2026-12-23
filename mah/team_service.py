@@ -17,7 +17,7 @@ from uuid import uuid4
 from . import candidate_review, collaboration, delegate_workspace as dw, delivery_artifact, delivery_ledger
 from . import import_context, joint_report, joint_service, run_manager, safe_apply, shared_discussion, team_delivery
 from . import isolated_staging, task_archive, team_dev_tests, team_discussion, team_handoff, team_plan, team_posts, team_stage
-from . import import_echo, worker_result
+from . import import_echo, proposal, retention_files, worker_result
 from .adapters.registry import PROPOSAL_PROFILE, WRITE_PROFILES
 from .db import connect_read_only, transaction
 from .delegate_card import delegate_card_view
@@ -749,6 +749,45 @@ def _collect(manager, run_id, *, closeout=False):
     return result
 
 
+def _round_size_check(manager, team, spec, state, number, discussion):
+    if spec["profile"] != PROPOSAL_PROFILE:
+        return None
+    with _snapshot(manager.database) as db:
+        tests = team_dev_tests.results(db, spec, state["latest"], complete=True, output=True)
+    task = team_plan._round_task(team, spec, number, state["inputs"], discussion["instructions"],
+                                 discussion["discussion_data"], tests)
+
+    def check(files):
+        prompt = proposal.prompt(task, files, spec["write_scope"], posts=True)
+        proposal.check_size(len(prompt) + import_context.overhead(team), spec["participant"])
+    return check
+
+
+def _discard_unissued(manager, snapshot, identities):
+    # The child id was freshly allocated. Refuse any new owner, content or directory.
+    roots = (snapshot.workspace, snapshot.control.parent)
+    with transaction(manager.database) as db:
+        if (db.execute("SELECT 1 FROM runs WHERE run_id=?", (snapshot.run_id,)).fetchone()
+                or db.execute("SELECT 1 FROM cards WHERE instr(content_json, ?)", (snapshot.run_id,)).fetchone()):
+            return
+        if [dw._identity(dw._directory(root)) for root in roots] != identities:
+            return
+        receipt, _, base = dw._load(snapshot)
+        files = set(base["files"])
+        records = {"snapshot/" + name for name in ("snapshot.receipt.json", "base.manifest.json",
+                                                   "source.manifest.json")}
+        records.update("snapshot/base/" + path for path in files)
+        trees = [retention_files.inspect_tree(root) for root in roots]
+        for tree, paths in zip(trees, (files, records)):
+            expected = paths | {parent.as_posix() for path in paths for parent in Path(path).parents}
+            if tree.keys() != expected:
+                return
+        for root in (snapshot.workspace, snapshot.control / "base"):
+            dw._check_copy(root, dw._limits(receipt["limits"]), base, receipt["modes"])
+        for root, tree in zip(roots, trees):
+            retention_files.remove_tree(root, tree)
+
+
 def _round_card(manager, parent, spec, state, number, instructions):
     ledger, role, team = manager.ledger, spec["participant"], parent["team"]
     waiting = _discussion_status(ledger, parent)["unprocessed"]
@@ -797,14 +836,22 @@ def _round_card(manager, parent, spec, state, number, instructions):
     discussion = _round_discussion(ledger, parent, role, instructions)
     controller = _controller_snapshot(manager, parent["card"])
     writes = spec["write_scope"]
+    check = _round_size_check(manager, team, spec, state, number, discussion)
     snapshot = dw.prepare_snapshot(
         controller.repo, role + "-" + uuid4().hex, sorted(set(team_plan.worker_paths(team)) - set(writes)),
         [dict(path=p, action="modify") for p in writes], worktree_root=controller.worktree_root,
-        runs_root=manager.root, overlays=_overlays(manager, state["inputs"]))
-    _require(dw.check_snapshot(snapshot).get("overlay_sources", []) == state["inputs"],
-             "疊加來源與最新成果不符，請核對輪次")
-    issued = team_plan.derive_round(ledger, parent["grant_id"], participant=role, snapshot=snapshot,
-                                    inputs=state["inputs"], **discussion)
+        runs_root=manager.root, overlays=_overlays(manager, state["inputs"]), check_files=check)
+    if check:
+        identities = [dw._identity(root) for root in (snapshot.workspace, snapshot.control.parent)]
+    try:
+        _require(dw.check_snapshot(snapshot).get("overlay_sources", []) == state["inputs"],
+                 "疊加來源與最新成果不符，請核對輪次")
+        issued = team_plan.derive_round(ledger, parent["grant_id"], participant=role, snapshot=snapshot,
+                                        inputs=state["inputs"], **discussion)
+    except LedgerError as exc:
+        if check and exc.code == 16:
+            _discard_unissued(manager, snapshot, identities)
+        raise
     child = next(c for c in _children(manager, parent) if c["grant_id"] == issued["grant_id"])
     return child, issued["task"]
 

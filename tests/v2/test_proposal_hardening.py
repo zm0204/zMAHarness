@@ -70,6 +70,21 @@ class TeamTests(flows.StandInCase):
         self.assertEqual(self.ledger.get_grant(run["grant_id"])["used_dispatches"], 0)
         self.cleaned()
 
+    def test_refusal_leaves_unrecognized_content_alone(self):
+        self.mixed()
+        self.start()
+        extra = []
+
+        def refuse(*args, snapshot, **kwargs):
+            extra.append(snapshot.workspace / "foreign.txt")
+            extra[0].write_bytes(b"CANARY")
+            raise flows.LedgerError(16, "CANARY")
+
+        with patch.object(flows.team_plan, "derive_round", refuse):
+            self.send(ONE, code=16)
+        self.assertEqual(extra[0].read_bytes(), b"CANARY")
+        self.assertEqual((extra[0].parent / "one.txt").read_bytes(), b"base\n")
+
     def test_second_preflight_refunded(self):
         self.mixed()
         self.start()
@@ -86,6 +101,25 @@ class TeamTests(flows.StandInCase):
         self.assertEqual(self.send(ONE)["run_id"], rid)
         self.assertEqual(self.launched(), [rid])
         self.assertEqual(self.call("status")["workers"][ONE]["used"], 1)
+
+    def test_oversize_leaves_no_snapshot(self):
+        self.mixed(rounds=2)
+        self.start()
+        self.reply(ONE, edits=[edit("one.txt", ("base", "x" * 3000))])
+        self.receive(self.send(ONE)["run_id"])
+        roots = [self.manager.root, self.controller.parent]
+        before = [set(root.iterdir()) for root in roots]
+        with patch.object(proposal, "MAX_PROMPT_BYTES", 3000), patch.object(
+                proposal.dw, "_publish_snapshot", wraps=proposal.dw._publish_snapshot) as publish:
+            for _ in range(2):
+                self.send(ONE, 2, code=16)
+            publish.assert_not_called()
+        with patch.object(flows.team_plan, "derive_round", side_effect=flows.LedgerError(16, "CANARY")):
+            self.send(ONE, 2, code=16)
+        self.assertEqual([set(root.iterdir()) for root in roots], before)
+        self.reply(ONE, edits=[edit("one.txt", ("absent", "x"))])
+        self.send(ONE, 2, code=30)
+        self.cleaned()
 
     def test_codex_release(self):
         self.deny("codex-exec")
