@@ -1,5 +1,6 @@
 """Regression tests for proposal Workers with offline fixtures."""
 from datetime import timedelta
+import json
 import sys
 import unittest
 from unittest.mock import patch
@@ -74,3 +75,29 @@ class TeamTests(flows.StandInCase):
 
     def test_claude_release(self):
         self.deny("claude-print")
+
+
+class AnswerTests(flows.JointCase):
+    def answers(self, conflict):
+        self.approve()
+        rid = self.worker_run()
+        edits = [edit("one.txt", ("base", "Later"))]
+        first = dict(schema_version="2.0", run_id=rid, template="delegate-implement", status="completed",
+                     summary="Updated", blocked_reason=None, open_questions=[],
+                     template_payload=dict(changed_files=[], commands_run=[], notes="沒有執行測試"),
+                     edits=[edit("one.txt", ("base", "Earlier"))] if conflict else edits)
+        messages = ["正在看檔案", '{"progress": 2}', json.dumps(first, sort_keys=True)]
+        self.reply("worker", edits=edits, events=[
+            dict(type="item.completed", item=dict(type="agent_message", text=text)) for text in messages])
+        run = self.send()["worker_run"]
+        if conflict:
+            self.assertEqual((run["state"], run["state_reason"]), ("FAILED", "structured_output_conflict"))
+            self.assertEqual(self.workspace()["one.txt"], b"base\n")
+        else:
+            self.assertEqual(run["state"], "DELIVERED")
+
+    def test_two_answers(self):
+        self.answers(True)
+
+    def test_progress_and_identical_answer(self):
+        self.answers(False)

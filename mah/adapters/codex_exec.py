@@ -387,6 +387,8 @@ class CodexExecAdapter(CliWorkerAdapter):
             last = _read(self.write_folder / LAST_MESSAGE_FILE).decode("utf-8-sig")
         except (OSError, UnicodeError):
             last = None
+        if audit.conflict:
+            return None, STRUCTURED_OUTPUT_CONFLICT, []
         if not last or audit.message is None:
             return None, "result_missing", []
         if last.strip() != audit.message.strip():
@@ -479,6 +481,8 @@ class CodexProposalAudit:
         self.completed = False
         self.error = None
         self.message = None
+        self._first_answer = None
+        self.conflict = False
         self.edits = None
         self.usage = None
         self.evidence = dict(preflight=preflight)
@@ -516,7 +520,7 @@ class CodexProposalAudit:
                     self.failure = "boundary_breach"
                     self.problems = [dict(field=TOOL_ITEM_OBSERVED, problem=worker_result._name(name))]
             elif name == "agent_message" and kind == "item.completed":
-                self.message = _text(item.get("text"))
+                self._message(_text(item.get("text")))
         elif kind == "turn.completed":
             self.completed = True
             self.usage = event.get("usage")
@@ -524,6 +528,25 @@ class CodexProposalAudit:
             detail = event.get("error") if kind == "turn.failed" else event
             text = detail.get("message") if isinstance(detail, dict) else None
             self.error = (kind, text if isinstance(text, str) else "沒有說明")
+
+    def _message(self, text):
+        # Keep the last message for the existing -o check and malformed-result diagnostics.
+        self.message = text
+        if not text or self.conflict:
+            return
+        try:
+            value = _json(text)
+            required = {"schema_version", "run_id", "template", "status", "summary", "blocked_reason",
+                        "open_questions", "template_payload", "edits"}
+            if not isinstance(value, dict) or not required <= value.keys():
+                return  # Progress can itself be JSON.
+            answer = json.dumps(value, sort_keys=True)
+        except (ValueError, RecursionError):
+            return
+        if self._first_answer is None:
+            self._first_answer = answer
+        else:
+            self.conflict = answer != self._first_answer
 
     def judge(self, run, max_summary_chars):
         """Split off edits and posts, then apply the common result rules to the rest."""
