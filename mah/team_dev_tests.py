@@ -9,7 +9,7 @@ import sys
 from . import isolated_output, isolated_runner
 from .db import transaction
 from .joint_handoff import _writer
-from .ledger import IDENTIFIER, LedgerError, digest, dump, timestamp, valid_id
+from .ledger import IDENTIFIER, RUN_ID, LedgerError, digest, dump, timestamp, valid_id
 
 
 _STORAGE = (
@@ -155,6 +155,103 @@ def _clean_reason(reason):
         return None
     safe = isolated_output.read_tail(BytesIO(reason.encode()))["output_tail"]
     return " ".join(safe.split())[:512] or "隔離環境不可用"
+
+
+def pending(db, parent, runs, flags):
+    if not any(w.get("dev_tests") for w in parent["team"]["workers"]):
+        return {}
+    items = []
+    for run in runs:
+        rid = run["run_id"]
+        if run["kind"] != "round" or not valid_id(RUN_ID, rid):
+            continue
+        rows = db.execute("""SELECT container_name,test_id FROM team_dev_containers
+                             WHERE run_id=? AND removed_at IS NULL ORDER BY rowid""", (rid,))
+        items.extend(dict(run_id=rid, container_name=name, test_id=test,
+                          next_step=f"mah team cleanup-containers{flags} --run-id {rid}") for name, test in rows)
+    return {"pending_containers": items} if items else {}
+
+
+def _registered(db, manager, parent, child):
+    from . import delivery_artifact, delivery_ledger, team_handoff, team_plan
+
+    run = child["run"]
+    rid = run["run_id"]
+    scope = child["card"]["delivery_scope"]
+    joint = scope["joint_task"]
+    spec = next((w for w in parent["team"]["workers"] if w["participant"] == joint.get("participant")), None)
+    delivery = db.execute("SELECT * FROM deliveries WHERE run_id=?", (rid,)).fetchone()
+    grant = db.execute("SELECT * FROM grants WHERE grant_id=?", (run["grant_id"],)).fetchone()
+    if (not spec or not spec.get("dev_tests") or joint["kind"] != "round" or not delivery
+            or run["state"] != "SUCCEEDED" or not run["dispatch_consumed"] or grant["used_dispatches"] != 1
+            or grant["status"] != "EXHAUSTED" or grant["superseded_by"]
+            or any(grant[k] != parent[k] for k in ("approved_via", "approved_at", "expires_at", "repo_root"))):
+        raise LedgerError(20, "自測輪次與授權不符，請核對帳本")
+    sealed = delivery_ledger.DeliveryLedger(manager.ledger, manager.root)._seal(delivery)
+    receipt = delivery_artifact.verify_delivery(sealed)
+    snapshot = team_plan._binding(scope)
+    if (snapshot.runs_root != manager.root or receipt["snapshot_receipt_sha256"] != snapshot.receipt_sha256
+            or receipt["task_sha256"] != run["task_sha256"] or receipt["card_sha256"] != child["card_sha256"]
+            or receipt["grant_id"] != run["grant_id"]):
+        raise LedgerError(20, "自測與交付收據不符，請核對封存")
+    _, events, _, _ = team_handoff._history(db, parent["team"]["task_id"])
+    owners = [parent["origin"], *(json.loads(raw)["to_controller"] for raw, _ in events)]
+    rows = db.execute("""SELECT * FROM team_dev_containers WHERE run_id=? AND removed_at IS NULL
+                         ORDER BY rowid""", (rid,)).fetchall()
+    for row in rows:
+        name, epoch = row["container_name"], row["epoch"]
+        if (not isolated_runner._CONTAINER_NAME.fullmatch(name)
+                or row["test_id"] not in {test["test_id"] for test in spec["dev_tests"]}
+                or row["receipt_sha256"] != sealed.receipt_sha256
+                or row["candidate_sha256"] != receipt["candidate_manifest_sha256"]
+                or not 0 <= epoch < len(owners) or owners[epoch] != row["controller_id"]):
+            raise LedgerError(20, "容器登記與自測收據不符，請保留待查")
+        result = db.execute("SELECT * FROM team_dev_results WHERE run_id=? AND test_id=?",
+                            (rid, row["test_id"])).fetchone()
+        if result and (digest(dump(list(result)[:-1])) != result["result_sha256"]
+                       or any(result[k] != row[k] for k in ("container_name", "receipt_sha256", "candidate_sha256",
+                                                           "image_id", "controller_id", "epoch"))
+                       or json.loads(result["result_json"]).get("container_name") != name):
+            raise LedgerError(20, "容器名稱與自測結果不符，請保留待查")
+    return snapshot, rows
+
+
+def cleanup_containers(manager, task_id, controller_id, run_id, *, lease=None):
+    """Fence transfers and concurrent tests. Never dispatch or resume a test."""
+    from . import team_service as service
+
+    if not valid_id(RUN_ID, run_id):
+        raise LedgerError(2, "請指定有效的 Run 代號")
+    with _writer(manager, task_id), _writer(manager, "dev-" + digest(run_id)[:48]):
+        with service._snapshot(manager.database) as db:
+            parent = service._find(manager, task_id, controller_id, lease=lease, db=db)
+            if not parent or not parent["grant_id"]:
+                raise LedgerError(10, "找不到已核准的團隊卡")
+            service._check_controller(db, task_id, controller_id, parent)
+            child = next((c for c in service._children(manager, parent, db=db)
+                          if c["run"] and c["run"]["run_id"] == run_id), None)
+            if not child:
+                raise LedgerError(10, "請指定本團隊的自測輪次")
+            snapshot, rows = _registered(db, manager, parent, child)
+        runner = isolated_runner.IsolatedRunner(snapshot, acceptance_plan=parent["team"]["integration_acceptance_plan"],
+                                                acceptance_paths=(), inputs=(), tests=())
+        removed = []
+        for row in rows:
+            name = row["container_name"]
+            if runner.cleanup(name)["cleanup"] != "removed":
+                continue
+            with transaction(manager.database) as db:
+                service._check_controller(db, task_id, controller_id, parent)
+                current = db.execute("SELECT * FROM team_dev_containers WHERE container_name=?", (name,)).fetchone()
+                if current != row:
+                    raise LedgerError(20, "容器登記已變動，請核對帳本")
+                db.execute("UPDATE team_dev_containers SET removed_at=? WHERE container_name=? AND removed_at IS NULL",
+                           (timestamp(manager.ledger.clock()), name))
+            removed.append(name)
+        if len(removed) != len(rows):
+            raise LedgerError(30, "尚未確認移除，請修復隔離環境後重試補清")
+        return dict(run_id=run_id, removed=removed,
+                    next_step="mah team status" + service._flags(task_id, controller_id, parent["head"]))
 
 
 class _PeerFailed(LedgerError):

@@ -12,15 +12,14 @@ from pathlib import Path
 import re
 import sqlite3
 
-from . import candidate_review, delegate_workspace as dw, delivery_artifact, delivery_ledger
+from . import candidate_review, delegate_workspace as dw, delivery_ledger
 from . import import_context, joint_handoff, joint_report, team_stage
-from . import safe_apply, task_archive, team_discussion, team_plan
+from . import safe_apply, task_archive, task_files, team_discussion, team_plan
 from .db import connect_read_only, transaction
 from .ledger import (EXECUTION_TERMINAL_STATES, IDENTIFIER, RUN_ID, SHA256, _approved_scope,
                      digest, dump, timestamp, valid_id)
 from .retention_files import inspect_tree, present, remove_tree, require
 from .task_retention import retention_elapsed
-from .worker_result import OUTPUT_FILE
 
 
 def _joint(card):
@@ -90,6 +89,29 @@ def _bindings(db, tid):
                                           ("derived:" + grant["grant_id"],))}
         require(actual == {r[0]["card_id"] for r in cards[1:]}, "missing_derived_card")
     return team, cards
+
+
+def _denied(db, run, grant):
+    """Replay the waiting, refusal and terminal refund evidence as one chain."""
+    rid = run["run_id"]
+    rows = db.execute("""SELECT from_state,to_state,actor,detail_json,ts FROM run_events
+                         WHERE run_id=? AND to_state IN ('RUNNING','CANCELLED') ORDER BY id""", (rid,)).fetchall()
+    require(run["state"] == "CANCELLED" and run["dispatch_consumed"] == grant["used_dispatches"] == 0
+            and run["exit_code"] is None and run["result_sha256"] is None and run["acceptance_status"] == "PENDING"
+            and not db.execute("SELECT 1 FROM deliveries WHERE run_id=?", (rid,)).fetchone()
+            and len(rows) == 3 and [row["to_state"] for row in rows] == ["RUNNING", "RUNNING", "CANCELLED"]
+            and rows[0]["from_state"] == "LAUNCHING" and rows[1]["from_state"] == "RUNNING"
+            and rows[1]["actor"] == "adapter" and rows[2]["from_state"] in ("RUNNING", "SUBMISSION_UNKNOWN")
+            and rows[2]["ts"] == run["finished_at"], "refund_mismatch")
+    waiting, denied, cancelled = (json.loads(row["detail_json"]) for row in rows)
+    process, launch = denied["process"], denied["write_launch"]
+    require(process["pid"] == run["pid"] and process["identity"] and denied.get("refusal")
+            and launch["stage"] == "denied" and launch["containment"] in ("windows-job", "linux-subreaper")
+            and waiting == dict(reason=None, refund=False, process=process, conversation_id=None,
+                                write_launch=launch | {"stage": "waiting"})
+            and cancelled.get("refund") is True and cancelled.get("tree_empty") is True
+            and cancelled.get("reason") == "write_release_denied"
+            and all(cancelled.get(k) == v for k, v in denied.items()), "refund_mismatch")
 
 
 def _history(db, run, dates, tables):
@@ -210,6 +232,8 @@ def _assess(db, database, tid, team, cards, now):
                     and run["template"] == "delegate-implement" and run["workspace_kind"] == "disposable_worktree"
                     and run["task_sha256"] == content["task_sha256"], "run_mismatch")
             events = _history(db, run, dates, tables)
+            if run["state_reason"] == "write_release_denied":
+                _denied(db, run, auth)
             write = safe_apply._status(db, rid)
             require(not write or write["phase"] in ("applied", "rolled_back", "aborted"), "writeback_pending")
             integrated = bool(link.get("integrated"))
@@ -223,6 +247,8 @@ def _assess(db, database, tid, team, cards, now):
             if run["state"] in ("FAILED", "CANCELLED", "FAILED_PRE_SUBMIT", "ABANDONED"):
                 if not (team and run["state_reason"] == "no_change"):
                     failed = "round_failed"
+            if team and run["state"] == "DELIVERED" and team_plan.terminal_gate(events):
+                failed = "gate_blocked"
             if any(e["kind"] in ("discarded", "invalidated") and e["payload"]["reason"] == "verification_failed"
                    for e in events):
                 failed = "acceptance_failed"
@@ -335,6 +361,7 @@ def _reviews(task, tree, cards, team, controller):
               for _, _, link, _ in cards if link.get("integrated")}
     folder = "reviews" if team else "review-archive"
     name = team_stage.RECEIPT if team else candidate_review.RECEIPT
+    candidates = {}
     for key in _children(tree, folder):
         base = task / folder / key
         if not team and key == tid:
@@ -354,6 +381,9 @@ def _reviews(task, tree, cards, team, controller):
         else:
             candidate_review.verify_candidate(candidate_review.SealedCandidate(tid, cards[0][1]["task_sha256"],
                                                                               review, sha))
+        manifest = candidate_review._document(review, "candidate.manifest.json")
+        candidates[dw._digest(manifest)] = manifest["files"]
+    return candidates
 
 
 def _ownership(db, manager, roots, trees, bindings, record, cards):
@@ -363,18 +393,20 @@ def _ownership(db, manager, roots, trees, bindings, record, cards):
     allowed = ({"work", "integration", "reviews", "preflight", "pair-" + tid} if team else
                {"work", "integrated-work", "review-archive", "control", "acceptance", "decisions",
                 "service.json", "staging"})
-    require(_children(tree) <= allowed, "unknown_task_entry")
+    task_files.known(_children(tree), allowed)
     pair = Path("pair-" + tid) if team else Path(".")
     if team:
-        require(_children(tree, pair) <= {"acceptance", "decisions"}, "unknown_task_entry")
+        task_files.known(_children(tree, pair), {"acceptance", "decisions"}, pair)
     else:
-        require(_children(tree, "control") <= {"pair.json", bindings[0].run_id}, "unknown_control")
-        require(not _children(tree, "staging"), "unknown_staging")
+        task_files.known(_children(tree, "control"), {"pair.json", bindings[0].run_id}, "control")
+        task_files.read(task, "control/pair.json", cards[0][2]["pair_receipt_sha256"])
+        task_files.known(_children(tree, "staging"), set(), "staging")
         if "service.json" in tree:
             service = json.loads(dw._read(task, "service.json", 32 * 1024 * 1024, check_streams=True))
             require(all(service[k] == record[k] for k in ("task_id", "card_id", "card_sha256")), "foreign_service")
     for name in _children(tree, pair / "decisions"):
-        require(re.fullmatch(r"(?:team|joint)-(?:apply|reject)-[0-9a-f]{16,32}\.json", name), "unknown_decision")
+        require(re.fullmatch(r"(?:team|joint)-(?:apply|reject)-[0-9a-f]{16,32}\.json", name),
+                "無法確認決定檔 " + (pair / "decisions" / name).as_posix())
         item = json.loads(dw._read(task / pair / "decisions", name, check_streams=True))
         require(item["operation_id"] + ".json" == name and db.execute(
             "SELECT 1 FROM deliveries WHERE run_id=? AND delivery_id=?",
@@ -382,42 +414,48 @@ def _ownership(db, manager, roots, trees, bindings, record, cards):
     for folder in ("work", "integration", "integrated-work"):
         require(_children(tree, folder) <= {b.run_id for b in bindings if b.worktree_root == task / folder},
                 "unbound_workspace")
-    _reviews(task, tree, cards, team, bindings[0])
-    for folder in ("preflight", pair / "acceptance"):
-        for key in _children(tree, folder):
-            require(re.fullmatch("[a-f0-9]{32}", key), "unknown_copy")
-            children = _children(tree, Path(folder) / key)
-            if folder == "preflight":
-                require(children == {"logs", "copy"}, "unknown_preflight")
-            else:
-                require(children == {"logs", "copy", "evidence.json"}, "unknown_acceptance")
-                evidence = json.loads(dw._read(task / folder / key, "evidence.json", 32 * 1024 * 1024))
-                require(evidence["run_id"] in {r["run_id"] for r in record["runs"]}
-                        and Path(evidence["acceptance_root"]) == task / folder / key / "copy", "foreign_acceptance")
+    candidates = _reviews(task, tree, cards, team, bindings[0])
+    inventories = dict(zip(roots, trees))
+    accepted = {}
+    record["snapshot_extra_files"] = 0
     for binding in bindings:
-        receipt, _, _ = dw._load(binding, allow_missing=True)
-        if present(binding.workspace):
-            files = dw.inventory(binding.workspace, receipt["limits"], allow_empty=True, check_streams=True)["files"]
-            require(set(files) <= set(receipt["read_scope"]) | set(receipt["write_scope"]), "unknown_workspace_file")
+        folder = binding.control.parent
+        local = folder in inventories
+        inventory = inventories[folder] if local else tree
+        prefix = Path("snapshot") if local else binding.control.relative_to(task)
+        record["snapshot_extra_files"] += task_files.snapshot(binding, inventory, prefix, task, tree)
         run = next((r for r in record["runs"] if r["run_id"] == binding.run_id), None)
         if not run:
+            parent = Path(".") if local else folder.relative_to(task)
+            task_files.known(task_files.files(inventory, parent),
+                             {"snapshot/" + k for k in task_files.files(inventory, prefix)}, parent)
             continue
-        folder = binding.control.parent
-        delivery = db.execute("SELECT receipt_sha256 FROM deliveries WHERE run_id=?", (binding.run_id,)).fetchone()
-        if delivery:
-            sealed = delivery_artifact.SealedDelivery(binding.run_id, folder / "delivery" / binding.run_id, delivery[0])
-            verified = delivery_artifact.verify_delivery(sealed)
-            require(verified["snapshot_receipt_sha256"] == binding.receipt_sha256, "foreign_delivery")
+        task_files.run_files(db, manager, binding, inventory, accepted)
+        sealed = folder / "delivery" / binding.run_id
+        if present(sealed):
+            manifest = candidate_review._document(sealed, "candidate.manifest.json")
+            candidates[dw._digest(manifest)] = manifest["files"]
         process = dw._read(folder, "process.receipt.json", check_streams=True)
-        if process:
+        stored = manager._run(db, binding.run_id)
+        if stored["state_reason"] == "write_release_denied":
+            names = _children(inventory)
+            require({"invocation.json", "task.md", "snapshot"} <= names
+                    and names <= {"invocation.json", "task.md", "snapshot", "claude.prompt.txt"},
+                    "拒絕放行與執行產物不符")
+            invocation = json.loads(task_files.read(folder, "invocation.json"))
+            proof = manager.write_launch_end_evidence(db, stored)
+            require(proof["write_launch"]["stage"] == "denied" and proof["process"]["pid"] == stored["pid"]
+                    and invocation["task_sha256"] == stored["task_sha256"]
+                    and invocation["snapshot_receipt_sha256"] == binding.receipt_sha256
+                    and invocation["workspace_path"] == invocation["cwd"] == str(binding.workspace)
+                    and binding.workspace == Path(stored["workspace_path"]), "拒絕放行的啟動紀錄不符")
+        elif process:
             evidence = json.loads(process)
             invocation = dw._read(folder, "invocation.json", check_streams=True)
-            stored = manager._run(db, binding.run_id)
             require(evidence["tree_empty"] is True and evidence["run_id"] == binding.run_id
                     and evidence["task_sha256"] == stored["task_sha256"] and invocation
                     and evidence["invocation_sha256"] == dw._hash(invocation), "process_unconfirmed")
         elif run["state"] == "FAILED" and present(folder / "termination.receipt.json"):
-            stored = manager._run(db, binding.run_id)
             proof = manager.write_launch_end_evidence(db, stored)
             event = manager._last_event_detail(db, stored, "FAILED")
             require(proof.get("termination_receipt_sha256") and
@@ -425,6 +463,28 @@ def _ownership(db, manager, roots, trees, bindings, record, cards):
         else:
             require(run["state"] in ("CANCELLED", "FAILED_PRE_SUBMIT") and
                     not present(folder / "invocation.json"), "process_unconfirmed")
+    for folder in ("preflight", pair / "acceptance"):
+        for key in _children(tree, folder):
+            require(re.fullmatch("[a-f0-9]{32}", key), "unknown_copy: " + str(folder) + "/" + key)
+            base = Path(folder) / key
+            expected = {"logs", "copy"}
+            if folder == "preflight":
+                plan = cards[0][2]["integration_acceptance_plan"]
+                logs = {test["test_id"] + "." + stream for test in plan for stream in ("stdout", "stderr")}
+                task_files.known(task_files.files(tree, base / "logs"), logs, base / "logs")
+                require(task_files.files(tree, base / "logs") == logs, "missing_preflight_logs")
+                possible = list(candidates.values())
+            else:
+                expected.add("evidence.json")
+                sha = task_files.acceptance(task, tree, base, accepted)
+                possible = [candidates[sha]]
+            task_files.known(_children(tree, base), expected, base)
+            require(_children(tree, base) == expected, "missing_copy")
+            actual = task_files.files(tree, base / "copy")
+            task_files.known(actual, set().union(*possible), base / "copy")
+            require(any(actual == set(manifest) and all(
+                dw._hash(task_files.read(task, (base / "copy" / name).as_posix())) == item["sha256"]
+                for name, item in manifest.items()) for manifest in possible), "驗收副本與清單不符 " + base.as_posix())
     for root, inventory in zip(roots[1:], trees[1:]):
         if root.parent.name == "safe-apply":
             if inventory:
@@ -432,32 +492,45 @@ def _ownership(db, manager, roots, trees, bindings, record, cards):
                 names = {"plan.json"} | {f"{prefix}-{i}" for prefix in ("old", "new", "backup")
                                          for i in range(len(plan["files"]))}
                 names.update(p["stage"] for p in plan["parents"].values() if p["stage"])
-                require(_children(inventory) <= names, "unknown_backup")
-            continue
-        known = {"snapshot", "task.md", "invocation.json", "capture.json", "process.receipt.json",
-                 "termination.receipt.json", "result.json", "DONE", "tree-empty", "posts.json", "collector",
-                 "delivery", "checks", "verification", "joint", ".collect.lock", ".pending", "verify.json",
-                 "claude.prompt.txt", OUTPUT_FILE}
-        extra = _children(inventory) - known
-        require(not extra, "unknown_run_entry: " + ", ".join(sorted(extra)))
+                task_files.known(_children(inventory), names)
+                task_files.known(task_files.files(inventory), names)
+                for i, entry in enumerate(plan["files"]):
+                    for label, field in (("old", "before"), ("backup", "before"), ("new", "after")):
+                        name = f"{label}-{i}"
+                        if name in inventory:
+                            task_files.read(root, name, entry[field]["sha256"])
 
 
-def _report(db, manager, record):
-    sha = record["report_sha256"]
-    if sha is None:
-        require(record["stage"] not in ("completed", "rolled_back", "aborted"), "missing_report_pin")
-        return None
+def _reports(db, manager, record, saved=None):
+    """Reconcile every publication in event order, including superseded acceptances."""
     rid = record["integration_run_id"]
-    pin = delivery_ledger._latest_joint_report(db, rid)
-    require(valid_id(SHA256, sha) and pin and pin["report_sha256"] == sha, "report_pin_mismatch")
-    document = json.loads(dw._read(manager._directory(rid) / "joint", sha + ".json", 32 * 1024 * 1024,
-                                   check_streams=True))
-    receipt = joint_report.verify_report(document)
-    require(receipt.get("imports") == record.get("imports"), "report_imports_mismatch")
-    require(document["report_sha256"] == sha and receipt["acceptance_sha256"] == record["decision"]["acceptance_sha256"]
-            and all(pin[k] == receipt[k] for k in ("acceptance_sha256", "subject_sha256", "plan_sha256", "gate_sha256")),
-            "report_mismatch")
-    return document
+    pins = task_files.pins(db, rid)
+    decision_sha = record["report_sha256"]
+    if decision_sha:
+        require(pins and pins[-1]["report_sha256"] == decision_sha, "決定與最後發布的報告不符")
+    else:
+        require(record["stage"] not in ("completed", "rolled_back", "aborted"), "missing_report_pin")
+    existing = {doc["report_sha256"]: doc for doc in task_archive.documents(saved)}
+    documents = []
+    for pin in pins:
+        sha = pin["report_sha256"]
+        require(valid_id(SHA256, sha), "報告雜湊無效")
+        document = existing.pop(sha, None)
+        if document is None:
+            document = json.loads(task_files.read(manager._directory(rid), "joint/" + sha + ".json"))
+        receipt = joint_report.verify_report(document)
+        require(receipt.get("imports") == record.get("imports"), "報告與匯入參考資料不符")
+        require(document["report_sha256"] == sha and
+                all(pin[k] == receipt[k] for k in ("acceptance_sha256", "subject_sha256", "plan_sha256", "gate_sha256"))
+                and pin["verification_receipt_sha256"] == receipt["acceptance"]["verification_receipt_sha256"]
+                and ("discussion_head" not in pin or pin["discussion_head"] == receipt["summary"]["discussion"]["head"]),
+                "報告與發布紀錄不符 " + sha)
+        documents.append(document)
+    require(not existing, "歷史報告缺少發布紀錄")
+    if decision_sha:
+        require(documents[-1]["receipt"]["acceptance_sha256"] == record["decision"]["acceptance_sha256"],
+                "報告與決定的驗收資料不符")
+    return documents
 
 
 def _plan(db, manager, tid, now, days):
@@ -470,14 +543,17 @@ def _plan(db, manager, tid, now, days):
     trees = [inspect_tree(path) for path in roots]
     require(not any(dw._git_alias(Path(key).name) for tree in trees for key in tree), "nested_repository")
     if saved:
-        require(all(saved[k] == v for k, v in record.items()), "task_changed")
+        require(all(saved[k] == v for k, v in record.items() if k != "report_sha256"), "task_changed")
         prior = json.loads(db.execute("SELECT manifest FROM task_retirements WHERE task_id=?", (tid,)).fetchone()[0])
-        require(len(prior) == len(trees) and all(old.get(k) == v for old, tree in zip(prior, trees)
-                                                 for k, v in tree.items()), "tree_changed")
-        record["document"] = saved["document"]
+        require(len(prior) == len(trees), "tree_changed")
+        for old, tree in zip(prior, trees):
+            for key, identity in tree.items():
+                require(old.get(key) == identity, "清理清單已變動 " + key)
+        if "snapshot_extra_files" in saved:
+            record["snapshot_extra_files"] = saved["snapshot_extra_files"]
     else:
         _ownership(db, manager, roots, trees, bindings, record, cards)
-        record["document"] = _report(db, manager, record)
+    task_archive.attach(record, _reports(db, manager, record, saved))
     return record, roots, trees
 
 
@@ -512,7 +588,15 @@ def _apply(manager, tid, now, days, expected):
             db.execute("""CREATE TABLE IF NOT EXISTS task_retirements (
                        task_id TEXT PRIMARY KEY, receipt TEXT NOT NULL, sha256 TEXT NOT NULL, manifest TEXT)""")
             raw = dump(record)
-            db.execute("INSERT OR IGNORE INTO task_retirements VALUES (?,?,?,?)", (tid, raw, digest(raw), dump(trees)))
+            inserted = db.execute("INSERT OR IGNORE INTO task_retirements VALUES (?,?,?,?)",
+                                  (tid, raw, digest(raw), dump(trees))).rowcount
+            if not inserted:
+                # A pre-upgrade interruption may have saved only the decision. Append
+                # missing publications without changing that original receipt.
+                prior = task_archive.lookup(db, tid)
+                if task_archive.documents(prior) != task_archive.documents(record):
+                    db.execute("INSERT INTO schema_meta VALUES (?,?)", ("task.reports." + tid,
+                               dump(dict(documents=task_archive.documents(record), receipt_sha256=digest(raw)))))
         # A failure from here leaves the committed receipt and the original inventory for retry.
         with transaction(manager.database) as db:
             require(_plan(db, manager, tid, now, days)[0] == record, "task_changed")
@@ -531,6 +615,7 @@ def process(manager, tasks, *, now, days, apply):
                 record, roots, trees = _plan(db, manager, tid, now, days)
             entry.update(stage=record["stage"], last_event_at=record["last_event_at"],
                          run_ids=[r["run_id"] for r in record["runs"]],
+                         snapshot_extra_files=record.get("snapshot_extra_files", 0),
                          files=sum(len(v) == 4 for tree in trees for v in tree.values()),
                          bytes=sum(v[2] for tree in trees for v in tree.values() if len(v) == 4))
             if apply:

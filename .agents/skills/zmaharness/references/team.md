@@ -130,7 +130,11 @@ python -B -m mah team status --task-id sample --controller-id lead
 
 **Worker 回報只完成一部分（`partial`）或無法進行（`blocked`）時，照常收件。** `worker_report` 列出標示和它說的原因，`status`、`audit` 和報告也看得到。主控先核對缺少的部分，再決定補派下一輪或自己補完。標示不擋整合或驗收，也不能代替獨立驗收和作者的決定。沒有改檔時一律依 `no_change` 處理。
 
-有設定自測時，`accept-worker` 在封存核對與收件留言處理後逐項執行。進度寫到標準錯誤，標準輸出仍是 JSON。每項上限 60 秒，五項加上核驗與清理可能超過五分鐘。團隊仍有效時，這段時間可以發言或派另一位 Worker。啟動容器和執行自測前會分別核對主控與團隊授權。交接、關閉或到期後，舊流程可記錄已移除的容器，不能寫測試結果。若同伴失敗而本輪授權仍有效，進行中的一項照實記錄，其餘列為沒有執行。收件中斷時，現任主控用相同 Run 重送 `accept-worker`，已交接時加上新租約。mah 先按帳本清理先前記下的容器，已記錄結果的項目不重跑。若環境失效會列「沒有執行」和原因，不會轉到主機執行。若移除未確認，環境恢復後用同一 Run 接續清理。
+有設定自測時，`accept-worker` 在封存核對與收件留言處理後逐項執行。進度寫到標準錯誤，標準輸出仍是 JSON。每項上限 60 秒，五項加上核驗與清理可能超過五分鐘。團隊仍有效時，這段時間可以發言或派另一位 Worker。啟動容器和執行自測前會分別核對主控與團隊授權。交接、關閉或到期後，舊流程可記錄已移除的容器，不能寫測試結果。若同伴失敗而本輪授權仍有效，進行中的一項照實記錄，其餘列為沒有執行。收件中斷時，現任主控用相同 Run 重送 `accept-worker`，已交接時加上新租約。mah 先按帳本清理先前記下的容器，已記錄結果的項目不重跑。若環境失效會列「沒有執行」和原因，不會轉到主機執行。若移除未確認，請查看 `status` 或 `takeover` 的 `pending_containers`。
+
+若清單中有待清容器，環境恢復後由現任主控執行該項 `next_step` 提供的 `team cleanup-containers` 指令。同一 Run 只需執行一次。交接後須帶當前租約。即使團隊已停下、關閉或到期，仍可補清。
+
+這個指令只移除帳本已登記的自測容器。確認後僅記下移除時間，不重跑自測、不改結果、不推進任務。未確認時保留整個任務，修復環境後可重試。
 
 團隊收件後，自測全過就先檢閱程式，仍可手動再派。未全過先查 `team status` 的結果與 `message`，由主控決定是否再派或整合。
 
@@ -303,6 +307,7 @@ python -B -m mah team status --task-id sample --controller-id lead
 | `discussion.needs_review` | 檢查 `posts.issues` 後以原 `accept-worker` 加 `--close-reason <公開理由>` 結案，不代發留言 |
 | `pending_controller`、`pending_user` | 前者用 `post` 裁決，後者先問作者再用 `decide` |
 | `can_integrate` | 主控檔案都沒改時，先依清單修改。再查 `status`，確認 `can_integrate` 後用 `integrate` |
+| `pending_containers` | 現任主控逐一執行各 Run 的補清指令，再查 `status` 確認清單已空 |
 | `stopped` | 查 `stop_reason`、`failures`。失敗或狀態不明先用 `mah audit <run_id>` 查原因。若列出 `closeout`，逐筆執行其中的 `next_step`，再查 `status`。原視窗已關閉也能收尾，交接後要帶當前租約。證據不完整請保留待查，勿重派。停下後不再處理 `discussion.unprocessed`。關閉或被取代後不必再拒絕，過了原期限仍保留原停止原因。若 `stage=clock_error`，先校正時間再查詢。若團隊授權過期時整合已過閘門但尚未驗收，作者仍可拒絕。若要重開須重新出卡核准 |
 | `pending_acceptance` | 待驗收，執行 `accept` |
 | `acceptance_failed` | 驗收未過，任務已結束，專案沒有改變，不必拒絕。重送 `accept` 只取回失敗紀錄，不會重跑測試。請作者決定是否重新出卡 |

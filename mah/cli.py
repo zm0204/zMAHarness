@@ -38,7 +38,7 @@ def _team_commands(groups):
     team = groups.add_parser("team", help="團隊開發與輪次驗收").add_subparsers(dest="action", required=True)
 
     def action(name, help_text):
-        exact = name in ("decide", "integrate", "handoff", "apply", "reject", "recover")
+        exact = name in ("cleanup-containers", "decide", "integrate", "handoff", "apply", "reject", "recover")
         cmd = team.add_parser(name, help=help_text, description=help_text, allow_abbrev=not exact)
         cmd.add_argument("--task-id", required=True, help="團隊卡的任務代號")
         cmd.add_argument("--controller-id", required=True, help="目前的主控代號")
@@ -68,6 +68,8 @@ def _team_commands(groups):
     instructions.add_argument("--instructions-file", type=Path, help="UTF-8 多行指示，重跑時須相同")
     dispatch.add_argument("--edits-file", type=Path, help="離線替身的修改 JSON，未改檔用 {}")
     dispatch.add_argument("--posts-file", type=Path, help="離線替身的 posts 欄位原文")
+    retry = action("cleanup-containers", "只重試移除這一輪已登記的自測容器")
+    retry.add_argument("--run-id", required=True, help="待清容器的 Worker Run 代號")
     accept = action("accept-worker", "收件並核對範圍與封存，列出自測秒數，顯示 CLI 回報模型與差異提醒")
     accept.add_argument("--run-id", required=True, help="dispatch 回傳的 Run 代號")
     accept.add_argument("--close-reason", help="已查看不合格留言，記錄結案理由，不代為發布")
@@ -753,6 +755,9 @@ def team_command(manager, config, args):
                                               if args.instructions_file else args.instructions), config=config,
                                 posts=args.posts_file.read_bytes() if args.posts_file else None,
                                 edits=edits)
+    if args.action == "cleanup-containers":
+        from . import team_dev_tests
+        return team_dev_tests.cleanup_containers(manager, **common, run_id=args.run_id)
     if args.action == "accept-worker":
         return service.accept_worker(manager, **common, run_id=args.run_id, close_reason=args.close_reason)
     if args.action == "integrate":
@@ -798,7 +803,7 @@ def _team_output(result, config_path):
 
         format_hints(result, ("next_step", "message", "show_card", "next_instruction", "error"))
         format_hints(result.get("decision_steps", {}), ("apply", "reject"))
-        for item in result.get("closeout", []):
+        for item in [*result.get("closeout", []), *result.get("pending_containers", [])]:
             format_hints(item, ("next_step",))
         for worker in result.get("workers", {}).values():
             format_hints(worker, ("message",))

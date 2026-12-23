@@ -10,7 +10,7 @@ from time import monotonic, sleep
 from types import SimpleNamespace
 
 from . import delivery_ledger, handoff_packet as packet, joint_checkpoint, joint_handoff as journal
-from . import joint_service, safe_apply, team_delivery, team_plan, team_service as service
+from . import joint_service, safe_apply, team_delivery, team_dev_tests, team_plan, team_service as service
 from .controller_handoff import ControllerLease, check_team_progress, project_handoffs
 from .db import connect_read_only, transaction
 from .delivery_service import DeliveryService
@@ -436,6 +436,7 @@ def _observe(manager, db, parent, *, transferring):
                                         db=db, now=now, checkpoint=checkpoint, review=review)
         fields = ("next", "next_step", "stage", "decision_steps", "unchanged_controller_files", "closeout")
         guidance = {k: current[k] for k in fields if k in current}
+        guidance.update(team_dev_tests.pending(db, parent, rows, service._flags(team["task_id"], controller, parent["head"])))
         if current["stage"] == "stopped":
             guidance["stop_reason"] = state["stop_reason"]
         if (current["next"] in ("review_controller_changes", "reject", "observe", "controller_edit")

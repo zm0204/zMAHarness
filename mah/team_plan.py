@@ -12,7 +12,7 @@ import re
 from pathlib import Path
 from uuid import uuid4
 
-from . import import_context, proposal
+from . import delivery_ledger, import_context, proposal
 from . import collaboration, delegate_workspace as dw, joint_service, team_dev_tests, team_graph, team_posts
 from .adapters.claude_print import CLAUDE_EFFORTS
 from .adapters.codex_exec import CODEX_EFFORTS
@@ -407,6 +407,17 @@ def require_origin(db, grant, *, completed_integration=False):
     return parent, card
 
 
+def terminal_gate(events):
+    """Team gates cannot be overridden. A pending check or renewable pass is not final."""
+    if len(events) < 3 or events[-2]["kind"] != "check_started" or events[-1]["kind"] != "check_finished":
+        return False
+    check = events[-1]["payload"]
+    return (check["checker_exited"] is True and check["result"]["verdict"] == "BLOCKED"
+            and check["check_id"] == events[-2]["payload"]["check_id"]
+            and check["predecessor_seq"] == events[-2]["seq"]
+            and not any(e["kind"] in ("verified", "decision", "override") for e in events))
+
+
 def _failed(db, run):
     # Reconciliation or a later check cannot make an earlier failure retryable.
     if db.execute("""SELECT 1 FROM run_events WHERE run_id=?
@@ -447,6 +458,7 @@ def _project(db, parent, now, *, verifying=None, completed_integration=False):
                for w in team["workers"]}
     accepted_inputs, reviewed = {}, {}
     failed, integration = [], None
+    blocked = False
     inactive_runs = inactive_team_reservations(db, now)
     reserved = set()
     rows = db.execute("""
@@ -471,6 +483,8 @@ def _project(db, parent, now, *, verifying=None, completed_integration=False):
         failure = _failed(db, row)
         if failure:
             failed.append(row["run_id"])
+            if row["state"] == "DELIVERED" and row["delivery_id"]:
+                blocked |= terminal_gate(delivery_ledger._events(db, row["delivery_id"]))
         if row["run_id"] == verifying:
             continue
         if joint["kind"] == "integration":
@@ -501,6 +515,8 @@ def _project(db, parent, now, *, verifying=None, completed_integration=False):
     if completed_integration and inactive == "expired" and parent["status"] in ("ACTIVE", "EXPIRED"):
         inactive = None
     stop = inactive or ("failed" if failed else None)
+    if blocked and stop == "expired":
+        stop = "failed"
     block = stop or ("integration_reserved" if integration else None)
     # With two Workers and no controller edges, every ancestor is a direct dependency.
     for spec in team["workers"]:

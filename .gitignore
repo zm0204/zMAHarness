@@ -362,8 +362,13 @@
 !/mah/retention_files.py
 !/mah/task_archive.py
 !/mah/task_cleanup.py
+!/mah/task_files.py
 !/mah/isolated_staging.py
 !/tests/v2/test_task_cleanup.py
+!/tests/v2/test_cleanup_reports.py
+!/tests/v2/test_cleanup_gate.py
+!/tests/v2/test_cleanup_refunds.py
+!/tests/v2/test_cleanup_containers.py
 !/tests/v2/test_provider_capabilities.py
 !/tests/v2/test_provider_usage.py
 !/tests/v2/test_task_retention.py

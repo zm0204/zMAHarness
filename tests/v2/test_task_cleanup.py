@@ -109,6 +109,34 @@ class TeamCleanup(TeamCase):
         self.assertEqual(self.call("status")["stage"], "rejected")
         self.assertEqual(self.call("report")["text"], self.report["text"])
 
+    def test_unknown_nested_files_and_disposable_workspace(self):
+        self.integrated()
+        self.reported()
+        self.call("reject", *self.decision)
+        run = self.manager.root / self.rid
+        task = self.controller.parent.parent
+        logs = next((task / "pair-sample" / "acceptance").glob("*/logs"))
+        for folder in (run / "joint", run / "checks", logs, run / "delivery", run / "verification",
+                       run / "snapshot", run / "collector"):
+            with self.subTest(folder=folder):
+                folder.mkdir(exist_ok=True)
+                note = folder / "personal-note.txt"
+                note.write_text("foreign")
+                for apply in (False, True):
+                    entry = self.task_entry(apply=apply)
+                    self.assertEqual(entry["action"], "keep", entry)
+                    self.assertIn(note.relative_to(run if run in note.parents else task).as_posix(), entry["reason"])
+                    self.assertTrue(self.controller.exists())
+                    self.assertTrue(note.exists())
+                note.unlink()
+        before = self.task_entry(apply=False)
+        self.assertEqual(before["action"], "delete", before)
+        workspace = Path(self.manager.status(self.first)["workspace_path"])
+        (workspace / "generated.tmp").write_bytes(b"extra")
+        preview = self.task_entry(apply=False)
+        self.assertEqual(preview["snapshot_extra_files"], before["snapshot_extra_files"] + 1)
+        self.assertEqual(self.task_entry()["action"], "deleted")
+
     def test_failed_acceptance(self):
         flag = self.root / "stop"
         check = f"from pathlib import Path; assert not Path({str(flag)!r}).exists()"
