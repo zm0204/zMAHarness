@@ -57,7 +57,7 @@ class ContainerReleaseTests(unittest.TestCase):
                     self.assertEqual(response["stop_reason"], "failed")
                 else:
                     self.assertEqual(results, [])
-                    self.assertIn({"handoff": "租約", "expire": "過期", "close": "關閉"}[cause], response["error"])
+                    self.assertIn({"handoff": "現在由 next 負責", "expire": "過期", "close": "關閉"}[cause], response["error"])
                 self.doCleanups()
 
     def test_handoff(self):
