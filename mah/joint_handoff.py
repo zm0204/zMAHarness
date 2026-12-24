@@ -328,7 +328,7 @@ def _closed(db, head, saved):
 
 def _team_marker(tid):
     return dict(task_id=tid, kind="team", next="team_only", action=None, reasons=["team_task"],
-                message="這是團隊任務，請依團隊卡確認進度。單一 Worker 指令無法接手。")
+                message="這是團隊任務，請用 mah team list 查看目前主控和下一步。單一 Worker 指令無法接手。")
 
 
 def _tasks(manager):

@@ -838,7 +838,7 @@ def _team_output(result, config_path):
         format_hints(result, ("next_step", "message", "show_card", "next_instruction", "error"))
         format_hints(result.get("decision_steps", {}), ("apply", "reject"))
         for item in [*result.get("closeout", []), *result.get("pending_containers", []), *result.get("tasks", [])]:
-            format_hints(item, ("next_step",))
+            format_hints(item, ("next_step", "message"))
         for worker in result.get("workers", {}).values():
             format_hints(worker, ("message",))
         for row in [*result.get("failures", []), *(r["failure"] for r in result.get("runs", []) if "failure" in r)]:
