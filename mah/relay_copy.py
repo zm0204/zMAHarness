@@ -3,6 +3,7 @@
 An AI edits a copy with ordinary tools, so nothing in it is trusted. Reading never follows a link, and a
 secret is reported by file name only. The snapshot checks run again on everything that is written back.
 """
+from collections import Counter
 from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
@@ -264,6 +265,124 @@ def _size(path):
         return path.lstat().st_size
     except OSError:
         return 0
+
+
+def fingerprint(root):
+    """Enough to notice that somebody kept editing a copy that is no longer used."""
+    limit = dw.SnapshotLimits().max_bytes
+    rows = {}
+    for path, reason in _walk(dw._directory(root)):
+        if reason != "cache":
+            found = None if reason else _raw(root / path, limit)[0]
+            rows[path] = dw._entry(found[0]) if found else "unread"
+    return dw._digest(rows)
+
+
+# ---- A new starting point: what the project changed against what the copy changed ----------------------
+def exact(repo, path):
+    """Whether this very name exists. On Windows a name that differs only in case would open as well."""
+    current = Path(repo)
+    for part in path.split("/"):
+        try:
+            if part not in os.listdir(current):
+                return False
+        except OSError:
+            return False
+        current /= part
+    return True
+
+
+def moved(old, new):
+    """{path: change} for every shareable file that is not the same at both starting points."""
+    def state(baseline, path):
+        return baseline["files"].get(path), baseline["modes"].get(path)
+    return {path: "新增" if path not in old["files"] else "刪除" if path not in new["files"] else "修改"
+            for path in sorted(old["files"].keys() | new["files"].keys()) if state(old, path) != state(new, path)}
+
+
+def _prefixes(path):
+    parts = path.split("/")
+    return [("/".join(parts[:n]), n == len(parts)) for n in range(1, len(parts) + 1)]
+
+
+def same_place(one, other):
+    """Two different paths that cannot both exist everywhere: only the case differs, or one is a folder."""
+    for a, b in zip(_prefixes(one), _prefixes(other)):
+        if fold(a[0]) != fold(b[0]):
+            return False
+        if a != b or a[1]:
+            return True
+    return False
+
+
+def compare(root, old, new):
+    """Return (take, conflicts) for a private clone of the working copy. Nothing is written.
+
+    take lists the paths that only the project changed. A conflict is a path that both sides changed, or a
+    name in the copy that cannot stand next to a new project file.
+    """
+    limit = dw.SnapshotLimits().max_bytes
+    present = {path for path, reason in _walk(root) if not reason}
+    take, conflicts = [], []
+    for path, change in moved(old, new).items():
+        start = (old["files"].get(path), old["modes"].get(path))
+        project = (new["files"].get(path), new["modes"].get(path))
+        mine = (None, None)
+        if path in present:
+            found, reason = _raw(root / path, limit)
+            if reason:
+                raise LedgerError(20, f"{scope_files._shown(path)} {REASONS[reason]}，這次沒有改變任何東西")
+            mine = dw._entry(found[0]), _mode(found[1], start[1] or project[1])
+        # A file that is gone from the copy was never going to be deleted in the project either.
+        if mine == project:
+            continue
+        if mine[0] is None or mine == start:
+            take.append(path)
+        else:
+            conflicts.append(dict(path=path, change=change))
+    names = {}
+    for path in sorted(present.difference(take)):
+        for name, whole in _prefixes(path):
+            names.setdefault(fold(name), {})[name, whole] = path
+    known = {row["path"] for row in conflicts}
+    for path in sorted(new["files"].keys() - old["files"].keys()):
+        for name, whole in _prefixes(path):
+            for other, mine in names.get(fold(name), {}).items():
+                if other != (name, whole) and mine not in known:
+                    known.add(mine)
+                    conflicts.append(dict(path=mine, change="同名", other=path))
+    return take, conflicts
+
+
+def _lines(raw):
+    """Count the lines with their endings, so that a changed line ending counts as a change as well."""
+    if not raw:
+        return Counter()
+    raw += b"" if raw.endswith((b"\n", b"\r")) else b"\r\n" if b"\r\n" in raw else b"\n"
+    return Counter(line for line in raw.splitlines(keepends=True) if line.strip())
+
+
+def not_kept(start, project, mine):
+    """The author's own edits that a merged file does not contain: added lines missing, removed lines back."""
+    start, project, mine = map(_lines, (start, project, mine))
+    lost = [(line, "你加上的") for line, count in project.items() if mine[line] < count - start[line]]
+    lost += [(line, "你刪掉的，又回來了") for line in start if not project[line] and mine[line]]
+    return [(line.decode("utf-8", "replace").strip(), why) for line, why in lost]
+
+
+def advance(root, take, blobs, modes):
+    """Bring the project's own changes into the clone. Deletions first: a folder may have become a file."""
+    for path in take:
+        target = root / path
+        if path not in blobs and os.path.lexists(target):
+            target.unlink()
+            for parent in list(target.relative_to(root).parents)[:-1]:
+                try:
+                    (root / parent).rmdir()
+                except OSError:
+                    break
+    # A file that the project turned into a folder, or the other way round, was removed just above.
+    write(root, {path: blobs[path] for path in take if path in blobs}, modes)
 
 
 def taken(repo, path):

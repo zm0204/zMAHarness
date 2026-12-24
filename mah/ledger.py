@@ -27,6 +27,27 @@ INHERITED = "inherited:"
 # A relay task sends nothing to any model, so no approval is claimed. Its local copy step names the task instead.
 RELAY_EVIDENCE = "relay:"
 RELAY_WRITER = {"adapter": "fake", "model": "mah-relay", "effort_max": "low"}
+
+
+def relay_note(task_id):
+    return f"mah 的本機紀錄（接力 {task_id}）。沒有送給任何模型，不需要也沒有作者核准"
+
+
+def relay_record(grant):
+    """What every output must say about a relay's local copy step, or None for a real authorization."""
+    evidence = grant["approval_evidence"] or ""
+    return relay_note(evidence.removeprefix(RELAY_EVIDENCE)) if evidence.startswith(RELAY_EVIDENCE) else None
+
+
+def without_approval(grant):
+    """The table needs approval columns for every row. Never show them for a step that nobody approved."""
+    note = relay_record(grant)
+    if note is None:
+        return grant
+    kept = {key: value for key, value in grant.items() if key not in ("approved_at", "approved_via", "approval_evidence")}
+    return kept | dict(recorded_at=grant["approved_at"], local_record=note)
+
+
 DISPATCH_SCOPE_FIELDS = {"timeout_seconds", "workspace_path", "task_sha256"}
 BOUND_SCOPE_FIELDS = DISPATCH_SCOPE_FIELDS | {"workspace_identity"}
 # Optional: the snapshot commit a Disposable Worktree card was approved for (spec 2e). Old cards lack it.

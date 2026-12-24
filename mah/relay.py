@@ -2,6 +2,7 @@
 
     start -> (edit the copy) -> test -> verify -> report -> apply | reject
                     takeover at any point, without the previous AI
+                    rebase when the author changed the project meanwhile and wants to go on
 
 Nothing is dispatched and no model is called, so there is no card to approve. The project stays unchanged
 until the author adopts the report. Sealing, checks, independent acceptance, the recorded decision,
@@ -33,6 +34,7 @@ from .worker_result import _mask
 TASK_BYTES = 64 * 1024
 WRITER_SECONDS = 60
 SHOWN = 20
+NOT_KEPT = 200
 FINISHED = ("applied", "rejected")
 WRITING = ("accepted", "recover")
 LABELS = {
@@ -68,6 +70,10 @@ def _copy(manager, view):
 
 def _flags(task_id, lease=None):
     return f" --task-id {task_id}" + (f" --lease {lease}" if lease else "")
+
+
+def _base(manager, view):
+    return _folder(manager, view.task_id) / ("base" if view.number == 1 else f"base-{view.number}")
 
 
 def takeover_command(view):
@@ -255,6 +261,24 @@ def _select(repo, files, folders, reference):
             [dict(path=path, reason=copies.REASONS[reasons[path]]) for path in wanted if reasons[path]], index, heads)
 
 
+def _capture(manager, repo, files, folders, reference):
+    """The project as a starting point: (contents, record). Nothing is written."""
+    selected, left_out, index, heads = _select(repo, files, folders, reference)
+    artifact.check_state_path(manager.database.parent, [*selected, *files], run_id="relay-" + "0" * 32)
+    source, blobs, modes = dw._source(repo, selected, {}, dw.SnapshotLimits())
+    return blobs, dict(source=source, files={path: dw._entry(raw) for path, raw in blobs.items()}, modes=modes,
+                       left_out=left_out, existing=_existing_changes(source, blobs, repo, index, heads, left_out))
+
+
+def _raised(start):
+    """One line for the author when this task may change more than usual, or None."""
+    default = artifact.DeliveryLimits()
+    parts = [f"{value:,} {unit}（預設 {usual:,}）" for value, usual, unit in (
+        (start["max_files"], default.max_changed_paths, "個檔案"),
+        (start["max_lines"], default.max_changed_lines, "行")) if value > usual]
+    return "已調高到 " + "、".join(parts) if parts else None
+
+
 def start(manager, repo, *, task_id, controller, task, files=(), folders=(), plan, reference=None,
           max_files=None, max_lines=None):
     _require(valid_id(IDENTIFIER, task_id) and len(task_id) <= 32,
@@ -287,29 +311,25 @@ def start(manager, repo, *, task_id, controller, task, files=(), folders=(), pla
         if existing:
             raise RelayError(f"任務代號 {task_id} 已經用過，現在由 {existing.controller} 負責。新的工作請換一個代號",
                              code=2, next_step=f"mah relay status --task-id {existing.task_id}")
-        selected, left_out, index, heads = _select(repo, files, folders, reference)
-        artifact.check_state_path(manager.database.parent, [*selected, *files], run_id="relay-" + "0" * 32)
-        source, blobs, modes = dw._source(repo, selected, {}, dw.SnapshotLimits())
+        blobs, record = _capture(manager, repo, files, folders, reference)
+        selected, left_out = list(record["source"]["files"]), record["left_out"]
         writable = [path for path in selected if copies.in_scope(path, files, folders)]
         planned = [path for path in files if path not in blobs]
         shared = [path for path in selected if path not in writable]
         notices = _check_plan(plan, writable + planned, shared, blobs.get)
-        base = {path: dw._entry(raw) for path, raw in blobs.items()}
-        existing_changes = _existing_changes(source, blobs, repo, index, heads, left_out)
-        baseline = dw.canonical(dict(source=source, files=base, modes=modes, left_out=left_out,
-                                     existing=existing_changes))
+        baseline = dw.canonical(record)
         folder, staging = _folder(manager, task_id), storage / (".new-" + task_id)
         copies.remove(staging)
         staging.mkdir(mode=0o700)
         for place in (staging / "base", staging / "copies" / "turn-1"):
             place.mkdir(parents=True)
-            copies.write(place, blobs, modes)
+            copies.write(place, blobs, record["modes"])
         atomic_write(staging / "baseline.json", baseline)
         lease = journal.new_lease(1)
         payload = dict(version=1, task_id=task_id, turn=1, controller=controller, copy="turn-1",
                        lease_sha256=journal.lease_digest(lease), goal=goal, repo=str(repo),
                        repo_identity=dw._identity(repo), files=files, folders=folders, plan=plan,
-                       max_files=limits.max_changed_paths, max_lines=limits.max_changed_lines,
+                       reference=reference, max_files=limits.max_changed_paths, max_lines=limits.max_changed_lines,
                        baseline_sha256=sha256(baseline).hexdigest())
 
         def publish():
@@ -317,13 +337,14 @@ def start(manager, repo, *, task_id, controller, task, files=(), folders=(), pla
             copies.remove(folder)
             staging.rename(folder)
         journal.start(manager.ledger, task_id, payload, publish)
-    view = journal.load(manager.database, task_id)
+    view, raised = journal.load(manager.database, task_id), _raised(payload)
     return dict(
         task_id=task_id, controller=controller, turn=1, lease=lease, workspace=str(_copy(manager, view)),
         goal=_cut(goal, 1200), project=str(repo), allowed=_allowed(payload), new_files=planned,
         limits=dict(files=limits.max_changed_paths, lines=limits.max_changed_lines),
+        **(dict(limits_raised="變更上限" + raised) if raised else {}),
         acceptance=[dict(test_id=t["test_id"], argv=t["argv"], cwd=t["cwd_relative"]) for t in plan],
-        existing_changes=_clip(existing_changes), left_out=_clip(left_out), notices=notices,
+        existing_changes=_clip(record["existing"]), left_out=_clip(left_out), notices=notices,
         message="專案在作者採納前不會改變。只在 workspace 裡修改，改完一段就執行 next_step 記下測試結果。"
                 "換 AI 時，把 takeover_command 整行給下一位",
         takeover_command=takeover_command(view), next_step="mah relay test" + _flags(task_id, lease))
@@ -341,18 +362,29 @@ def _allowed(payload):
 
 
 # ---- Reading progress --------------------------------------------------------------------------------
-def _baseline(manager, view):
-    raw = dw._read(_folder(manager, view.task_id), "baseline.json", 32 * artifact.MIB, check_streams=True)
-    _require(raw is not None and sha256(raw).hexdigest() == view.start["baseline_sha256"],
+def _record_name(number):
+    return "baseline.json" if number == 1 else f"baseline-{number}.json"
+
+
+def _baseline(manager, view, number=None):
+    """The recorded starting point in use, or an earlier one by number."""
+    number = number or view.number
+    raw = dw._read(_folder(manager, view.task_id), _record_name(number), 32 * artifact.MIB, check_streams=True)
+    _require(raw is not None and sha256(raw).hexdigest() == view.baseline_sha256(number),
              "接力開始時的紀錄不見了或被改過，已停下。請先從備份還原", code=20)
     return json.loads(raw)
 
 
-def _project_changes(view, baseline):
-    """Name what moved in the project since the start. Nothing is changed or adopted here."""
-    repo, source = Path(view.start["repo"]), baseline["source"]
+def _same_repo(view):
+    repo = Path(view.start["repo"])
     _require(os.path.isdir(repo) and dw._identity(dw._directory(repo)) == view.start["repo_identity"],
              f"找不到原本的專案 {repo}，或已經換成另一個資料夾", code=20)
+    return dw._directory(repo)
+
+
+def _project_changes(view, baseline):
+    """Name what moved in the project since the starting point in use. Nothing is changed or adopted here."""
+    repo, source = _same_repo(view), baseline["source"]
     changed = []
     for path, record in source["files"].items():
         found, _ = copies._raw(repo / path, dw.SnapshotLimits().max_file_bytes)
@@ -370,11 +402,42 @@ def _project_changes(view, baseline):
     return changed
 
 
-def _require_same_project(view, baseline):
+def rebase_command(view, lease):
+    return "mah relay rebase" + _flags(view.task_id, lease) + " --reason 作者回覆繼續"
+
+
+def _require_same_project(view, baseline, lease, *, adopted_until=None):
     changed = _project_changes(view, baseline)
-    _require(not changed, f"專案在接力開始後有變動，已停下，沒有覆寫。變動的是 {_names(changed)}。"
-             "確認後把專案改回原本的內容就能繼續，不能改回時請作者從現在的內容另開新的接力",
-             code=20, changed_project_files=changed[:SHOWN])
+    if not changed:
+        return
+    text = f"專案在接力開始後有變動，已停下，沒有覆寫。變動的是 {_names(changed)}。"
+    if adopted_until:
+        raise RelayError(text + f"把專案改回原本的內容就能接續寫回。不改回時，這次採納到 {display_time(adopted_until)} 失效，"
+                         "之後可以換到新的起點，再重新驗收", code=20, changed_project_files=changed[:SHOWN])
+    raise RelayError(text + "把變動告訴作者。作者說要繼續時，才執行 rebase_command 換到新的起點，不會動到作者的修改",
+                     code=20, changed_project_files=changed[:SHOWN], rebase_command=rebase_command(view, lease))
+
+
+def _arrived(view, baseline, result):
+    """New project files that took a name this work also wants. Only a new starting point can sort that out."""
+    wanted = [path for path, reason in result.problems if reason == "taken"]
+    if not wanted:
+        return []
+    start = view.start
+    repo = dw._directory(start["repo"])
+    selected = _select(repo, [], start["folders"], [])[0] + [path for path in start["files"] if copies.exact(repo, path)]
+    return [path for path in selected if path not in baseline["files"] and any(
+        copies.same_place(path, name) for name in wanted)]
+
+
+def _stop_on_problems(view, lease, baseline, result, what):
+    if result.problems:
+        details = dict(problems=[dict(path=path, reason=copies.REASONS[reason]) for path, reason in result.problems[:SHOWN]])
+        arrived, more = _arrived(view, baseline, result), ""
+        if arrived:
+            details["rebase_command"] = rebase_command(view, lease)
+            more = f"。{_names(arrived)} 是專案後來新增的，作者說要繼續時，才執行 rebase_command 換到新的起點"
+        raise RelayError(f"{what}，{_problems(result.problems)}{more}", code=20, **details)
 
 
 def _inspect(manager, view, baseline):
@@ -398,7 +461,7 @@ def _inspect(manager, view, baseline):
 def _measure(manager, view, baseline, result):
     if len(result.changed) > artifact.RELAY_CEILING.max_changed_paths:
         return [dict(path=path, action="modify" if path in baseline["files"] else "create") for path in result.changed]
-    return copies.measure(_folder(manager, view.task_id) / "base", baseline["files"], baseline["modes"], result)[0]
+    return copies.measure(_base(manager, view), baseline["files"], baseline["modes"], result)[0]
 
 
 def _size_problem(view, rows, result):
@@ -480,7 +543,7 @@ def _last_test(view, result):
 
 def _ignored_text(paths):
     return (f"{_names(paths)} 被專案的 .gitignore 排除，不會寫回。是測試產物就不用管，是這次的成果就先告訴作者，"
-            "由作者在專案放行後另開新的接力")
+            "由作者在專案的 .gitignore 放行，再換到新的起點")
 
 
 def _decision_steps(view, lease, submission):
@@ -496,7 +559,7 @@ def _reported(view, submission):
                 and view.reported["verification_sha256"] == submission.get("verification_sha256"))
 
 
-def _advice(view, lease, submission, result, last, moved):
+def _advice(view, lease, submission, result, last, moved, arrived=()):
     """(message, next command) for the current holder."""
     phase = submission and submission["phase"]
     flags = _flags(view.task_id, lease)
@@ -513,9 +576,12 @@ def _advice(view, lease, submission, result, last, moved):
             done = f"有檔案在寫回後又被改過，沒有動它們，請作者先處理 {_names(conflicts)}，再執行一次"
         return done, "mah relay recover" + flags
     if moved:
-        return f"專案在接力開始後有變動（{_names(moved)}），現在不能驗收或寫回。請作者確認", status
+        return (f"專案在接力開始後有變動（{_names(moved)}），現在不能驗收或寫回。把變動告訴作者，"
+                "作者說要繼續時，才執行 rebase_command 換到新的起點"), status
     if result.problems:
-        return f"有檔案不能寫回，先處理好。{_problems(result.problems)}", status
+        more = (f"。{_names(arrived)} 是專案後來新增的，作者說要繼續時，才執行 rebase_command 換到新的起點"
+                if arrived else "")
+        return f"有檔案不能寫回，先處理好。{_problems(result.problems)}{more}", status
     if not result.changed:
         return "還沒有任何修改。在 workspace 裡繼續做，改完一段就執行 next_step", "mah relay test" + flags
     if phase == "verified" and submission["candidate_sha256"] == result.digest:
@@ -541,12 +607,15 @@ def progress(manager, view, lease=None):
         task_id=view.task_id, state=LABELS[phase], controller=view.controller, turn=view.turn,
         since=display_time(view.since), goal=_cut(start["goal"], 4000), project=start["repo"],
         allowed=_allowed(start), limits=dict(files=start["max_files"], lines=start["max_lines"]),
+        **(dict(limits_raised="變更上限" + _raised(start)) if _raised(start) else {}),
         acceptance=[dict(test_id=t["test_id"], argv=t["argv"], cwd=t["cwd_relative"]) for t in start["plan"]],
         history=[dict(turn=t["turn"], controller=t["controller"], since=display_time(t["since"])) for t in view.turns],
         notes=None if not view.noted else dict(
             {k: view.noted[k] for k in ("done", "todo", "questions")}, by=view.noted["controller"],
             at=display_time(view.noted["ts"])),
     )
+    if view.rebases:
+        out["starting_point"] = f"第 {view.number} 個，{display_time(view.rebases[-1]['ts'])} 換到專案當時的內容"
     if phase == "applied":
         out["changes"] = _clip(view.submitted["changes"])
         out["message"], out["next_step"] = _advice(view, lease, submission, None, None, None)
@@ -555,6 +624,7 @@ def progress(manager, view, lease=None):
     result = _inspect(manager, view, baseline)
     last = _last_test(view, result)
     moved = [] if phase in FINISHED + WRITING else _project_changes(view, baseline)
+    arrived = [] if phase in FINISHED + WRITING or moved else _arrived(view, baseline, result)
     rows = _measure(manager, view, baseline, result)
     out.update(changes=_clip(rows), last_test=last, existing_changes=_clip(baseline["existing"]),
                left_out=_clip(baseline["left_out"]), problems=[
@@ -568,10 +638,16 @@ def progress(manager, view, lease=None):
         out["size_warning"] = size
     if submission and phase in ("verified", "expired"):
         out["acceptance_valid_until"] = display_time(submission["expires_at"])
-    message, command = _advice(view, lease, submission, result, last, moved)
+    message, command = _advice(view, lease, submission, result, last, moved, arrived)
     if result.ignored:
         message += f"。注意，{_ignored_text(result.ignored)}"
     if mine:
+        late = _late_edits(manager, view)
+        if late:
+            out["previous_workspace"] = late
+            message += "。注意，舊副本 previous_workspace 在換到新的起點後又改過，那些修改不在現在的 workspace 裡，請自己搬過來"
+        if moved or arrived:
+            out["rebase_command"] = rebase_command(view, lease)
         out.update(lease=lease, workspace=str(_copy(manager, view)), message=message, next_step=command)
         if (phase == "verified" and _reported(view, submission) and not moved and not result.problems
                 and submission["candidate_sha256"] == result.digest):
@@ -583,6 +659,17 @@ def progress(manager, view, lease=None):
     if phase not in FINISHED:
         out["takeover_command"] = takeover_command(view)
     return out
+
+
+def _late_edits(manager, view):
+    """The copy that this same holder used before the last new starting point, if it changed afterwards."""
+    if not view.rebases or view.rebases[-1]["turn"] != view.turn:
+        return None
+    previous = view.rebases[-1]["previous"]
+    folder = _folder(manager, view.task_id) / "copies" / previous["copy"]
+    if not os.path.isdir(folder) or copies.fingerprint(folder) == previous["sha256"]:
+        return None
+    return str(folder)
 
 
 def status(manager, task_id, *, lease=None):
@@ -735,7 +822,7 @@ def test(manager, task_id, lease):
         (work / "logs").mkdir(parents=True)
         copy = work / "copy"
         copy.mkdir()
-        base = _folder(manager, view.task_id) / "base"
+        base = _base(manager, view)
         blobs = {path: result.blobs.get(path) if path in result.blobs else dw._read(base, path)
                  for path in result.entries}
         copies.write(copy, blobs, result.modes)
@@ -816,6 +903,175 @@ def _retire(manager, submission):
         service._append(run_id, "invalidated", dict(reason="relay_superseded", observation_sha256=digest(run_id)))
 
 
+# ---- A new starting point ----------------------------------------------------------------------------
+def _conflict(manager, view, old, new, blobs, clone, row):
+    """One file that both sides changed: what the project did, what to do, and what a merge would lose.
+
+    blocked means it cannot go on like this. lost names edits of the author that only the author may give up.
+    """
+    path, start = row["path"], view.start
+    repo = Path(start["repo"])
+    out, blocked, lost = dict(path=path), False, []
+    left = {item["path"]: item["reason"] for item in new["left_out"]}
+    if "other" in row:
+        out.update(project=f"新增了 {row['other']}", do="兩個名稱只差大小寫，或一個是檔案、一個是資料夾，不能同時存在。"
+                                                       "把副本裡的這個檔案換一個名稱")
+        blocked = True
+    elif path in new["files"]:
+        out.update(project="改過這個檔案" if path in old["files"] else "也新增了同名的檔案", project_file=str(repo / path))
+        if copies.in_scope(path, start["files"], start["folders"]):
+            out["do"] = "把 project_file 現在的內容也放進副本的這個檔案，兩邊的修改都要留著"
+            before = dw._read(_base(manager, view), path) if path in old["files"] else None
+            lost = copies.not_kept(before, blobs[path], (clone / path).read_bytes())
+            mode = copies._mode((clone / path).lstat(), new["modes"][path])
+            if path in old["files"] and old["modes"][path] != new["modes"][path] != mode:
+                lost.append(("（執行權限）", "你改過，合併後不一樣"))
+        else:
+            out["do"], blocked = "這個檔案不在可以改的範圍，把副本裡的內容改成和 project_file 一樣", True
+    elif path in left or copies.exact(repo, path):
+        out.update(project=f"現在的版本{left.get(path, copies.REASONS['ignored'])}，不能帶進副本",
+                   do="請作者先處理專案裡的這個檔案，或把副本裡的內容改回 start_file 的樣子")
+        blocked = True
+    else:
+        out.update(project="刪掉了這個檔案", do="把副本裡的這個檔案也刪掉。覺得應該留著時先問作者")
+        lost = [("（整個檔案）", "你刪掉了，副本裡還留著")]
+    if path in old["files"]:
+        out["start_file"] = str(_base(manager, view) / path)
+    return out, blocked, lost
+
+
+def _settle(manager, view, lease, old, new, blobs, clone, conflicts, merged, agreed):
+    """Stop until every file that both sides changed is merged. Return the author's edits that were given up."""
+    if not conflicts:
+        return {}
+    # The confirmation names the project content it was made for, so a later edit of the author cannot slip by.
+    seen = dw._digest(dict(files=new["files"], modes=new["modes"]))
+    command = f"mah relay rebase{_flags(view.task_id, lease)} --merged {seen}"
+    rows, blocked, lost = [], [], {}
+    for row in conflicts:
+        out, stuck, gone = _conflict(manager, view, old, new, blobs, clone, row)
+        rows.append(out)
+        blocked += [row["path"]] if stuck else []
+        if gone:
+            lost[row["path"]] = gone
+    details = dict(conflicts=rows, merged_command=command + " --reason 作者回覆繼續")
+    names = _names(row["path"] for row in rows)
+    if merged != seen:
+        again = "專案在你合併的時候又有變動，請重新核對。" if merged else ""
+        raise RelayError(f"{again}專案和這次的工作都改了 {names}，沒有自動合併，也沒有改變任何東西。"
+                         "照 conflicts 逐一改好目前 workspace 裡的檔案，兩邊的內容都放進去之後，才執行 merged_command 確認",
+                         code=20, **details)
+    _require(not blocked, f"{_names(blocked)} 還沒有處理好，沒有改變任何東西。照 conflicts 的 do 改好再執行 merged_command",
+             code=20, **details)
+    pinned = dw._digest(sorted(lost.items()))
+    if lost and agreed != pinned:
+        total = sum(map(len, lost.values()))
+        shown = [dict(path=path, line=_mask(_HOME.sub("~", line), 200)[0], what=what)
+                 for path, gone in sorted(lost.items()) for line, what in gone]
+        raise RelayError(
+            f"合併後少了作者改過的內容，{_names(sorted(lost))} 共 {total} 處，列在 not_kept。沒有改變任何東西。"
+            "漏掉的就補進副本，再執行 merged_command。兩邊互相衝突、只能留一個時，把 not_kept 給作者看，"
+            "作者同意不保留，才執行 agreed_command，並把 --reason 換成作者的原話",
+            code=20, not_kept=shown[:NOT_KEPT], not_kept_omitted=max(0, len(shown) - NOT_KEPT),
+            agreed_command=f"{command} --author-agreed {pinned} --reason 作者同意不保留", **details)
+    return {path: len(gone) for path, gone in lost.items()}
+
+
+def rebase(manager, task_id, lease, *, reason, merged=None, agreed=None):
+    """Go on from the project as it is now. The project is only read, and the old copy stays as it is.
+
+    Everything is prepared under names that no record mentions yet. One appended row then switches the starting
+    point, the working copy and every older proof together, so an interrupted run changes nothing.
+    """
+    _require(0 < len(reason.strip()) <= 500, "請用 --reason 附上作者的回覆，最多 500 個字", code=2)
+    _require(not dw.SECRET_TEXT.search(reason), "作者的回覆看起來含有密碼或金鑰，沒有記下", code=2)
+    with _holding(manager, task_id, lease, "換到新的起點") as view:
+        submission = _require_open(manager, view, lease)
+        old, start = _baseline(manager, view), view.start
+        repo = _same_repo(view)
+        blobs, new = _capture(manager, repo, start["files"], start["folders"], start.get("reference"))
+        _require(new["source"] != old["source"], "專案和現在的起點一樣，不需要換。這次沒有改變任何東西",
+                 next_step="mah relay status" + _flags(view.task_id, lease))
+        number, folder, current = view.number + 1, _folder(manager, view.task_id), _copy(manager, view)
+        base, copy = folder / f"base-{number}", folder / "copies" / f"base-{number}"
+        copies.remove(base)
+        copies.remove(copy)
+        try:
+            before = copies.fingerprint(current)
+            left = copies.clone(current, copy, repo, start["files"], start["folders"])
+            lost = [path for path in left if path in old["files"]]
+            _require(not lost, f"{_names(lost)} 讀不到或是連結，不能帶到新的副本。先處理好再執行一次，這次沒有改變任何東西", code=20)
+            take, conflicts = copies.compare(copy, old, new)
+            dropped = _settle(manager, view, lease, old, new, blobs, copy, conflicts, merged, agreed)
+            copies.advance(copy, take, blobs, new["modes"])
+            base.mkdir()
+            copies.write(base, blobs, new["modes"])
+            record = dw.canonical(new)
+            atomic_write(folder / _record_name(number), record)
+            _require(not _project_changes(view, new), "專案剛好又有變動，這次沒有改變任何東西。請再執行一次", code=20)
+            if submission:
+                _retire(manager, submission)
+            journal.append(manager.ledger, view.task_id, lease, "rebased", dict(
+                number=number, turn=view.turn, controller=view.controller, copy=copy.name, reason=reason.strip(),
+                baseline_sha256=sha256(record).hexdigest(), previous=dict(copy=view.copy, sha256=before),
+                merged=sorted(row["path"] for row in conflicts), dropped=dropped))
+        except (LedgerError, OSError):
+            copies.remove(copy)
+            copies.remove(base)
+            raise
+        view = journal.load(manager.database, task_id)
+        try:  # As with a takeover, a later problem must not hide the new place to work in.
+            out = progress(manager, view, lease)
+        except (LedgerError, OSError, ValueError) as exc:
+            out = dict(task_id=view.task_id, lease=lease, workspace=str(copy), message=str(exc),
+                       next_step="mah relay status" + _flags(view.task_id, lease))
+    changes = copies.moved(old, new)
+    out["from_project"] = _clip([dict(path=path, change=changes[path]) for path in take])
+    if left:
+        out["not_carried_over"] = _clip(left)
+    out["message"] = ("已換到新的起點，專案沒有被改動。從現在起只在新的 workspace 裡修改，舊副本不會再被採用。"
+                      f"之前的測試、驗收和報告全部作廢，要重新做。{out['message']}")
+    return out
+
+
+def _acceptance_changes(manager, view, baseline):
+    """(label, files) behind the frozen plan that differ from the ones at the very start."""
+    folder, start, used, unknown = _folder(manager, view.task_id), view.start, set(), False
+    first = _baseline(manager, view, 1)
+    for record, root in ((first, folder / "base"), (baseline, _base(manager, view))):
+        shared = [path for path in record["files"] if not copies.in_scope(path, start["files"], start["folders"])]
+        try:
+            unknown |= bool(acceptance_paths.check(start["plan"], [], shared, lambda path: dw._read(root, path), used=used))
+        except LedgerError:
+            unknown = True
+    beside = tuple(path.rpartition("/")[0] + "/" for path in used if "/" in path)
+    return "可能影響驗收的檔案" if unknown else "驗收用的檔案", [
+        path + ("（已刪除）" if change == "刪除" else "") for path, change in copies.moved(first, baseline).items()
+        if not copies.in_scope(path, start["files"], start["folders"])
+        and (unknown or path in used or path.startswith(beside))]
+
+
+def _rebase_lines(manager, view, baseline, rows):
+    """What the author has to know about a changed starting point, or nothing."""
+    if not view.rebases:
+        return []
+    count = len(copies.moved(_baseline(manager, view, 1), baseline))
+    lines = [f"新的起點　開始後專案有變動（{f'{count} 個檔案' if count else '新的提交或 Git 狀態'}），"
+             f"已在 {display_time(view.rebases[-1]['ts'])} 換到新的起點，重新驗收過"]
+    changed = {row["path"] for row in rows}
+    both = sorted({path for item in view.rebases for path in item["merged"]} & changed)
+    if both:
+        lines.append(f"兩邊都改過　{_names(both, 5)}，AI 已合併。上面的行數是和專案現在的內容比，請看修補檔")
+    dropped = {path: sum(item["dropped"].get(path, 0) for item in view.rebases)
+               for item in view.rebases for path in item["dropped"]}
+    if dropped:
+        lines.append(f"沒有保留　照你的回覆，{_names(sorted(dropped), 5)} 有 {sum(dropped.values())} 處你改過的內容沒有留下")
+    label, tests = _acceptance_changes(manager, view, baseline)
+    if tests:
+        lines.append(f"{label}　開始後有變動，驗收用的是新版本　{_names(tests, 5)}")
+    return lines
+
+
 def _seal(manager, view, lease, baseline, result, rows):
     """Repeat the change on a fresh project snapshot through the existing local writer, then seal and check it."""
     with closing(connect_read_only(manager.database)) as db:
@@ -885,16 +1141,15 @@ def verify(manager, task_id, lease):
     with _holding(manager, task_id, lease, "驗收") as view:
         submission = _require_open(manager, view, lease)
         baseline = _baseline(manager, view)
-        _require_same_project(view, baseline)
+        _require_same_project(view, baseline, lease)
         result = _inspect(manager, view, baseline)
-        _require(not result.problems, f"不能驗收，{_problems(result.problems)}", code=20, problems=[
-            dict(path=path, reason=copies.REASONS[reason]) for path, reason in result.problems[:SHOWN]])
+        _stop_on_problems(view, lease, baseline, result, "不能驗收")
         _require(result.changed, "還沒有任何修改，沒有東西可以驗收", next_step="mah relay status" + _flags(task_id, lease))
         rows = _measure(manager, view, baseline, result)
         size = _size_problem(view, rows, result)
         _require(size is None, size, code=16)
         _check_plan(view.start["plan"], result.changed, [p for p in result.entries if p not in result.blobs],
-                    lambda path: result.blobs.get(path) or dw._read(_folder(manager, view.task_id) / "base", path))
+                    lambda path: result.blobs.get(path) or dw._read(_base(manager, view), path))
         same = submission and submission["candidate_sha256"] == result.digest
         if same and submission["phase"] == "verified":
             tests, run_id = submission["tests"], submission["run_id"]
@@ -934,6 +1189,8 @@ def _report_text(view, submission, rows, patch, existing, warnings):
                      f"　+{row['added_lines']} −{row['deleted_lines']}{mark}")
     if len(rows) > 10:
         lines.append(f"　另有 {len(rows) - 10} 個檔案，見修補檔")
+    if _raised(start):
+        lines.append("變更上限　" + _raised(start))
     tests = "、".join(t["test_id"] for t in submission["tests"])
     lines.append(f"獨立驗收　全部通過（{_short(tests, 80)}），有效到 {display_time(submission['expires_at'])}")
     notes = view.noted
@@ -942,7 +1199,7 @@ def _report_text(view, submission, rows, patch, existing, warnings):
         text = "；".join(_short(item, 80) for item in items[:3]) + (f"；另有 {len(items) - 3} 則" if len(items) > 3 else "")
         lines.append(f"{label}　{text or ('沒有' if notes else 'AI 沒有留下說明')}")
     if existing:
-        lines.append(f"開始前已有　{len(existing)} 個檔案的未提交修改，沒有算在上面")
+        lines.append(f"{'換起點時' if view.rebases else '開始前'}已有　{len(existing)} 個檔案的未提交修改，沒有算在上面")
     lines += warnings
     lines += [f"修補檔　{patch}", "專案還沒有改變。請回覆「採納並套用」或「拒絕」"]
     return "\n".join(lines)
@@ -958,9 +1215,9 @@ def _current(manager, view, lease):
     _require(phase == "verified", "還沒有通過獨立驗收", next_step=again)
     _require(timestamp(manager.ledger.clock()) >= submission["verified_at"], "系統時間早於驗收時間，請先校正時間")
     baseline = _baseline(manager, view)
-    _require_same_project(view, baseline)
+    _require_same_project(view, baseline, lease)
     result = _inspect(manager, view, baseline)
-    _require(not result.problems, f"不能寫回，{_problems(result.problems)}", code=20)
+    _stop_on_problems(view, lease, baseline, result, "不能寫回")
     if result.digest != submission["candidate_sha256"]:
         raise RelayError("驗收之後工作副本又改過，不能採納舊的那份，請重新驗收", next_step=again)
     return submission, baseline, result
@@ -982,8 +1239,11 @@ def report(manager, task_id, lease):
                  == {c["path"]: (c["action"], c["added_lines"], c["deleted_lines"]) for c in receipt["changes"]},
                  "變更清單和封存內容不符，已停下", code=20)
         patch = sealed.path / "artifact.patch"
-        overlap = [row["path"] for row in baseline["existing"] if row["path"] in {r["path"] for r in rows}]
-        warnings = [f"這些檔案開始前就改過，寫回後會同時保留兩邊的修改　{_names(overlap, 5)}"] if overlap else []
+        merged = {path for item in view.rebases for path in item["merged"]}
+        overlap = [row["path"] for row in baseline["existing"] if row["path"] in {r["path"] for r in rows} - merged]
+        warnings = _rebase_lines(manager, view, baseline, rows)
+        if overlap:
+            warnings.append(f"這些檔案{'換起點' if view.rebases else '開始'}前就改過，寫回後會同時保留兩邊的修改　{_names(overlap, 5)}")
         if result.ignored:
             warnings.append(f"沒有寫回　{_names(result.ignored, 5)}，被專案的 .gitignore 排除")
         text = _report_text(view, submission, rows, patch, baseline["existing"], warnings)
@@ -1102,7 +1362,7 @@ def recover(manager, task_id, lease):
         _require(phase in WRITING, "沒有中斷的寫回，不需要復原", next_step="mah relay status" + _flags(task_id, lease))
         if phase == "accepted":
             baseline = _baseline(manager, view)
-            _require_same_project(view, baseline)
+            _require_same_project(view, baseline, lease, adopted_until=submission["expires_at"])
             for row in view.submitted["changes"]:
                 _require(row["action"] != "create" or not copies.taken(view.start["repo"], row["path"]),
                          f"{row['path']} {copies.REASONS['taken']}", code=20)
@@ -1148,6 +1408,10 @@ def add_commands(groups):
     memo.add_argument("--done", action="append", default=[], help="做完的事，可重複")
     memo.add_argument("--todo", action="append", default=[], help="沒做完的事，會寫進報告，可重複")
     memo.add_argument("--question", action="append", default=[], help="有疑問的事，會寫進報告，可重複")
+    again = action("rebase", "專案在開始後有變動，作者說要繼續時執行。換到專案現在的內容，保留做到一半的修改")
+    again.add_argument("--reason", required=True, help="作者要你繼續的回覆")
+    again.add_argument("--merged", metavar="SHA256", help="兩邊都改過的檔案都合併好之後，照 merged_command 填，確認並繼續")
+    again.add_argument("--author-agreed", metavar="SHA256", help="作者看過 not_kept 並同意不保留時，照 agreed_command 填")
     action("test", "用驗收計畫測目前的內容並記下結果，下一位看得到")
     action("verify", "封存目前的內容並獨立驗收。沒過或過期可以再驗收")
     action("report", "產生一個畫面看得完的報告，交給作者決定")
@@ -1185,6 +1449,9 @@ def command(manager, args, *, mode="codex_prompt", confirm=None):
         return takeover(manager, args.task_id, from_turn=args.from_turn, controller=args.controller), 0
     if name == "note":
         return note(manager, args.task_id, args.lease, done=args.done, todo=args.todo, questions=args.question), 0
+    if name == "rebase":
+        return rebase(manager, args.task_id, args.lease, reason=args.reason, merged=args.merged,
+                      agreed=args.author_agreed), 0
     if name in ("test", "verify"):
         result = (test if name == "test" else verify)(manager, args.task_id, args.lease)
         return result, 30 if "failures" in result else 0

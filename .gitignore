@@ -465,3 +465,4 @@
 !/tests/v2/test_relay.py
 !/tests/v2/test_relay_docs.py
 !/tests/v2/test_relay_interrupt.py
+!/tests/v2/test_relay_rebase.py

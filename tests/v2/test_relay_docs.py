@@ -53,7 +53,8 @@ class RelayDocsTests(unittest.TestCase):
         for words in ("接手", "換你做", "額度快沒了", "不主動推銷"):
             self.assertIn(words, skill)
         lines = re.findall(r"python -B -m mah (relay .+)", guide)
-        self.assertGreaterEqual(len(lines), 4)
+        self.assertTrue(any(line.startswith("relay rebase ") for line in lines))
+        self.assertGreaterEqual(len(lines), 5)
         for line in lines:
             words = [word.strip('"') for word in line.split()]
             args, extra = parser().parse_known_args(words)

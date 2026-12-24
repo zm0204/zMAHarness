@@ -174,7 +174,7 @@ $r.text
 Invoke-Expression $r.decision_steps.apply
 ```
 
-這一版不支援刪除和改名。完整步驟見 [接力指南](.agents/skills/zmaharness/references/relay.md)。
+過程中你改了專案也沒關係。它會停下來列出變動，你說要繼續，AI 就換到專案現在的內容接著做，你的修改不會被蓋掉。這一版不支援刪除和改名。完整步驟見 [接力指南](.agents/skills/zmaharness/references/relay.md)。
 
 ### 在任意專案協作
 

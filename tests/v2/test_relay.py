@@ -113,6 +113,37 @@ class RelayFlowTests(RelayCase):
         self.assertEqual(self.do("status")["state"], "已寫回")
         self.assertEqual(self.mah("list", "--all")["tasks"][0]["state"], "已寫回")
 
+    def test_no_output_claims_an_approval_that_never_happened(self):
+        from contextlib import redirect_stdout
+        import io
+        from mah.cli import main
+
+        def shown(*argv):
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(main(["--config", str(self.config), *argv]), 0)
+            return out.getvalue()
+        self.begin()
+        report = self.to_report()
+        saved = self.view().submitted
+        run_id, note = saved["run_id"], "mah 的本機紀錄（接力 demo）。沒有送給任何模型，不需要也沒有作者核准"
+        commands = (("audit", run_id), ("audit", run_id, "--json"), ("status", run_id), ("grant", "list"),
+                    ("grant", "show", saved["grant_id"]), ("card", "show", saved["card_id"]),
+                    ("card", "show", saved["card_id"], "--json"))
+        for decided in (False, True):
+            for command in commands:
+                with self.subTest(command=command[:2], decided=decided):
+                    text = shown(*command)
+                    self.assertIn(note, text)
+                    for claim in ("核准 Grant", "使用者明確要求", "codex_prompt", "approved", "APPROVED", "合成 Worker"):
+                        self.assertNotIn(claim, text)
+            rows = json.loads(shown("audit", run_id, "--json"))["timeline"]
+            # The author appears only where the author really decided.
+            self.assertEqual({row["kind"] for row in rows if row["actor"] == "user"},
+                             {"decision", "run_state"} if decided else set())
+            if not decided:
+                self.decide("apply", report)
+        self.assertIn("user  接受並套用交付（作者回覆）", shown("audit", run_id))
+
     def test_generic_commands_cannot_go_around_the_relay(self):
         self.begin()
         self.edit()
@@ -407,13 +438,15 @@ class RelayRefusalTests(RelayCase):
         self.assertIsNone(self.view().submitted)
 
     def test_author_can_raise_the_limits_at_the_start_only_for_relay(self):
-        self.begin("--max-files", "40", "--max-lines", "9000")
+        started = self.begin("--max-files", "40", "--max-lines", "9000")
+        self.assertEqual(started["limits_raised"], "變更上限已調高到 40 個檔案（預設 20）、9,000 行（預設 2,000）")
         self.edit()
         for n in range(30):
             self.put(self.copy, f"src/many/m{n}.py", b"A = 1\n" * 100)
         self.do("verify")
         report = self.do("report")
         self.assertIn("32 個檔案，+3003", report["text"])
+        self.assertIn("\n變更上限　已調高到 40 個檔案（預設 20）、9,000 行（預設 2,000）\n", report["text"])
         self.assertLessEqual(len(report["text"].splitlines()), 24)
         self.decide("apply", report)
         self.assertEqual(len(list((self.repo / "src/many").iterdir())), 30)
@@ -421,6 +454,12 @@ class RelayRefusalTests(RelayCase):
         with self.assertRaises(LedgerError):
             _limits(DeliveryLimits(max_changed_paths=21))
         self.begin("--max-files", "501", task="other", code=2)
+
+    def test_only_a_limit_that_was_really_raised_is_mentioned(self):
+        self.assertNotIn("limits_raised", self.begin("--max-files", "20", "--max-lines", "100"))
+        self.assertNotIn("變更上限", self.to_report()["text"])
+        self.assertEqual(self.begin("--max-files", "10", "--max-lines", "2001", task="other")["limits_raised"],
+                         "變更上限已調高到 2,001 行（預設 2,000）")
 
     def test_start_refuses_what_could_never_be_accepted(self):
         self.assertIn("tests/check.py", self.begin(scope=("--dir", "."), code=2)["error"])

@@ -22,7 +22,7 @@ from .ledger import (BRAND_NAME, DELEGATE_TEMPLATE, DESKTOP_APPROVAL_EVIDENCE, D
                      EFFORT_LEVELS, IDENTIFIER,
                      READ_ONLY_TEMPLATES, RUN_ID, SHA256, SNAPSHOT_HEAD_FIELD, SUGGESTION_CARD_TITLE, TARGET_ID,
                      GrantLedger, LedgerError, TEMPLATE_TIMEOUTS, TEMPLATES, timestamp, utc_now, valid_id,
-                     validate_trigger_evidence)
+                     relay_note, validate_trigger_evidence, without_approval)
 from .preflight import require_unsandboxed_dispatch
 from .proposal import MAX_PROMPT_BYTES
 from .run_manager import RECOVERABLE_STATES, RunManager, check_write_task
@@ -523,8 +523,20 @@ def prepare_delegate(args, config):
     print(card_text)
 
 
+def _relay_card(content):
+    """What to say about a card that mah recorded for a relay. Nobody was asked to approve it."""
+    task = (content.get("delivery_scope") or {}).get("relay_task")
+    return relay_note(task["task_id"]) if task else None
+
+
 def show_card(card, database=None, config_path=None):
     content = json.loads(card["content_json"])
+    local = _relay_card(content)
+    if local:
+        writes = "、".join(path for path in sorted(content["delivery_scope"]["write_scope"]))
+        print(f"【接力的本機紀錄】{card['card_id']}\n{local}\n範圍：{content['repo_root']}\n變更的檔案：{writes}\n"
+              f"SHA-256 {card['content_sha256']}")
+        return
     if DELEGATE_TEMPLATE in content["allowed_templates"] and "delivery_scope" in content:
         if (content["trigger_ids"], content["prepare_mode"]) not in ((["T4"], "card"), (["T5"], "explicit")):
             raise LedgerError(2, "委派實作需要 T4 或 T5 派工與綁定範圍")
@@ -555,7 +567,7 @@ def show_card(card, database=None, config_path=None):
 def grant_view(row, config_path=None, database=None):
     if row is None:
         raise LedgerError(2, "找不到 Grant")
-    grant = dict(row)
+    grant = without_approval(dict(row))
     for key in ("allowed_templates", "allowed_targets"):
         grant[key] = json.loads(grant[key])
     scope = grant.pop("dispatch_scope_json")
@@ -617,7 +629,8 @@ def _relay_output(result, config, args):
     """The next AI may start anywhere, so every command names the settings file in full when one was given."""
     path = os.path.abspath(args.config) if args.config is not None else None
     for row in (result, result.get("decision_steps", {}), *result.get("tasks", [])):
-        for key in ("next_step", "takeover_command", "apply", "reject"):
+        for key in ("next_step", "takeover_command", "rebase_command", "merged_command", "agreed_command", "apply",
+                    "reject"):
             if isinstance(row.get(key), str):
                 row[key] = _command_hint(row[key], path)
     output(result)
@@ -1349,8 +1362,10 @@ def main(argv=None):
                 raise LedgerError(2, "找不到派工卡")
             if args.action == "show" and args.json:
                 from .import_context import display
-                joint = json.loads(card["content_json"]).get("delivery_scope", {}).get("joint_task", {})
-                output(dict(card) | display(ledger.database, joint, full=True))
+                content = json.loads(card["content_json"])
+                joint, local = content.get("delivery_scope", {}).get("joint_task", {}), _relay_card(content)
+                output(dict(card) | display(ledger.database, joint, full=True)
+                       | (dict(status="RECORDED", local_record=local) if local else {}))
             else:
                 show_card(card, ledger.database, args.config)
         elif args.action == "approve":

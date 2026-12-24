@@ -9,7 +9,7 @@ from . import delegate_workspace as dw
 from .db import connect_read_only
 from .delivery_artifact import SealedDelivery, verify_delivery
 from .delivery_ledger import DeliveryLedger, _events, project
-from .ledger import READ_ONLY_TEMPLATES, RUN_ID, LedgerError, valid_id
+from .ledger import READ_ONLY_TEMPLATES, RUN_ID, LedgerError, valid_id, without_approval
 from .run_manager import _read
 from .time_display import display_time
 from .worker_result import failure, failure_text, model_view, reported, usage, usage_text
@@ -52,10 +52,15 @@ def _timeline(card, grant, run_events, delivery_events):
         return dict(ts=ts, actor=actor, kind=kind, message=" ".join(message.splitlines()),
                     from_state=from_state, to_state=to_state)
 
-    if card:
+    local = (grant or {}).get("local_record")
+    step = "本機步驟" if local else "派工"
+    if local:
+        rows.append(entry(grant["recorded_at"], "mah", "local_record", f"{local}。紀錄 {grant['grant_id']}"))
+        rows.append(entry(grant["expires_at"], "mah", "local_record_deadline", "這筆本機紀錄的期限"))
+    if card and not local:
         rows.append(entry(card["created_at"], "controller", "card_created",
                           f"建立卡片 {card['card_id']}，目前狀態 {card['status']}"))
-    if grant:
+    if grant and not local:
         rows.append(entry(grant["approved_at"], "user", "grant_approved",
                           f"核准 Grant {grant['grant_id']}（{grant['approved_via']}），"
                           f"目前已使用 {grant['used_dispatches']}/{grant['max_dispatches']} 次，狀態 {grant['status']}"))
@@ -64,7 +69,7 @@ def _timeline(card, grant, run_events, delivery_events):
     for event in run_events:
         detail = json.loads(event["detail_json"]) if event["detail_json"] else {}
         previous, target = event["from_state"], event["to_state"]
-        message = f"派工狀態 {previous} → {target}" if previous else f"建立派工，狀態 {target}"
+        message = f"{step}狀態 {previous} → {target}" if previous else f"建立{step}，狀態 {target}"
         reason = detail.get("reason")
         if detail.get("acceptance_to"):
             message = f"更新驗收狀態為 {detail['acceptance_to']}"
@@ -226,10 +231,16 @@ def audit_run(database, run_id):
             raise LedgerError(2, f"找不到 Run {run_id}")
         observed, run = run, {key: run[key] for key in run.keys() if key not in ("launched_at", "model_requested")}
         grant = db.execute("SELECT grant_id, card_id, status, approved_at, approved_via, used_dispatches, "
-                           "max_dispatches, expires_at FROM grants WHERE grant_id=?", (run["grant_id"],)).fetchone()
+                           "max_dispatches, expires_at, approval_evidence FROM grants WHERE grant_id=?", (run["grant_id"],)).fetchone()
         card_row = grant and db.execute("SELECT card_id, created_at, status, content_json, content_sha256 FROM cards WHERE card_id=?",
                                         (grant["card_id"],)).fetchone()
         card = {k: card_row[k] for k in ("card_id", "created_at", "status")} if card_row else None
+        if grant:
+            grant = without_approval(dict(grant))
+            if "local_record" in grant:
+                card = card and card | dict(status="RECORDED")
+            else:
+                del grant["approval_evidence"]
         joint_task = None
         if card_row and card_row["content_json"]:
             try:
@@ -293,13 +304,15 @@ def audit_run(database, run_id):
 def format_audit(report):
     run, delivery = report["run"], report["delivery"]
     worker = "合成 Worker" if run["adapter"] == "fake" else run["adapter"]
-    lines = [f"派工 {run['run_id']}（{worker}／{run['template']}）",
-             f"帳本紀錄的狀態：派工 {run['state']}，驗收 {run['acceptance_status']}"]
+    local = (report["grant"] or {}).get("local_record")
+    step = "本機步驟" if local else "派工"
+    lines = [f"接力的本機步驟 {run['run_id']}\n{local}" if local else f"派工 {run['run_id']}（{worker}／{run['template']}）",
+             f"帳本紀錄的狀態：{step} {run['state']}，驗收 {run['acceptance_status']}"]
     final = report.get("integration")
     if final:
         lines[-1] = f"帳本紀錄的狀態：派工 {run['state']}"
     if run["state_reason"]:
-        lines[-1] += f"（派工原因 {run['state_reason']}）"
+        lines[-1] += f"（{step}原因 {run['state_reason']}）"
     if final:
         verified = "通過" if final["verified"] else "未通過或尚未驗收"
         lines.append(f"整合 Run {final['run_id']}　獨立驗收 {verified}，作者決定 {final['accepted']}"
@@ -313,7 +326,7 @@ def format_audit(report):
             lines.append(f"保留的 Worker 輸出（已遮蔽，只供查閱，不是成果）：{why['output_path']}")
         elif "output_error" in why:
             lines.append(why["output_error"])
-        else:
+        elif not local:
             lines.append("這次沒有保留 Worker 輸出")
     if report.get("proposal"):
         copy = report["proposal"]

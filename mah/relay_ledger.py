@@ -19,7 +19,7 @@ from .ledger import (DELEGATE_TEMPLATE, IDENTIFIER, RELAY_EVIDENCE, RELAY_WRITER
                      timestamp, valid_id)
 from .time_display import display_time
 
-KINDS = {"started", "taken", "tested", "noted", "submitted", "reported"}
+KINDS = {"started", "taken", "rebased", "tested", "noted", "submitted", "reported"}
 _TABLE = (
     """CREATE TABLE IF NOT EXISTS relay_events (
         task TEXT NOT NULL, seq INTEGER NOT NULL CHECK (seq > 0), ts TEXT NOT NULL, kind TEXT NOT NULL,
@@ -54,6 +54,15 @@ class View:
     noted: dict | None
     submitted: dict | None
     reported: dict | None
+    rebases: tuple
+
+    @property
+    def number(self):
+        """Which starting point is in use. The first one is recorded with the start itself."""
+        return len(self.rebases) + 1
+
+    def baseline_sha256(self, number):
+        return (self.rebases[number - 2] if number > 1 else self.start)["baseline_sha256"]
 
     def holds(self, lease):
         return isinstance(lease, str) and compare_digest(sha256(lease.encode()).hexdigest(), self.lease_sha256)
@@ -80,7 +89,7 @@ def _rows(db, where="", values=()):
 
 
 def _project(rows):
-    turns, latest = [], {}
+    turns, latest, rebases = [], {}, []
     try:
         for number, row in enumerate(rows, 1):
             payload = json.loads(row["payload_json"])
@@ -91,11 +100,19 @@ def _project(rows):
                     raise ValueError
                 turns.append({name: payload[name] for name in ("turn", "controller", "copy", "lease_sha256")}
                              | {"since": row["ts"]})
+            if row["kind"] == "rebased":
+                if payload["number"] != len(rebases) + 2 or payload["turn"] != len(turns):
+                    raise ValueError
+                rebases.append(payload | {"ts": row["ts"]})
+                turns[-1]["copy"] = payload["copy"]
+                # Everything proved about the old starting point ends here, in the same recorded step.
+                for name in ("tested", "submitted", "reported"):
+                    latest.pop(name, None)
             latest[row["kind"]] = payload | {"seq": number, "ts": row["ts"]}
         start, last = latest["started"], turns[-1]
         return View(start["task_id"], len(rows), last["turn"], last["controller"], last["since"],
                     last["lease_sha256"], last["copy"], start, tuple(turns),
-                    *(latest.get(name) for name in ("tested", "noted", "submitted", "reported")))
+                    *(latest.get(name) for name in ("tested", "noted", "submitted", "reported")), tuple(rebases))
     except (KeyError, TypeError, ValueError, IndexError) as exc:
         raise LedgerError(20, "接力紀錄不完整或被改過，已停下。請先從備份還原完整帳本") from exc
 

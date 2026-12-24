@@ -47,7 +47,7 @@ python -B -m mah relay start --repo <專案根目錄> --task-id <代號> --task-
   [{"test_id": "unit", "argv": ["python", "-B", "-m", "unittest", "discover", "-s", "tests"]}]
   ```
 
-- 上限預設 20 個檔案、2,000 行。作者同意時，在開始時用 `--max-files`、`--max-lines` 調高。
+- 上限預設 20 個檔案、2,000 行。作者同意時，在開始時用 `--max-files`、`--max-lines` 調高。有調高時，把 `limits_raised` 那一行告訴作者。
 - 其他可分享的已追蹤檔案會一起帶進副本，讓測試能跑。沒帶進去的列在 `left_out`。
 
 把 `goal`、`allowed`、`acceptance` 告訴作者。`takeover_command` 也給作者，下一位 AI 要用。
@@ -75,7 +75,25 @@ python -B -m mah relay note --task-id <代號> --lease <租約> --done "..." --t
 4. 設定是 `manual_cli` 時，把那一行交給作者，由作者在自己的終端機執行並輸入確認碼。
 5. 寫回不會自動提交。
 
-驗收後副本、專案或報告有任何變動，舊報告就不能採納。專案有變動時會寫出是哪些檔案，由作者決定要改回去，還是從現在的內容另開新的接力。
+驗收後副本、專案或報告有任何變動，舊報告就不能採納。
+
+## 作者在過程中改了專案
+
+指令會停下，寫出變動了哪些檔案，並附上 `rebase_command`。這不是可以自己照貼的 `next_step`。先把變動告訴作者，作者說要繼續才執行，並把 `--reason` 換成作者的原話。
+
+```text
+python -B -m mah relay rebase --task-id <代號> --lease <租約> --reason "作者回覆繼續"
+```
+
+它只讀專案，不會改到作者的任何東西。成功後改用回傳的新 `workspace`，舊副本不再採用。你做到一半的修改和筆記都還在，之前的測試、驗收和報告全部作廢，要重新做。`from_project` 是從專案帶進來的變動。
+
+兩邊改到同一個檔案時不會自動合併，它會停下，什麼都不改。
+
+1. 照 `conflicts` 逐一處理目前 `workspace` 裡的檔案。`project_file` 是作者現在的內容，`start_file` 是起點的內容，`do` 是要怎麼做。兩邊的修改都要留著。
+2. 全部放好後，執行 `merged_command` 確認。作者又改了專案時要重新核對一次。
+3. 合併後少了作者改過的內容，會再停下並列在 `not_kept`。漏掉的就補回去。兩邊互相衝突、只能留一個時，把 `not_kept` 給作者看，作者同意不保留，才執行 `agreed_command`，並把 `--reason` 換成作者的原話。
+
+可改範圍和驗收計畫不會變。作者改過驗收用的測試檔時，會用新的版本，報告裡會寫明。
 
 ## 中途停掉
 

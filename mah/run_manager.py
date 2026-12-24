@@ -17,10 +17,10 @@ from .catalog import load_catalog
 from .context_bundle import _head, bundle_manifest
 from .db import connect, transaction
 from .executable_path import refuse_inside_roots
-from .ledger import (READ_ONLY_TEMPLATES, BUSY_QUERY, RUN_ID, SHA256, SNAPSHOT_HEAD_FIELD, TARGET_ID, TEMPLATE_TIMEOUTS,
+from .ledger import (READ_ONLY_TEMPLATES, BUSY_QUERY, RELAY_WRITER, RUN_ID, SHA256, SNAPSHOT_HEAD_FIELD, TARGET_ID, TEMPLATE_TIMEOUTS,
                      EXECUTION_TERMINAL_STATES as TERMINAL_STATES,
                      LedgerError, _approved_scope, _team_kind, dump, event, execution_busy, grant_failure, path_identity,
-                     require_dispatch_scope, timestamp, valid_id)
+                     relay_record, require_dispatch_scope, timestamp, valid_id)
 from .process_identity import probe_process
 from .worker_result import annotate
 
@@ -1133,6 +1133,11 @@ class RunManager:
             if process_status == "missing" and state == "SUBMISSION_UNKNOWN":
                 process_status, process = self._last_process(db, run, "LAUNCHING")
             summary["process_evidence"] = {"status": process_status, "recorded": process}
+        if run["model_requested"] == RELAY_WRITER["model"]:
+            grant = db.execute("SELECT approval_evidence FROM grants WHERE grant_id=?", (run["grant_id"],)).fetchone()
+            note = grant and relay_record(grant)
+            if note:
+                summary["local_record"] = note
         # Labels, failure explanations and usage are read from local evidence, never stored in the ledger.
         return summary | annotate(self.root / run["run_id"], run, self.ledger.clock())
 

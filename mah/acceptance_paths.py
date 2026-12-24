@@ -305,10 +305,11 @@ def _discover_pytest(project, args, refuse):
     return chosen, hooks
 
 
-def check(plan, writable, shared, read=None):
+def check(plan, writable, shared, read=None, *, used=None):
     """Refuse a plan that runs a participant's file. Return the notices the author must see on the card.
 
     read returns the bytes of a listed project file. It is only used for read-only pytest settings.
+    A set passed as used collects every listed file that the plan was found to run or read.
     """
     writes = set(map(_key, writable))
     unknown, empty = [], []
@@ -317,6 +318,8 @@ def check(plan, writable, shared, read=None):
         project = _Project([*writable, *shared], item.get("cwd_relative", "."), read)
 
         def refuse(names, *, settings=False):
+            if used is not None:
+                used.update(project.names[name] for name in names if name in project.names)
             if names & writes:
                 listed = "、".join(sorted(project.names[name] for name in names & writes))
                 raise LedgerError(2, f"獨立驗收 {test_id} 會用到主控或 Worker 可以修改的檔案 {listed}，"

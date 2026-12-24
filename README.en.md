@@ -174,7 +174,7 @@ $r.text
 Invoke-Expression $r.decision_steps.apply
 ```
 
-Deleting and renaming files are not supported yet. See the [relay guide](.agents/skills/zmaharness/references/relay.md) (Chinese) for every step. Command messages and the report are in Chinese.
+You can keep editing the project meanwhile. The relay stops and lists what changed, and when you say so the AI goes on from the current content without overwriting your edits. Deleting and renaming files are not supported yet. See the [relay guide](.agents/skills/zmaharness/references/relay.md) (Chinese) for every step. Command messages and the report are in Chinese.
 
 ### Collaborating in any project
 
