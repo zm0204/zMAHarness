@@ -1166,6 +1166,10 @@ def assess_joint_task(observation):
                 reasons.append(result_error)
             elif worker_ws_state == "invalid":
                 worker_state = "invalid_workspace"
+            elif worker_ws_state == "unavailable":
+                # The project changed before this result was sealed. That says nothing about the Worker.
+                worker_state = "unverified"
+                reasons.append("Worker result cannot be checked until the project matches the card")
             elif worker_ws_state == "pending":
                 worker_state = "completed_no_changes"
                 reasons.append("Worker completed without supplying file changes")
@@ -1311,6 +1315,8 @@ def inspect_joint_task(manager, storage, *, card_id=None, grant_id=None):
         try:
             sealed_receipt = artifact.verify_delivery(candidate_sealed)
             sealed_worker = candidate_sealed
+            worker_changes = tuple(sorted(change["path"] for change in sealed_receipt["changes"]))
+            worker_ws_state = "ready"
         except (LedgerError, OSError, ValueError) as exc:
             worker_delivery_error = f"Worker sealed delivery verification failed: {exc}"
 

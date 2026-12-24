@@ -151,7 +151,7 @@ class AuthorCommands(unittest.TestCase):
                 sent = self.joint.mah("joint", "handoff", *args, "--controller", "first", "--to", "next",
                                       "--operation-id", "move")
                 args.extend(["--controller", "next", "--lease", sent["lease"]])
-            self.assertEqual(self.joint.mah("joint", "accept", *args)["next"], "acceptance_failed")
+            self.assertEqual(self.joint.mah("joint", "accept", *args, expect=30)["next"], "acceptance_failed")
             with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
                 code = cli.main(["--config", str(self.c.config), "joint", "reject", *args, *DECIDE])
             self.assertEqual(code, 10, out.getvalue() + err.getvalue())
