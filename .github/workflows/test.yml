@@ -8,100 +8,44 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  windows:
+    name: Windows (${{ matrix.shard }}/8)
     runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Offline tests
+        run: python -B tests/run_all.py -j 4 --shard ${{ matrix.shard }}/8
+
+  windows-symlink:
+    name: Windows symlink regression
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Must run, not skip
+        run: |
+          Get-ChildItem Env:GIT_CONFIG* | Remove-Item
+          python -B -c "import sys, unittest; sys.path.insert(0, 'tests/v2'); suite = unittest.defaultTestLoader.loadTestsFromName('test_context_bundle.ContextBundleTests.test_symlink_to_outside_file_is_blocked'); result = unittest.TextTestRunner(verbosity=2).run(suite); sys.exit(not result.wasSuccessful() or bool(result.skipped))"
+
+  linux:
+    name: Linux
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
-      - name: V1 offline tests
-        run: |
-          Get-ChildItem Env:GIT_CONFIG* | Remove-Item
-          python -B -m unittest discover -s tests/v1 -q
-      - name: V2 offline tests
-        run: |
-          Get-ChildItem Env:GIT_CONFIG* | Remove-Item
-          python -B -m unittest discover -s tests/v2 -q
-      - name: Delivery protocol tests
-        run: |
-          Get-ChildItem Env:GIT_CONFIG* | Remove-Item
-          python -B -m unittest discover -s tests/delivery_protocol -q
-      - name: Symlink regression runs on CI
-        run: |
-          Get-ChildItem Env:GIT_CONFIG* | Remove-Item
-          python -B -c "import sys, unittest; sys.path.insert(0, 'tests/v2'); suite = unittest.defaultTestLoader.loadTestsFromName('test_context_bundle.ContextBundleTests.test_symlink_to_outside_file_is_blocked'); result = unittest.TextTestRunner(verbosity=2).run(suite); sys.exit(not result.wasSuccessful() or bool(result.skipped))"
-
-  delivery-protocol-linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.13'
-      - name: Delivery protocol tests
-        shell: bash
-        run: |
-          for git_config_key in ${!GIT_CONFIG@}; do unset "$git_config_key"; done
-          python -B -m unittest discover -s tests/delivery_protocol -q
-
-  directory-snapshots-linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.13'
-      - name: C1 directory snapshots (Linux modes)
-        shell: bash
-        run: |
-          for git_config_key in ${!GIT_CONFIG@}; do unset "$git_config_key"; done
-          python -B -m unittest discover -s tests/v2 -p test_delegate_workspace.py -v
-      - name: C2 delivery artifacts (Linux modes)
-        shell: bash
-        run: |
-          for git_config_key in ${!GIT_CONFIG@}; do unset "$git_config_key"; done
-          python -B -m unittest discover -s tests/v2 -p test_delivery_artifact.py -v
-      - name: C4 delivery ledger (Linux)
-        shell: bash
-        run: |
-          for git_config_key in ${!GIT_CONFIG@}; do unset "$git_config_key"; done
-          python -B -m unittest discover -s tests/v2 -p test_delivery_ledger.py -v
-      - name: C5 delivery service (Linux)
-        shell: bash
-        run: |
-          for git_config_key in ${!GIT_CONFIG@}; do unset "$git_config_key"; done
-          python -B -m unittest discover -s tests/v2 -p test_delivery_service.py -v
-      - name: C5 interrupted checker recovery (Linux)
-        shell: bash
-        run: |
-          for git_config_key in ${!GIT_CONFIG@}; do unset "$git_config_key"; done
-          python -B -m unittest discover -s tests/v2 -p test_delivery_recovery.py -v
-      - name: Run audit (Linux)
-        shell: bash
-        run: |
-          for git_config_key in ${!GIT_CONFIG@}; do unset "$git_config_key"; done
-          python -B -m unittest discover -s tests/v2 -p test_audit.py -v
-      - name: D1a Claude write launch (Python stand-in, Linux)
-        shell: bash
-        run: |
-          for git_config_key in ${!GIT_CONFIG@}; do unset "$git_config_key"; done
-          python -B -m unittest discover -s tests/v2 -p test_claude_write.py -v
-      - name: Delegate consent card (Linux)
-        shell: bash
-        run: |
-          for git_config_key in ${!GIT_CONFIG@}; do unset "$git_config_key"; done
-          python -B -m unittest discover -s tests/v2 -p test_delegate_card.py -v
-      - name: Security demo (Linux)
-        shell: bash
-        run: |
-          for git_config_key in ${!GIT_CONFIG@}; do unset "$git_config_key"; done
-          python -B -m unittest discover -s tests/v2 -p test_security_demo.py -v
-      - name: V2 offline tests (Linux)
-        shell: bash
-        run: |
-          for git_config_key in ${!GIT_CONFIG@}; do unset "$git_config_key"; done
-          python -B -m unittest discover -s tests/v2 -q
+      - name: Offline tests
+        run: python -B tests/run_all.py -j 4

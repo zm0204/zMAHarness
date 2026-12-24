@@ -205,8 +205,7 @@ python -B -m mah joint apply --task-id demo-1 --report-sha256 <report_sha256> --
 在 zMAHarness 根目錄執行（使用合成資料與本機替身）：
 
 ```powershell
-python -B -m unittest discover -s tests/v1 -q
-python -B -m unittest discover -s tests/v2 -q
+python -B tests/run_all.py -j 4
 ```
 
 Windows 未開啟開發人員模式時，符號連結測試會正常略過。

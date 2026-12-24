@@ -70,6 +70,7 @@
 !/tests/v2/test_delivery_ledger.py
 !/mah/ledger.py
 !/tests/
+!/tests/run_all.py
 !/tests/v1/
 !/tests/v1/test_handoff_stage2.py
 !/tests/v1/test_handoff_stage3.py

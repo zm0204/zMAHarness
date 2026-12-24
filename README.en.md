@@ -205,8 +205,7 @@ Detailed specifications (model catalog and quota cache, cleanup retention rules 
 Run from the root of the zMAHarness clone (synthetic data and local stand-ins only):
 
 ```powershell
-python -B -m unittest discover -s tests/v1 -q
-python -B -m unittest discover -s tests/v2 -q
+python -B tests/run_all.py -j 4
 ```
 
 On Windows without Developer Mode, symlink tests are skipped normally.
