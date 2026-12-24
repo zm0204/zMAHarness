@@ -417,3 +417,4 @@
 !/tests/v2/test_install_diagnostics.py
 !/tests/v2/test_isolation_states.py
 !/tests/v2/test_cleanup_newcomer.py
+!/tests/v2/test_doctor_newcomer.py

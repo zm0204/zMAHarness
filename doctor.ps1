@@ -1,5 +1,7 @@
 ﻿[CmdletBinding()]
-param()
+param(
+    [switch]$Offline
+)
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'harness-config.ps1')
@@ -87,12 +89,18 @@ try {
 }
 catch { Report-Legacy '失敗' '共用設定' $_.Exception.Message }
 
+$localPath = Join-Path $PSScriptRoot '.local/settings.json'
 $local = $null
-try {
-    $local = Read-HarnessLocalConfig (Join-Path $PSScriptRoot '.local/settings.json')
-    Report-Legacy '通過' '本機設定' '已讀取 .local/settings.json。'
+if (-not [IO.File]::Exists($localPath)) {
+    Report-Legacy '未使用' '本機設定' '未初始化 .local/settings.json（未使用舊版 V1 檔案交接時可忽略）。'
 }
-catch { Report-Legacy '失敗' '本機設定' "請執行 setup.ps1 並檢查本機設定。$($_.Exception.Message)" }
+else {
+    try {
+        $local = Read-HarnessLocalConfig $localPath
+        Report-Legacy '通過' '本機設定' '已讀取 .local/settings.json。'
+    }
+    catch { Report-Legacy '失敗' '本機設定' "請執行 setup.ps1 並檢查本機設定。$($_.Exception.Message)" }
+}
 
 $python = $null
 $pythonCommand = $null
@@ -178,7 +186,14 @@ if ($local) {
         }
     }
 }
-else { Report-Legacy '需人工驗證' '工作目錄讀寫' '讀取本機設定後才可檢查工作目錄。' }
+else {
+    if (-not [IO.File]::Exists($localPath)) {
+        Report-Legacy '未使用' '工作目錄讀寫' '未使用舊版 V1 檔案交接（未建立 .local/settings.json）。'
+    }
+    else {
+        Report-Legacy '需人工驗證' '工作目錄讀寫' '讀取本機設定後才可檢查工作目錄。'
+    }
+}
 
 $startApps = @()
 if (Get-Command Get-StartApps -ErrorAction SilentlyContinue) {
@@ -272,10 +287,21 @@ if ($codexHome) {
     }
 }
 
-# claude 原生執行檔的解析只在 Python（mah preflight）；沒有可用的 Python 時略過。
+# claude 原生執行檔的解析只在 Python；沒有可用的 Python 時略過。
 if ($python -and -not $pathsFailed) {
+    if ($Offline) {
+        Write-Output '[說明] 離線模式（-Offline）：略過外部 CLI 登入／額度查詢、帳號模型偵測與 routing_cache.json 快取寫入。'
+    }
+    else {
+        Write-Output '[說明] 以下的 CLI 登入／額度查詢與模型偵測可能會呼叫外部 CLI、連線查詢額度並在 state/ 寫入 routing_cache.json 快取；若只要純離線、不寫快取的檢查，請改執行 .\doctor.ps1 -Offline。'
+    }
     try {
-        $claudeQuery = 'import json, sys; sys.path.insert(0, sys.argv[1]); from mah.preflight import preflight; r = preflight(sys.argv[1], ''claude-print''); print(json.dumps({''found'': r[''adapter_executable_found''], ''enabled'': r[''adapter_enabled'']}))'
+        if ($Offline) {
+            $claudeQuery = 'import json, sys; sys.path.insert(0, sys.argv[1]); from mah.config import adapter_enabled, load_config; from mah.adapters.registry import executable_lookup; c = load_config(None); e = executable_lookup(''claude-print'')(c); print(json.dumps({''found'': e is not None, ''enabled'': adapter_enabled(c, ''claude-print'')}))'
+        }
+        else {
+            $claudeQuery = 'import json, sys; sys.path.insert(0, sys.argv[1]); from mah.preflight import preflight; r = preflight(sys.argv[1], ''claude-print''); print(json.dumps({''found'': r[''adapter_executable_found''], ''enabled'': r[''adapter_enabled'']}))'
+        }
         $claudeRaw = & (Get-HarnessPathPython) -I -B -c $claudeQuery $PSScriptRoot
         if ($LASTEXITCODE -ne 0) { throw '無法檢查 claude-print。' }
         $claude = ($claudeRaw -join "`n") | ConvertFrom-Json
@@ -289,13 +315,18 @@ if ($python -and -not $pathsFailed) {
     }
     catch { Report-Check '需人工驗證' 'claude-print' $_.Exception.Message }
 
-    # codex-exec 查設定與執行檔位置，執行 codex --version 顯示 cli_version，並以 account/rateLimits/read 唯讀查詢 ChatGPT 額度（不推論）。
+    # codex-exec 查設定與執行檔位置；非離線模式才執行 codex --version 與唯讀 ChatGPT 額度查詢（不推論）。
     try {
-        $codexQuery = 'import json, sys; sys.path.insert(0, sys.argv[1]); from mah.config import adapter_enabled, load_config; from mah.adapters.registry import executable_lookup; from mah.model_detect import query_cli_version_raw; from mah import login_status; c = load_config(None); e = executable_lookup(''codex-exec'')(c); v = query_cli_version_raw(c, ''codex'', e, timeout=5) if e else None; q = login_status.codex_quota_status(e) if e else (''unknown'', ''未找到執行檔''); d = login_status.local_time(q[1]) if q[0] == ''exhausted'' else q[1]; print(json.dumps({''found'': e is not None, ''enabled'': adapter_enabled(c, ''codex-exec''), ''version'': v or None, ''quota'': q[0], ''quota_detail'': d}))'
+        if ($Offline) {
+            $codexQuery = 'import json, sys; sys.path.insert(0, sys.argv[1]); from mah.config import adapter_enabled, load_config; from mah.adapters.registry import executable_lookup; c = load_config(None); e = executable_lookup(''codex-exec'')(c); print(json.dumps({''found'': e is not None, ''enabled'': adapter_enabled(c, ''codex-exec''), ''version'': None, ''quota'': ''offline'', ''quota_detail'': ''離線模式已略過''}))'
+        }
+        else {
+            $codexQuery = 'import json, sys; sys.path.insert(0, sys.argv[1]); from mah.config import adapter_enabled, load_config; from mah.adapters.registry import executable_lookup; from mah.model_detect import query_cli_version_raw; from mah import login_status; c = load_config(None); e = executable_lookup(''codex-exec'')(c); v = query_cli_version_raw(c, ''codex'', e, timeout=5) if e else None; q = login_status.codex_quota_status(e) if e else (''unknown'', ''未找到執行檔''); d = login_status.local_time(q[1]) if q[0] == ''exhausted'' else q[1]; print(json.dumps({''found'': e is not None, ''enabled'': adapter_enabled(c, ''codex-exec''), ''version'': v or None, ''quota'': q[0], ''quota_detail'': d}))'
+        }
         $codexRaw = & (Get-HarnessPathPython) -I -B -c $codexQuery $PSScriptRoot
         if ($LASTEXITCODE -ne 0) { throw '無法檢查 codex-exec。' }
         $codex = ($codexRaw -join "`n") | ConvertFrom-Json
-        $codexVersion = if ($codex.version) { "cli_version：$($codex.version)" } else { 'cli_version：無法讀取' }
+        $codexVersion = if ($Offline) { '離線模式未查版本' } elseif ($codex.version) { "cli_version：$($codex.version)" } else { 'cli_version：無法讀取' }
         if (-not $codex.found) {
             Report-Check '需人工驗證' 'codex-exec' '未找到 codex 原生執行檔（.exe）。使用 GPT Worker 前請安裝 Codex CLI，或在本機 TOML 把 codex_command 設成 codex.exe 的絕對路徑。'
         }
@@ -307,6 +338,7 @@ if ($python -and -not $pathsFailed) {
             switch ($codex.quota) {
                 'available' { Report-Check '通過' 'ChatGPT 額度' '可用。codex-exec 與 Codex Desktop 共用同一份額度。' }
                 'exhausted' { Report-Check '需人工驗證' 'ChatGPT 額度' "已用完，重設時間 $($codex.quota_detail)。codex-exec 與 Codex Desktop 共用同一份額度，出卡前檢查會先擋下。" }
+                'offline' { Report-Check '需人工驗證' 'ChatGPT 額度' '離線模式（-Offline）已略過額度查詢。' }
                 default { Report-Check '需人工驗證' 'ChatGPT 額度' "無法確認（$($codex.quota_detail)）；不影響出卡前檢查。" }
             }
         }
@@ -325,14 +357,31 @@ if ($python -and -not $pathsFailed) {
         }
         else {
             $next = if ($cleanup.disabled) { 'privacy.retain_run_dirs_days = 0，已停用 --apply。' }
-                    else { '先執行 mah cleanup 檢視清單，確認後再加 --apply 刪除。' }
+                    else { '先執行 python -B -m mah cleanup 檢視清單，確認後再加 --apply 刪除。' }
             $detail = "超過 $($cleanup.older_than_days) 天、可清理的有 $($cleanup.runs) 個 Run 目錄、$($cleanup.worktrees) 個 Worktree，約 $megabytes MB。$next"
         }
         Report-Check '通過' '舊資料清理' $detail
     }
     catch { Report-Check '需人工驗證' '舊資料清理' $_.Exception.Message }
 
-    # 檢查模型目錄與帳號偵測／額度摘要（不推論）；偵測失敗或有警告顯示「需人工驗證」，不算失敗（spec §7.5）。
+    # 檢查模型目錄與帳號偵測／額度摘要（不推論）；離線模式只檢查本機模型目錄，不查額度也不寫快取。
+    if ($Offline) {
+        try {
+            $catalogQuery = 'import json, sys; sys.path.insert(0, sys.argv[1]); from mah.config import load_config; from mah.catalog import load_catalog, local_catalog_path; c = load_config(None); cat, warns = load_catalog(local_path=local_catalog_path(c)); print(json.dumps({''updated'': cat.updated if cat else None, ''local_overrides'': bool(cat and cat.local_overrides), ''warnings'': warns}))'
+            $catalogRaw = & (Get-HarnessPathPython) -I -B -c $catalogQuery $PSScriptRoot
+            if ($LASTEXITCODE -ne 0) { throw '無法載入本機模型目錄。' }
+            $cat = ($catalogRaw -join "`n") | ConvertFrom-Json
+            if ($cat.updated) {
+                $catDetail = "目錄 $($cat.updated)（本機覆寫：$(if ($cat.local_overrides) { '有' } else { '無' })）；離線模式已略過帳號偵測、額度查詢與 routing_cache.json 快取寫入。"
+                Report-Check '通過' '模型目錄與偵測' $catDetail
+            }
+            else {
+                Report-Check '需人工驗證' '模型目錄與偵測' '目錄無法載入。'
+            }
+        }
+        catch { Report-Check '需人工驗證' '模型目錄與偵測' $_.Exception.Message }
+    }
+    else {
     try {
         $modelsQuery = 'import json, sys; sys.path.insert(0, sys.argv[1]); from mah.config import adapter_enabled, load_config; from mah.model_detect import models_report; c = load_config(None); r = models_report(c); r[''openai_api_enabled''] = adapter_enabled(c, ''openai-api''); print(json.dumps(r))'
         $modelsRaw = & (Get-HarnessPathPython) -I -B -c $modelsQuery $PSScriptRoot
@@ -401,12 +450,14 @@ if ($python -and -not $pathsFailed) {
         }
     }
     catch { Report-Check '需人工驗證' '模型目錄與偵測' $_.Exception.Message }
+    }
 }
 
 $skillSource = Join-Path $PSScriptRoot '.agents/skills/zmaharness'
 $skillTargets = [ordered]@{
     'Codex 使用者技能' = '.agents/skills/zmaharness'
     'Claude Code 使用者技能' = '.claude/skills/zmaharness'
+    'Antigravity 使用者技能' = '.gemini/config/skills/zmaharness'
 }
 foreach ($name in $skillTargets.Keys) {
     try {
@@ -440,7 +491,7 @@ if ($env:USERPROFILE) {
 }
 
 Write-Output '--- V1 檔案交接（舊版相容） ---'
-Write-Output '以下項目只用於 V1 的 GUI 檔案交接流程；只使用 CLI Worker 時，「需人工驗證」的項目可以忽略。'
+Write-Output '以下項目只用於 V1 的 GUI 檔案交接流程；只使用 CLI Worker 時，「未使用」與「需人工驗證」的項目可以忽略。'
 foreach ($line in $script:LegacyLines) { Write-Output $line }
 
 if ($script:Failed) { exit 1 }
