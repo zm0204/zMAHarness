@@ -855,10 +855,12 @@ def _team_output(result, config_path):
 
 
 def _team_error(args, exc, manager):
-    from . import team_service
+    from . import team_handoff, team_service
 
     details = dict(error=str(exc), next_step=f"請用 mah team {args.action} --help 核對參數與輸入檔案")
-    if "mah team takeover" in str(exc):
+    if isinstance(exc, team_handoff.ReplacedController):
+        details["next_step"] = f"這個對話不用再操作，請由現任主控 {exc.controller_id} 接續"
+    elif "mah team takeover" in str(exc):
         details["next_step"] = f"mah team takeover --task-id {args.task_id} --controller-id {args.controller_id}"
     if manager is not None and args.action != "status":
         try:

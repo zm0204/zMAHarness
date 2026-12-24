@@ -1,5 +1,5 @@
 """What each side of a controller handoff sees, with offline Workers and a local ledger."""
-from contextlib import ExitStack, chdir, closing, redirect_stdout
+from contextlib import ExitStack, chdir, closing, redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -223,6 +223,9 @@ class FencedTests(HandoffCase):
                 self.assertIn("second", result["next_step"])
                 self.assertNotIn("takeover", json.dumps(result))
                 self.assertNotIn(sent["lease"], json.dumps(result))
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(cli.main(["--config", str(self.config), "collect", run]), 10)
+        self.assertIn("現在由 second 負責", err.getvalue())
         self.assertEqual(self.ledger.database.read_bytes(), before)
 
     def test_current_controller_without_its_lease_is_still_sent_to_takeover(self):

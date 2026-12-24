@@ -167,7 +167,17 @@ def _lease(head):
     return f"{head.handoff_epoch}.{head.packet_sha256}" if head.handoff_epoch else None
 
 
-def _present(head, controller, lease):
+class Replaced(HandoffError):
+    """Another controller holds the task. The caller must not be told to take it back."""
+
+    def __init__(self, controller_id):
+        super().__init__(f"任務已交接，現在由 {controller_id} 負責，請由現任主控操作（Controller fenced）")
+        self.controller_id = controller_id
+
+
+def _present(head, controller, lease, *, current=None):
+    if controller != head.controller_id:
+        raise Replaced((current or head).controller_id)
     require(lease == _lease(head), "Controller fenced")
     presented = ControllerLease(head.task_id, controller, head.handoff_epoch, head.packet_sha256)
     validate_controller_lease(head, presented)
@@ -201,7 +211,7 @@ def transfer(manager, storage, task_id, *, controller, to, operation_id, lease=N
                 # a superseded lease or rebuild the event from a later snapshot.
                 previous = ControllerLease(task_id, last["from_controller"], head.handoff_epoch - 1,
                                            last["previous_packet_sha256"])
-                _present(previous, controller, lease)
+                _present(previous, controller, lease, current=head)
                 require(to == head.controller_id, "Conflicting operation replay")
                 return _result(head)
         _present(head, controller, lease)
@@ -676,8 +686,9 @@ def guard_direct(manager, args):
                 require(_direct_binding(db, args) == binding, "Joint command target changed")
                 if args.group in {"verify", "accept", "reject", "reject-result"}:
                     raise LedgerError(10, "共同開發 Run 的驗收與決定只能走共同流程，請先查 mah joint status")
-                if _journal(db, tid)[0]:
-                    raise LedgerError(10, "Controller fenced. Use mah joint takeover")
+                head = _journal(db, tid)[0]
+                if head:
+                    raise Replaced(head.controller_id)
             except HandoffError as exc:
                 raise LedgerError(10, str(exc)) from exc
         yield

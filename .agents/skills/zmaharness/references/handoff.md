@@ -110,7 +110,7 @@ python -B -m mah team handoff --task-id sample --controller-id lead --to bravo -
 python -B -m mah --config <設定檔> team list
 ```
 
-交接成功後原主控停止編輯與操作。若回覆遺失，只能原樣重試最後一次交接。新主控用 `takeover` 取得 `lease`。每次換手後都要更新租約，即使再次使用舊代稱也一樣。忘記租約時，用現任代稱、不帶租約重查 `takeover`。
+交接成功後原主控停止編輯與操作。之後的指令都會擋下，並說明現在由誰負責。原主控不要執行 `takeover`，照樣交給現任主控接續。若回覆遺失，只能原樣重試最後一次交接。新主控用 `takeover` 取得 `lease`。每次換手後都要更新租約，即使再次使用舊代稱也一樣。忘記租約時，用現任代稱、不帶租約重查 `takeover`。
 
 ```text
 python -B -m mah team takeover --task-id sample --controller-id bravo

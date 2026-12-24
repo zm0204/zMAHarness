@@ -19,10 +19,18 @@ from .delivery_service import DeliveryService
 from .ledger import LedgerError, digest, dump, timestamp
 
 
+class ReplacedController(LedgerError):
+    def __init__(self, message, controller_id):
+        super().__init__(10, message)
+        self.controller_id = controller_id
+
+
 @contextmanager
 def _checked():
     try:
         yield
+    except journal.Replaced as exc:
+        raise ReplacedController(str(exc), exc.controller_id) from exc
     except packet.HandoffError as exc:
         raise LedgerError(10, f"交接紀錄或租約不符，請核對帳本，由現任主控執行 mah team takeover 取得租約（{exc}）") from exc
     except LedgerError:
@@ -60,7 +68,7 @@ def _replay(head, last, controller_id, lease, to, operation_id, confirmation):
         return False
     previous = ControllerLease(head.task_id, last["from_controller"], head.handoff_epoch - 1,
                                last["previous_packet_sha256"])
-    journal._present(previous, controller_id, lease)
+    journal._present(previous, controller_id, lease, current=head)
     packet.require(to == head.controller_id and confirmation == last["confirmation_sha256"],
                    "Conflicting operation replay")
     return True
@@ -100,6 +108,8 @@ def recheck(db, parent, controller_id):
     """Check the same generation again inside the publication transaction."""
     with _checked():
         head, _, saved, _ = _history(db, parent["team"]["task_id"])
+        if head and controller_id != head.controller_id:
+            raise journal.Replaced(head.controller_id)
         packet.require(head == parent["head"] and (not head or saved["origin"] == parent["origin"])
                        and controller_id == (head.controller_id if head else parent["origin"]),
                        "Controller fenced")
