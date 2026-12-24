@@ -104,10 +104,10 @@ python -B -m mah team handoff --task-id sample --controller-id lead --to bravo -
 
 交接成功時，`next_step` 是下一位主控可以照貼的一整行指令，含設定檔的完整路徑、任務代號、主控代號和租約。把這一行和 `message` 註明的執行位置原樣交給對方。
 
-只知道專案、不知道任務代號時，先查唯讀清單。每列有任務代號、專案、目前主控、階段和期限，核對後執行該列的 `next_step`。某列顯示 `reconcile` 時停止那個任務，先查帳本。
+只知道專案、不知道任務代號時，先查唯讀清單。設定檔不在預設位置時，在 `mah` 後加 `--config <設定檔>`。每列有任務代號、專案、目前主控、階段和期限，核對後執行該列的 `next_step`。某列顯示 `reconcile` 時停止那個任務，先查帳本。
 
 ```text
-python -B -m mah --config <設定檔> team list
+python -B -m mah team list
 ```
 
 交接成功後原主控停止編輯與操作。之後的指令都會擋下，並說明現在由誰負責。原主控不要執行 `takeover`，照樣交給現任主控接續。若回覆遺失，只能原樣重試最後一次交接。新主控用 `takeover` 取得 `lease`。每次換手後都要更新租約，即使再次使用舊代稱也一樣。忘記租約時，用現任代稱、不帶租約重查 `takeover`。

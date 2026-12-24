@@ -165,7 +165,7 @@ class ParallelTests(TeamCase):
         for role in (ONE, TWO):
             self.dispatch(1, role, {}, code=10)
         for role, job in ((ONE, a), (TWO, b)):
-            self.finish(job, 10)
+            self.assertEqual(self.finish(job, 31)["handed_over_to"], "next")
             view = self.call("takeover")
             self.assertEqual(view["next"], "accept_worker")
             rid = view["workers"][role]["latest_run"]["run_id"]
@@ -218,9 +218,9 @@ class ParallelTests(TeamCase):
         if transfer:
             move = self.call("handoff", "--to", "next", "--operation-id", "move")
             self.common = ["--task-id", "sample", "--controller-id", "next", "--lease", move["lease"]]
-        self.finish(a, 10 if transfer else 30)
+        self.finish(a, 31 if transfer else 30)
         if mode != "race":
-            self.finish(b, 77 if mode == "interrupt" else 10)
+            self.finish(b, 77 if mode == "interrupt" else 31)
         return b
 
     def archive(self, reason):
@@ -314,7 +314,7 @@ class ParallelTests(TeamCase):
 
         with patch.object(DeliveryService, "collect", concurrent):
             self.archive("failed")
-        self.assertIn("租約", self.finish(b, 10)["error"])
+        self.assertEqual(self.finish(b, 31)["handed_over_to"], "next")
 
     def test_closed_expired_and_superseded_accept_status_command(self):
         for cause in ("closed", "expired", "superseded"):
@@ -325,7 +325,7 @@ class ParallelTests(TeamCase):
                 self.started(b)
                 move = self.call("handoff", "--to", "next", "--operation-id", "move")
                 self.common = ["--task-id", cause, "--controller-id", "next", "--lease", move["lease"]]
-                self.finish(b, 10)
+                self.finish(b, 31)
                 b[1].unlink()
                 b[1].with_suffix(".started").unlink()
                 grant = self.call("status")["grant_id"]
