@@ -130,6 +130,8 @@ def _joint_card_text(card, scope, target, limits, analysis):
     ]
     if integrated:
         lines.extend([f"【整合逾時】{card['timeout_seconds']} 秒", "【授權限制】僅在本機整合 1 次，不重派 Worker"])
+        if "integration" in joint:
+            lines.append(f"【授權來源】沿用原卡 {joint['joint_card_id']} 的授權 {joint['joint_grant_id']}，無需再次核准")
     else:
         context = sorted(set(scope["read_scope"]) - scope["write_scope"].keys())
         proposal = scope.get("profile") == PROPOSAL_PROFILE
@@ -141,8 +143,13 @@ def _joint_card_text(card, scope, target, limits, analysis):
             f"【Worker 可讀不可改】{'、'.join(context) or '無'}",
             "【授權限制】僅派工 1 次，Worker 只能修改自己負責的檔案，不能執行指令或連網",
         ])
+    integration = "【整合】由 mah 本機確定性整合，不送任何模型"
+    if "integration" in joint:
+        integration = f"【整合】整合由 mah 在本機執行一次，最長 {joint['integration']['timeout_seconds']} 秒，不送任何模型"
+        if not integrated:
+            integration += "。包含在這次核准內，不會再問一次"
     return "\n".join(lines + [
-        "【整合】由 mah 本機確定性整合，不送任何模型",
+        integration,
         _acceptance_line(plan),
         *joint.get("notices", ()),
         "【最後決定】驗收後出一份報告，由你一次決定「採納並套用」或拒絕。沒有你的決定不會寫回",

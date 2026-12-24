@@ -1,7 +1,9 @@
 """單一 Worker 的核准與採納依據：作者在卡片和報告上看到的，就是實際送出和實際檢查的。"""
+from datetime import timedelta
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 import test_joint_claude
 import test_joint_report
@@ -192,6 +194,87 @@ class ObjectionTests(unittest.TestCase):
         # A report without open objections still cannot be replaced after a handoff.
         path = c.f.root / "summary.json"
         c.command("joint", "report", "--task-id", "review", "--summary-file", path, *owner, expect=10)
+
+
+class OneApprovalTests(unittest.TestCase):
+    MANUAL = dict(mode="manual_cli", terminal="confirm")
+
+    def state(self, c):
+        return joint_service._load(c.f.storage, "review")
+
+    def test_terminal_approval_covers_the_listed_integration_and_not_the_adoption(self):
+        c = reviewed(self)
+        card = c.prepare()
+        self.assertIn("整合由 mah 在本機執行一次", card["card_text"])
+        self.assertIn("不會再問一次", card["card_text"])
+        c.command("grant", "approve", card["card_id"], "--sha", card["card_sha256"], "--via", "manual_cli", **self.MANUAL)
+        joint_service.dispatch_worker(*c.args, task=c.f.task, edits={"ui.py": "ui = 2\n"})
+        (Path(card["controller_workspace"]) / "src/api.py").write_bytes(b"api = 2\n")
+        joint_service.accept_worker(*c.args)
+        original, = c.f.ledger.list_grants()
+        # No terminal is available here, so any further question would fail.
+        c.command("joint", "integrate", "--task-id", "review", mode="manual_cli")
+        state = self.state(c)
+        c.run_id = state["integration_run_id"]
+        grant = next(g for g in c.f.ledger.list_grants() if g["card_id"] == state["integration_card_id"])
+        self.assertEqual((grant["approved_via"], grant["approval_evidence"], grant["max_dispatches"]),
+                         ("manual_cli", "inherited:" + original["grant_id"], 1))
+        self.assertLessEqual(grant["expires_at"], original["expires_at"])
+        shown = c.command("card", "show", state["integration_card_id"])
+        self.assertIn("沿用原卡 " + card["card_id"], shown)
+        c.command("joint", "accept", "--task-id", "review", mode="manual_cli")
+        report = json.loads(c.command("joint", "report", "--task-id", "review", mode="manual_cli"))
+        for terminal in (None, "deny"):
+            c.decide("apply", report, terminal=terminal, expect=10)
+        c.f.assert_source_untouched()
+        c.decide("apply", report, terminal="confirm")
+        self.assertEqual((c.f.repo / "ui.py").read_bytes(), b"ui = 2\n")
+
+    def test_mode_tightened_after_approval_needs_no_second_card_but_a_terminal_decision(self):
+        c = reviewed(self)
+        c.worker(c.prepare())
+        c.command("joint", "integrate", "--task-id", "review", mode="manual_cli")
+        c.run_id = self.state(c)["integration_run_id"]
+        joint_service.accept(*c.args)
+        report = joint_service.report(*c.args)
+        c.decide("apply", report, mode="manual_cli", expect=10)
+        c.f.assert_source_untouched()
+
+    def test_inherited_grant_is_bound_to_the_original_approval(self):
+        c = reviewed(self)
+        c.worker(c.prepare(), via="manual_cli")
+        with patch.object(c.f.ledger, "check_and_reserve", side_effect=OSError("stopped")), self.assertRaises(OSError):
+            joint_service.integrate(*c.args)
+        state = self.state(c)
+        original = joint_service._record(c.f.manager, state).grant_id
+        inherited = joint_service._grant_for(c.f.manager, state["integration_card_id"])["grant_id"]
+        for sql, args in (("UPDATE grants SET approval_evidence='inherited:other' WHERE grant_id=?", inherited),
+                          ("UPDATE grants SET approval_evidence=NULL WHERE grant_id=?", original),
+                          ("UPDATE grants SET approved_via='codex_prompt' WHERE grant_id=?", original)):
+            with self.subTest(sql=sql):
+                rows = [tuple(g) for g in c.f.ledger.list_grants()]
+                with transaction(c.f.ledger.database) as db:
+                    saved = db.execute("SELECT approved_via, approval_evidence FROM grants WHERE grant_id=?", (args,)).fetchone()
+                    db.execute(sql, (args,))
+                with self.assertRaises(LedgerError) as caught:
+                    joint_service.integrate(*c.args)
+                self.assertEqual(caught.exception.code, 10)
+                self.assertIsNone(c.f.ledger.get_run(state["integration_run_id"]))
+                with transaction(c.f.ledger.database) as db:
+                    db.execute("UPDATE grants SET approved_via=?, approval_evidence=? WHERE grant_id=?", (*saved, args))
+                self.assertEqual([tuple(g) for g in c.f.ledger.list_grants()], rows)
+        # The saved card and grant are reused once the records agree again.
+        self.assertEqual(joint_service.integrate(*c.args)["gate"], "ready")
+        self.assertEqual(len(c.f.ledger.list_grants()), 2)
+
+    def test_expired_original_approval_cannot_be_inherited(self):
+        c = reviewed(self)
+        c.worker(c.prepare(), via="manual_cli")
+        c.f.now += timedelta(hours=3)
+        with self.assertRaises(LedgerError) as caught:
+            joint_service.integrate(*c.args)
+        self.assertEqual(caught.exception.code, 12)
+        self.assertEqual(len(c.f.ledger.list_grants()), 1)
 
 
 if __name__ == "__main__":

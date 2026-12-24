@@ -168,7 +168,8 @@ def prepare(manager, storage, repo, *, task_id, task, controller_files, worker_f
     )
     proposal = collaboration.propose_joint_task(
         manager, pair, task=task, ttl_minutes=ttl_minutes, timeout_seconds=timeout_seconds,
-        integration_plan=plan, notices=notices, **target,
+        integration_plan=plan, notices=notices,
+        integration=dict(max_runs=1, timeout_seconds=INTEGRATION_TIMEOUT_SECONDS), **target,
     )
     state = {"version": 1, "task_id": task_id, "card_id": proposal.card_id, "card_sha256": proposal.card_sha256}
     _save(storage, task_id, state)
@@ -607,7 +608,7 @@ def _integration_proposal(record, joint, sealed, snapshot):
         "integrated_review_sha256": sealed.receipt_sha256,
         "integrated_task_sha256": sealed.task_sha256,
         "integrated_review_path": str(sealed.path),
-        **({"imports": joint["imports"]} if "imports" in joint else {}),
+        **{key: joint[key] for key in ("imports", "integration") if key in joint},
         "joint_card_id": record.card_id,
         "joint_card_sha256": record.card_sha256,
         "joint_grant_id": record.grant_id,
@@ -665,8 +666,13 @@ def integrate(manager, storage, task_id, *, approval_mode="codex_prompt"):
              == {p: c["after_sha256"] for p, c in review["candidate"]["changes"].items()},
              "Integration edits differ from the sealed review", 10)
     grant = _grant_for(manager, card_id)
-    manual = approval_mode != "codex_prompt" or worker_grant["approved_via"] != "codex_prompt"
-    if grant is None:
+    terminal = worker_grant["approved_via"] != "codex_prompt"
+    # A card that lists its one local integration covers it. Earlier cards still need their own approval.
+    listed = "integration" in scope["joint_task"]
+    manual = not listed and (approval_mode != "codex_prompt" or terminal)
+    if grant is None and listed and terminal:
+        grant_id = manager.ledger.inherit_integration(card_id, card_sha)
+    elif grant is None:
         _require(not manual, f"Approve integration card {card_id} in an interactive terminal: "
                  f"mah grant approve {card_id} --sha {card_sha} --via manual_cli", 10)
         grant_id = manager.ledger.approve(card_id, card_sha, via="codex_prompt")

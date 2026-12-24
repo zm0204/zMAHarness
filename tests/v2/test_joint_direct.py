@@ -43,7 +43,7 @@ class DirectCommandTests(unittest.TestCase):
 
     def test_joint_commands_only_for_both_runs_even_before_handoff(self):
         case = self.case
-        case.worker(case.prepare(), via="manual_cli")
+        case.worker(case.earlier(), via="manual_cli")
         case.command("joint", "integrate", "--task-id", "review", mode="manual_cli", expect=10)
         state = joint._load(case.f.storage, "review")
         case.command("grant", "approve", state["integration_card_id"], "--sha", state["integration_card_sha256"],

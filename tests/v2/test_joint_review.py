@@ -45,6 +45,10 @@ class JointReviewTests(unittest.TestCase):
         self.assertEqual(code, expect, (out.getvalue(), err.getvalue()))
         return out.getvalue().strip()
 
+    def earlier(self):
+        with test_joint_service.earlier_cards():
+            return self.prepare()
+
     def prepare(self, argv=None, cwd="."):
         f = self.f
         return joint.prepare(f.manager, f.storage, f.repo, task_id="review", task=f.task,
@@ -92,8 +96,8 @@ class JointReviewTests(unittest.TestCase):
         self.assertNotRegex(shown, r"【唯讀檔案】.*src/api.py")
         self.assertEqual(self.f.ledger.list_grants(), [])
 
-    def test_approval_mode_tightened_before_integration(self):
-        self.worker(self.prepare())
+    def test_approval_mode_tightened_before_integration_of_an_earlier_card(self):
+        self.worker(self.earlier())
         self.command("joint", "integrate", "--task-id", "review", mode="manual_cli", expect=10)
         self.assertEqual(len(self.f.ledger.list_grants()), 1)
         state = joint._load(self.f.storage, "review")
@@ -103,7 +107,7 @@ class JointReviewTests(unittest.TestCase):
         self.command("joint", "integrate", "--task-id", "review", mode="manual_cli")
 
     def test_original_manual_grant_blocks_weaker_integration(self):
-        self.worker(self.prepare(), via="manual_cli")
+        self.worker(self.earlier(), via="manual_cli")
         self.command("joint", "integrate", "--task-id", "review", expect=10)
         state = joint._load(self.f.storage, "review")
         self.command("grant", "approve", state["integration_card_id"], "--sha", state["integration_card_sha256"],

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from mah import joint_report, joint_service
@@ -19,6 +20,18 @@ from mah.run_manager import RunManager
 CHECK_BOTH = ("from pathlib import Path; "
               "assert Path('src/api.py').read_bytes() == b'api = 2\\n' "
               "and Path('ui.py').read_bytes() == b'ui = 2\\n'")
+
+
+def earlier_cards():
+    """Issue joint cards as the previous version did, without the task text, notices or listed integration."""
+    create = GrantLedger.create_card
+
+    def strip(self, *args, delivery_scope=None, **kwargs):
+        if delivery_scope and "joint_task" in delivery_scope:
+            joint = {k: v for k, v in delivery_scope["joint_task"].items() if k not in ("task", "notices", "integration")}
+            delivery_scope = delivery_scope | dict(joint_task=joint)
+        return create(self, *args, delivery_scope=delivery_scope, **kwargs)
+    return patch.object(GrantLedger, "create_card", strip)
 
 
 class JointServiceTests(unittest.TestCase):
@@ -151,8 +164,9 @@ class JointServiceTests(unittest.TestCase):
         self.assertEqual(joint_service.status(self.manager, self.storage, prepared["task_id"])["next"], "rejected")
         self.assert_source_untouched()
 
-    def test_manual_joint_approval_requires_manual_integration_approval(self):
-        prepared = self.prepare()
+    def test_earlier_manual_joint_card_still_requires_manual_integration_approval(self):
+        with earlier_cards():
+            prepared = self.prepare()
         tid = prepared["task_id"]
         self.ledger.approve(prepared["card_id"], prepared["card_sha256"], via="manual_cli",
                             evidence="interactive_terminal_confirmation")
