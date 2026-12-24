@@ -415,3 +415,4 @@
 !/tests/v2/test_visible_overlap.py
 !/tests/v2/test_newcomer_guidance.py
 !/tests/v2/test_install_diagnostics.py
+!/tests/v2/test_isolation_states.py

@@ -35,20 +35,22 @@ _TAG = re.compile("mah-isolation:[0-9a-f]{32}")
 _RECORD_KEYS = {"image_id", "tag", "source", "source_digest", "created_at"}
 
 _SETUP = f"請執行 mah isolation setup {CONFIRM}"
+_NO_DEV_TESTS = "不用自測就不需要 Docker，拿掉 dev_tests 即可"
 _REPORT = "請先不要使用隔離自測，並把上面的代號回報給維護者"
 # reason: (what is wrong, what to do)
 _TEXT = {
-    "not_prepared": ("還沒有準備隔離自測用的映像檔", _SETUP),
-    "record_invalid": ("mah 記錄的映像檔資料讀不出來或格式不對", _SETUP + "，重新準備"),
-    "source_outdated": ("這一版 mah 改用另一份官方映像檔，原本準備的已不適用", _SETUP),
-    "image_missing": ("準備好的映像檔不見了", _SETUP + "，重新準備"),
-    "image_changed": ("映像檔和當初準備的不是同一份", _SETUP + "，重新準備"),
-    "image_not_clean": ("映像檔帶有多餘的設定", _SETUP + "，重新準備"),
-    "backend_missing": ("找不到 Docker", "請先安裝 Docker Desktop。在 WSL 使用時，還要在 Docker Desktop 開啟這個發行版的整合"),
-    "backend_unavailable": ("連不上 Docker，Docker Desktop 可能沒有在執行",
-                            "請打開 Docker Desktop，等它啟動完成後再試一次"),
-    "backend_timeout": ("Docker 沒有在時限內回應", "請確認 Docker Desktop 運作正常，稍後再試一次"),
-    "backend_platform": ("Docker 目前不是使用 Linux 容器", "請在 Docker Desktop 切換到 Linux 容器後再試一次"),
+    "not_prepared": ("還沒有準備隔離自測用的映像檔", f"{_SETUP}。{_NO_DEV_TESTS}"),
+    "record_invalid": ("mah 記錄的映像檔資料讀不出來或格式不對", f"{_SETUP}，重新準備。{_NO_DEV_TESTS}"),
+    "source_outdated": ("這一版 mah 改用另一份官方映像檔，原本準備的已不適用", f"{_SETUP}。{_NO_DEV_TESTS}"),
+    "image_missing": ("準備好的映像檔不見了", f"{_SETUP}，重新準備。{_NO_DEV_TESTS}"),
+    "image_changed": ("映像檔和當初準備的不是同一份", f"{_SETUP}，重新準備。{_NO_DEV_TESTS}"),
+    "image_not_clean": ("映像檔帶有多餘的設定", f"{_SETUP}，重新準備。{_NO_DEV_TESTS}"),
+    "backend_missing": ("尚未安裝 Docker（找不到 Docker）",
+                        f"請先安裝 Docker Desktop。在 WSL 使用時，還要在 Docker Desktop 開啟這個發行版的整合。{_NO_DEV_TESTS}"),
+    "backend_unavailable": ("Docker Desktop 尚未啟動（連不上 Docker）",
+                            f"請打開 Docker Desktop，等它啟動完成後再試一次。{_NO_DEV_TESTS}"),
+    "backend_timeout": ("Docker 沒有在時限內回應", f"請確認 Docker Desktop 運作正常，稍後再試一次。{_NO_DEV_TESTS}"),
+    "backend_platform": ("Docker 目前不是使用 Linux 容器", f"請在 Docker Desktop 切換到 Linux 容器後再試一次。{_NO_DEV_TESTS}"),
     "pull_failed": ("官方映像檔沒有下載完成", "請確認網路能連到 Docker Hub，再重新執行"),
     "source_mismatch": ("下載到的映像檔和指定的摘要不符", "請重新執行，仍然不符時" + _REPORT),
     "export_failed": ("無法取出官方映像檔的內容", "請確認磁碟空間足夠，再重新執行"),
@@ -182,9 +184,13 @@ def ready_image(manager):
     with _explained():
         state = Path(manager.database).parent
         folder = _folder(state)
+        if os.path.lexists(folder / "image.json"):
+            _record(folder)
+            with TemporaryDirectory(dir=dw._directory(folder)) as root:
+                return _verified_image(folder, ir._Docker(Path(root), (state,)))["image_id"]
+        with TemporaryDirectory() as root:
+            ir._Docker(Path(root), (state,)).require_linux()
         _record(folder)
-        with TemporaryDirectory(dir=dw._directory(folder)) as root:
-            return _verified_image(folder, ir._Docker(Path(root), (state,)))["image_id"]
 
 
 def _remember(folder, **names):
@@ -277,7 +283,13 @@ def _probe(docker, image, before_create):
 def check(state):
     """Create one empty container, verify every condition and remove it."""
     with _explained():
-        _record(_folder(state))
+        folder = _folder(state)
+        if os.path.lexists(folder / "image.json"):
+            _record(folder)
+        else:
+            with TemporaryDirectory() as root:
+                ir._Docker(Path(root), (Path(state),)).require_linux()
+            _record(folder)
         with _exclusive(state) as (folder, docker):
             docker.require_linux()
             _remove_leftovers(folder, docker)
@@ -359,7 +371,7 @@ def setup(state, *, progress=lambda text: None):
 
 
 def _source_status(state):
-    """A failed inspect alone cannot distinguish an absent digest from a daemon error."""
+    """Distinguish missing Docker, stopped Docker Desktop, wrong container OS, and image presence."""
     try:
         with TemporaryDirectory() as root:
             docker = ir._Docker(Path(root), (Path(state),))
@@ -370,7 +382,19 @@ def _source_status(state):
             if all(d == "<none>" or (_IMAGE_ID.fullmatch(d) and d != SOURCE_DIGEST)
                    for d in digests.decode("ascii").split()):
                 return "這台電腦沒有指定的官方映像檔。"
-    except (ir._Blocked, OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+    except ir._Blocked as exc:
+        reason = str(exc)
+        if reason == "backend_missing":
+            return ("尚未安裝 Docker（找不到 Docker，無法確認這台電腦是否已有官方映像檔）。"
+                    "請先安裝 Docker Desktop（在 WSL 使用時，還要在 Docker Desktop 開啟這個發行版的整合）。")
+        if reason == "backend_unavailable":
+            return ("Docker Desktop 尚未啟動（連不上 Docker，無法確認這台電腦是否已有官方映像檔）。"
+                    "請打開 Docker Desktop，等它啟動完成後再試一次。")
+        if reason == "backend_timeout":
+            return "Docker 沒有在時限內回應（無法確認這台電腦是否已有官方映像檔）。請確認 Docker Desktop 運作正常後再試一次。"
+        if reason == "backend_platform":
+            return "Docker 目前不是使用 Linux 容器（無法確認這台電腦是否已有官方映像檔）。請在 Docker Desktop 切換到 Linux 容器後再試一次。"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
         pass
     return "無法確認這台電腦是否已有官方映像檔。"
 
@@ -453,6 +477,7 @@ def command(state, args, *, hint=str):
 - 建立一個空容器核對隔離條件，完成後移除。
 每個狀態資料夾的本機映像檔約 172 MB，可用 mah isolation remove 查看移除方式。
 兩份映像檔合計占用磁碟{_DISK}。Docker Desktop 必須正在執行，mah 不會自己打開它。
+{_NO_DEV_TESTS}。
 同意的話，請執行 mah isolation setup {CONFIRM}"""))
         if (_folder(state) / "image.json").is_file():
             print(hint("這台電腦已有準備過的紀錄，可以先執行 mah isolation check 確認能不能用。"))

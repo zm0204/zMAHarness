@@ -857,9 +857,20 @@ def _team_error(args, exc, manager):
     from . import team_service
 
     details = dict(error=str(exc), message="請核對參數與輸入檔案", next_step=f"mah team {args.action} --help")
-    if "mah team takeover" in str(exc):
+    text = str(exc)
+    if "mah team takeover" in text:
         details["message"] = "請先取得或核對目前主控租約"
         details["next_step"] = f"mah team takeover --task-id {args.task_id} --controller-id {args.controller_id}"
+    elif "（backend_missing）" in text:
+        details["message"] = "尚未安裝 Docker；請先安裝 Docker Desktop，或從 --workers-file 拿掉 dev_tests 後重新出卡"
+        details["next_step"] = "mah isolation setup"
+    elif any(tag in text for tag in ("（backend_unavailable）", "（backend_timeout）", "（backend_platform）")):
+        details["message"] = "請先啟動並確認 Docker Desktop 運作正常，或從 --workers-file 拿掉 dev_tests 後重新出卡"
+        details["next_step"] = "mah isolation check"
+    elif any(tag in text for tag in ("（not_prepared）", "（image_missing）", "（source_outdated）",
+                                     "（record_invalid）", "（image_changed）", "（image_not_clean）")):
+        details["message"] = "請先準備隔離自測映像檔，或從 --workers-file 拿掉 dev_tests 後重新出卡"
+        details["next_step"] = "mah isolation setup --confirm-download"
     if manager is not None and args.action != "status":
         try:
             current = team_service.progress(manager, args.task_id, args.controller_id)
