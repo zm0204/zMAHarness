@@ -52,6 +52,7 @@ function Find-App {
     else { Report-Legacy '需人工驗證' "$Name 安裝線索" '未偵測到安裝。請檢查桌面應用程式，或在本機設定填入執行檔路徑。' }
 }
 
+Write-Output '--- 目前環境 ---'
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
     Report-Check '失敗' 'Windows 11' '目前不是 Windows。'
 }
@@ -224,15 +225,14 @@ try {
     if (-not $env:LOCALAPPDATA) { throw '缺少 LOCALAPPDATA，無法從引擎以外的目錄測試。' }
     Push-Location -LiteralPath $env:LOCALAPPDATA
     $locationPushed = $true
-    $env:PYTHONPATH = $null
+    $origin = 'import importlib.util, pathlib, sys; spec = importlib.util.find_spec(''mah.__main__''); entry = pathlib.Path(sys.argv[1]).resolve() / ''mah'' / ''__main__.py''; sys.exit(0 if spec and pathlib.Path(spec.origin).resolve() == entry else 2)'
+    & $pathPython -B -c $origin $PSScriptRoot 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw '載不到此副本，請核對 PYTHONPATH 或執行 setup.ps1。' }
     $help = & $pathPython -B -m mah --help 2>&1
     if ($LASTEXITCODE -ne 0 -or ($help -join "`n") -notmatch 'zMAHarness') {
-        throw '無法從引擎以外的目錄執行 python -B -m mah --help。請檢查 Python 使用者安裝。'
+        throw '無法執行 python -B -m mah --help。'
     }
-    $registration = 'import importlib.util, pathlib, site, sys; spec = importlib.util.find_spec(''mah.__main__''); pth = pathlib.Path(site.getusersitepackages()) / ''zmaharness.pth''; entry = pathlib.Path(sys.argv[1]).resolve() / ''mah'' / ''__main__.py''; sys.exit(0 if pth.is_file() and spec and pathlib.Path(spec.origin).resolve() == entry else 2)'
-    & $pathPython -B -c $registration $PSScriptRoot
-    if ($LASTEXITCODE -ne 0) { throw '目前 python 找到其他副本，或 zmaharness.pth 尚未註冊。請重跑此副本的 setup.ps1。' }
-    Report-Check '通過' 'zMAHarness 跨專案 CLI' '已從引擎以外的目錄執行 --help，並核對安裝來源。'
+    Report-Check '通過' '目前環境 CLI' '已從專案外載入此副本並執行 --help。'
     if ($hasV2Config) {
         try {
             $readToml = 'import json, sys; from mah.config import load_config; print(json.dumps(load_config(sys.argv[1]).values[''adapters'']))'
@@ -245,7 +245,7 @@ try {
     }
 }
 catch {
-    Report-Check '失敗' 'zMAHarness 跨專案 CLI' $_.Exception.Message
+    Report-Check '失敗' '目前環境 CLI' $_.Exception.Message
     if ($hasV2Config) {
         $detail = if ($python) { '設定檔存在，請檢查 Python 安裝後再檢查內容。' }
                   else { '請先解決上方的 Python 問題。' }
@@ -453,6 +453,38 @@ if ($python -and -not $pathsFailed) {
     }
 }
 
+Write-Output '--- 標準安裝 ---'
+Write-Output '手動設定只供目前環境使用。若要在其他終端機使用 CLI 和三處 Skill，請執行 setup.ps1。'
+$registered = $false
+$locationPushed = $false
+try {
+    if (-not $python -or -not $env:LOCALAPPDATA) { throw '請先檢查目前環境。' }
+    Push-Location -LiteralPath $env:LOCALAPPDATA
+    $locationPushed = $true
+    $env:PYTHONPATH = $null
+    & $pathPython -B -c 'import pathlib, site, sys; sys.exit(0 if (pathlib.Path(site.getusersitepackages()) / ''zmaharness.pth'').is_file() else 2)'
+    if ($LASTEXITCODE -eq 2) {
+        Report-Check '未安裝' 'zMAHarness 跨專案 CLI' '未註冊 zmaharness.pth。'
+    }
+    elseif ($LASTEXITCODE -ne 0) { throw '無法檢查 Python 使用者套件目錄。' }
+    else {
+        $registered = $true
+        $help = & $pathPython -B -m mah --help 2>&1
+        if ($LASTEXITCODE -ne 0 -or ($help -join "`n") -notmatch 'zMAHarness') {
+            throw '無法從引擎以外的目錄執行 python -B -m mah --help。請檢查 Python 使用者安裝。'
+        }
+        $registration = 'import importlib.util, pathlib, site, sys; spec = importlib.util.find_spec(''mah.__main__''); pth = pathlib.Path(site.getusersitepackages()) / ''zmaharness.pth''; entry = pathlib.Path(sys.argv[1]).resolve() / ''mah'' / ''__main__.py''; sys.exit(0 if pth.is_file() and spec and pathlib.Path(spec.origin).resolve() == entry else 2)'
+        & $pathPython -B -c $registration $PSScriptRoot
+        if ($LASTEXITCODE -ne 0) { throw '目前 python 找到其他副本，或 zmaharness.pth 尚未註冊。請重跑此副本的 setup.ps1。' }
+        Report-Check '通過' 'zMAHarness 跨專案 CLI' '已從引擎以外的目錄執行 --help，並核對安裝來源。'
+    }
+}
+catch { Report-Check '失敗' 'zMAHarness 跨專案 CLI' $_.Exception.Message }
+finally {
+    $env:PYTHONPATH = $savedPythonPath
+    if ($locationPushed) { Pop-Location }
+}
+
 $skillSource = Join-Path $PSScriptRoot '.agents/skills/zmaharness'
 $skillTargets = [ordered]@{
     'Codex 使用者技能' = '.agents/skills/zmaharness'
@@ -463,6 +495,10 @@ foreach ($name in $skillTargets.Keys) {
     try {
         if (-not $env:USERPROFILE) { throw '找不到 USERPROFILE。' }
         $skillRoot = Join-Path $env:USERPROFILE $skillTargets[$name]
+        if (-not $registered -and -not [IO.Directory]::Exists($skillRoot)) {
+            Report-Check '未安裝' $name '尚未安裝使用者技能。'
+            continue
+        }
         foreach ($file in @(Get-HarnessSkillFiles $skillSource)) {
             $installed = Join-Path $skillRoot $file
             if (-not [IO.File]::Exists($installed)) { throw "缺少 $file，請重新執行 setup.ps1。" }

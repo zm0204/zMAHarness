@@ -45,6 +45,20 @@ class DoctorNewcomerTests(unittest.TestCase):
         self.assertEqual(result.returncode, expected_code, (result.stdout, result.stderr))
         return result.stdout
 
+    def test_manual_environment_without_registration(self):
+        self.env.update(PYTHONPATH=str(self.engine), ZMAHARNESS_HOME=str(self.local))
+        config = self.local / "harness.local.toml"
+        shutil.copy2(self.engine / "harness.local.example.toml", config)
+        server = sys.getwindowsversion().product_type in (2, 3)
+        output = self.run_ps("& ./doctor.ps1 -Offline", expected_code=1 if server else 0)
+        self.assertIn("[通過] 目前環境 CLI", output)
+        self.assertIn("[未安裝] zMAHarness 跨專案 CLI", output)
+        self.assertEqual(output.count("[未安裝]"), 4)
+        config.write_bytes(b"broken = [")
+        self.assertIn("[失敗] zMAHarness TOML", self.run_ps("& ./doctor.ps1 -Offline", 1))
+        del self.env["PYTHONPATH"]
+        self.assertIn("[失敗] 目前環境 CLI", self.run_ps("& ./doctor.ps1 -Offline", 1))
+
     def test_unused_v1_passes_offline_and_checks_all_three_skills(self):
         self.run_ps("& ./setup.ps1")
         shutil.rmtree(self.engine / ".local")
