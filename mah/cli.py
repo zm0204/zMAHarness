@@ -487,7 +487,7 @@ def prepare_delegate(args, config):
     print(card_text)
 
 
-def show_card(card, database=None):
+def show_card(card, database=None, config_path=None):
     content = json.loads(card["content_json"])
     if DELEGATE_TEMPLATE in content["allowed_templates"] and "delivery_scope" in content:
         if (content["trigger_ids"], content["prepare_mode"]) not in ((["T4"], "card"), (["T5"], "explicit")):
@@ -510,10 +510,10 @@ def show_card(card, database=None):
     print(f"預估影響：最多預留 {content['max_dispatches']} 筆派工。")
     print(f"SHA-256 {card['content_sha256']}")
     if card["status"] == "PROPOSED":
-        print("核准：依已確認的使用者決定執行 mah grant approve。")
+        print(_command_hint("核准：依已確認的作者決定執行 mah grant approve。", config_path))
 
 
-def grant_view(row, config_path=None):
+def grant_view(row, config_path=None, database=None):
     if row is None:
         raise LedgerError(2, "找不到 Grant")
     grant = dict(row)
@@ -525,9 +525,12 @@ def grant_view(row, config_path=None):
         grant["approval_evidence"] = "對話內核准"
     joint = ((grant["dispatch_scope"] or {}).get("delivery_scope") or {}).get("joint_task") or {}
     if joint.get("version") == 2 and joint.get("kind") == "team":
+        from .cli_guidance import known_team_controller
+
+        controller = known_team_controller(database, joint["task_id"])
         grant["dispatch_note"] = _command_hint(
             "這是團隊授權，used_dispatches 固定是 0。實際派工次數記在每一輪自己的授權，請用 "
-            f"mah team status --task-id {joint['task_id']} --controller-id <主控代號> 查看 used 與 remaining", config_path)
+            f"mah team status --task-id {joint['task_id']} --controller-id {controller} 查看 used 與 remaining", config_path)
     return grant
 
 
@@ -590,7 +593,10 @@ def approve(ledger, args, mode):
     step = f"mah dispatch --grant {grant_id} --help"
     if joint:
         if joint.get("version") == 2:
-            step = f"mah team status --task-id {joint['task_id']} --controller-id <主控代號>"
+            from .cli_guidance import known_team_controller
+
+            controller = known_team_controller(ledger.database, joint["task_id"])
+            step = f"mah team status --task-id {joint['task_id']} --controller-id {controller}"
         else:
             step = f"mah joint status --task-id {joint['task_id']}"
     output(dict(grant_id=grant_id, card_id=grant["card_id"], content_sha256=grant["content_sha256"],
@@ -801,24 +807,26 @@ def team_command(manager, config, args):
 
 
 def _command_hint(text, config_path):
-    if config_path is None:
-        return text
-    path = str(config_path)
-    quoted = "'" + path.replace("'", "''") + "'" if os.name == "nt" else shlex.quote(path)
-    prefix = f"python -B -m mah --config {quoted} "
-    return re.sub(r"mah (?=(?:team|joint|grant|audit|card|isolation|dispatch)\b)", lambda _: prefix, text)
+    from .cli_guidance import command_hint
+
+    return command_hint(text, config_path)
 
 
-def _team_output(result, config_path):
+def _team_output(result, config_path, *, args=None, group=None, database=None):
     """Add local labels and format commands without altering the signed payloads."""
+    from .cli_guidance import normalize_joint, normalize_team
     from .time_display import display_time
 
     if isinstance(result, dict):
+        if group == "team":
+            normalize_team(result, args)
+        elif group == "joint":
+            normalize_joint(result, args, database)
         for row in (result, result.get("integration") or {}):
             for key in ("expires_at", "grant_expires_at", "acceptance_expires_at", "verified_at"):
                 if isinstance(row.get(key), str):
                     row[key + "_local"] = display_time(row[key])
-    if config_path is not None and isinstance(result, dict):
+
         def format_hints(row, keys):
             for key in keys:
                 if isinstance(row.get(key), str):
@@ -846,8 +854,9 @@ def _team_output(result, config_path):
 def _team_error(args, exc, manager):
     from . import team_service
 
-    details = dict(error=str(exc), next_step=f"請用 mah team {args.action} --help 核對參數與輸入檔案")
+    details = dict(error=str(exc), message="請核對參數與輸入檔案", next_step=f"mah team {args.action} --help")
     if "mah team takeover" in str(exc):
+        details["message"] = "請先取得或核對目前主控租約"
         details["next_step"] = f"mah team takeover --task-id {args.task_id} --controller-id {args.controller_id}"
     if manager is not None and args.action != "status":
         try:
@@ -858,7 +867,7 @@ def _team_error(args, exc, manager):
             details.update(current)
             if args.action in ("apply", "integrate") and current.get("blockers"):
                 details["error"] += "。" + "、".join(current["blockers"])
-    _team_output(details, args.config)
+    _team_output(details, args.config, args=args, group="team")
 
 
 def joint_command(manager, config, args):
@@ -935,7 +944,7 @@ def main(argv=None):
         if raw and raw[0].startswith("--config="):
             config_path = raw[0].split("=", 1)[1]
         # argparse can echo arbitrary author input. Only the help hint is ours.
-        output(dict(error=str(exc), next_step=_command_hint("請用 mah team --help 核對指令與必要參數", config_path)))
+        output(dict(error=str(exc), message="請核對指令與必要參數", next_step=_command_hint("mah team --help", config_path)))
         return exc.code
     try:
         if args.group == "import":
@@ -1026,9 +1035,9 @@ def main(argv=None):
             if reader is None:
                 raise LedgerError(2, f"找不到帳本，請先執行 mah {args.group} prepare")
             if args.group == "team":
-                _team_output(team_command(reader, config, args), args.config)
+                _team_output(team_command(reader, config, args), args.config, args=args, group="team", database=config.database)
             else:
-                _team_output(joint_command(reader, config, args), args.config)
+                _team_output(joint_command(reader, config, args), args.config, args=args, group="joint", database=config.database)
             return 0
         config.database.parent.mkdir(parents=True, exist_ok=True)
         ledger = GrantLedger(config.database, limits=config.ledger_limits)
@@ -1037,10 +1046,10 @@ def main(argv=None):
             result = team_command(manager, config, args)
             if args.action == "integrate" and result.get("adapter") == "fake":
                 result["adapter"] = "mah 本機整合"
-            _team_output(result, args.config)
+            _team_output(result, args.config, args=args, group="team", database=config.database)
             return 30 if "error" in result else 0
         if args.group == "joint":
-            _team_output(joint_command(manager, config, args), args.config)
+            _team_output(joint_command(manager, config, args), args.config, args=args, group="joint", database=config.database)
             return 0
         run = ledger.get_run(args.run_id) if getattr(args, 'run_id', None) else None
         needs_run = args.group in {'collect', 'verify', 'accept', 'reject', 'reject-result', 'resolve'}
@@ -1149,26 +1158,26 @@ def main(argv=None):
                 joint = json.loads(card["content_json"]).get("delivery_scope", {}).get("joint_task", {})
                 output(dict(card) | display(ledger.database, joint, full=True))
             else:
-                show_card(card, ledger.database)
+                show_card(card, ledger.database, args.config)
         elif args.action == "approve":
             approve(ledger, args, config.values["approval"]["mode"])
         elif args.action == "approve-window":
             from .window_approval import review_window
 
             grant_id = review_window(ledger, args.card_id, args.sha)
-            output(grant_view(ledger.get_grant(grant_id)))
+            output(grant_view(ledger.get_grant(grant_id), args.config, database=ledger.database))
         elif args.action == "list":
-            output([grant_view(row, args.config) for row in ledger.list_grants()])
+            output([grant_view(row, args.config, database=ledger.database) for row in ledger.list_grants()])
         else:
             if args.action == "close":
                 ledger.close(args.grant_id)
-            output(grant_view(ledger.get_grant(args.grant_id), args.config))
+            output(grant_view(ledger.get_grant(args.grant_id), args.config, database=ledger.database))
         return 0
     except LedgerError as exc:
         if args.group == "team":
             _team_error(args, exc, manager)
             return exc.code
-        message = _command_hint(str(exc), args.config) if args.group in ("joint", "isolation") else str(exc)
+        message = _command_hint(str(exc), args.config)
         print(f"錯誤：{message}", file=sys.stderr)
         return exc.code
     except (OSError, ValueError, KeyError, TypeError, OverflowError, sqlite3.Error) as exc:

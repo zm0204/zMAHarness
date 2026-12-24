@@ -225,7 +225,7 @@ class AuthorCommands(unittest.TestCase):
                         for result in ([status, self.c.call("takeover")] if leased else [status]):
                             self.assertIn("專案已變動，這份報告不能採納；可以拒絕，或把專案還原到出卡時的內容",
                                           result.get("message", result["next_step"]))
-                            choices = result["decision_steps"] if leased else result["next_step"]
+                            choices = result["decision_steps"]
                             self.assertNotIn("apply", choices)
                             self.assertIn("reject", choices)
                         error = self.decide("apply", 20)["error"]

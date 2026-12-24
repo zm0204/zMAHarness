@@ -131,15 +131,15 @@ class TeamProgressTests(unittest.TestCase):
         repo.rename(moved)
         try:
             state = self.status("awaiting_decision")
-            self.assertIn("找不到專案目錄", state["next_step"])
-            self.assertNotIn("mah team apply", state["next_step"])
+            self.assertIn("找不到專案目錄", state["message"])
+            self.assertNotIn("apply", state["decision_steps"])
         finally:
             moved.rename(repo)
         source = repo / "main.txt"
         source.write_bytes(b"changed")
-        self.assertNotIn("mah team apply", self.status("awaiting_decision")["next_step"])
+        self.assertNotIn("apply", self.status("awaiting_decision")["decision_steps"])
         source.write_bytes(b"base\n")
-        self.assertIn("mah team apply", self.status("awaiting_decision", self.reported)["next_step"])
+        self.assertIn("apply", self.status("awaiting_decision", self.reported)["decision_steps"])
         self.assertEqual(self.decision()["stage"], "completed")
         self.assertEqual(self.source(), self.files)
 

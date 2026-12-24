@@ -102,7 +102,7 @@ class ParallelTests(TeamCase):
         status = self.call("status")
         ids = {r["run_id"] for r in status["runs"]}
         self.assertEqual(len(ids), 2)
-        self.assertIn("等待", status["next_step"])
+        self.assertIn("等待", status["message"])
         self.assertEqual({r["run_id"] for r in json.loads(self.cli("status", "--active"))}, ids)
         self.assertEqual({r["run_id"] for r in self.manager.scan() if r["state"] == "RUNNING"}, ids)
         kept = cleanup.cleanup(self.manager, load_config(self.config), older_than_days=1, apply=True)

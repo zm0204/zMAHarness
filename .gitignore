@@ -71,6 +71,7 @@
 !/harness.local.example.toml
 !/mah/__main__.py
 !/mah/cli.py
+!/mah/cli_guidance.py
 !/mah/config.py
 !/tests/v2/test_cli.py
 !/mah/atomic_io.py
@@ -412,3 +413,4 @@
 !/tests/v2/test_cleanup_preview.py
 !/tests/v2/test_deferred_tests.py
 !/tests/v2/test_visible_overlap.py
+!/tests/v2/test_newcomer_guidance.py
