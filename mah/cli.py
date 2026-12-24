@@ -1032,6 +1032,15 @@ def main(argv=None):
             from .external_cli import import_command
 
             report = import_command(args, sys.argv[1:] if argv is None else argv)
+            if args.action in ("propose", "preview") and "preview" in report:
+                preview = report["preview"]
+                if preview["items"]:
+                    report["message"] = "請作者核對草案並勾選項目。每項填一個 --item，確認後才執行。"
+                    report["next_step"] = _command_hint(
+                        f"mah import approve {preview['review_id']} --sha {report['sha256']} "
+                        "--item <作者勾選的item_id> --confirm", args.config)
+                else:
+                    report["message"] = "沒有可勾選的項目，請核對來源與範圍後重新提出草案。"
             output(report)
             return 30 if "gap_reason" in report else 0
         if args.group == "preflight":

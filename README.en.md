@@ -112,7 +112,9 @@ Update the greeting: the Worker changes helper.py to return uppercase HELLO, the
 {"helper.py": "def greet(name):\n    return f'HELLO {name}'\n"}
 ```
 
-Run the flow step by step (every returned `next_step` is a runnable `python -B -m mah ...` command; replace `<...>` with the output values from earlier steps):
+Read `message` first. The suggested `next_step` is one option. Fill in `<...>` before running it. A repeated `report` retrieves the original report. Choose from `decision_steps` only after the author explicitly accepts or rejects it. Add optional flags yourself, such as `--posts-file` for questions from a simulated team Worker. While waiting for an answer, check `status` and dispatch only independent work to Workers with `can_dispatch` set to true.
+
+Follow the single-Worker example below:
 
 ```powershell
 # 1. Prepare a joint card (does not approve or dispatch); note card_id, card_sha256, controller_workspace

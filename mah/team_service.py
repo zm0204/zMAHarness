@@ -575,6 +575,8 @@ def _next(state, runs, discussion, team, flags, *, leased):
             prompt, action = "主控裁決用 ", f"mah team post{flags} --request-id <發言代號>"
         command = action + " --body-file <JSON檔>"
         message = f"{prompt}{command} 處理 {issue['ref']}"
+        if issue["status"] == "pending_user" and any(w["can_dispatch"] for w in state["workers"].values()):
+            message += "。等待答覆時，仍可派工給 can_dispatch 為真的 Worker，限不依賴答案的工作。"
         return step(command, message=message) if leased else step(message)
     for spec in team["workers"]:
         role = spec["participant"]

@@ -112,7 +112,9 @@ git -C demo-repo init -q; git -C demo-repo add .; git -C demo-repo commit -qm in
 {"helper.py": "def greet(name):\n    return f'HELLO {name}'\n"}
 ```
 
-接著依序執行以下指令（每步回傳的 `next_step` 都可直接貼上，把 `<...>` 換成上一步輸出的實際值）：
+先讀 `message`。`next_step` 建議一個下一步，執行前要填好 `<...>`。若又指向 `report`，可重讀原報告。等作者明確決定後，才從 `decision_steps` 選採納或拒絕。選用操作要自行加上，例如團隊模擬派工時可用 `--posts-file` 附上 Worker 提問。等待作者回答時，可查 `status`，只把不依賴答案的工作派給 `can_dispatch` 為真的 Worker。
+
+以下依序示範單一 Worker 流程：
 
 ```powershell
 # 1. 出共同開發卡（不核准、不派工），記下 card_id、card_sha256、controller_workspace

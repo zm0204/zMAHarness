@@ -142,6 +142,7 @@ class NextStepGuidanceTests(unittest.TestCase):
                 _parse_command(accepted["next_step"], cfg)
                 self.assertIn("message", accepted)
                 self.assertIn("team-a:2", accepted["message"])
+                self.assertIn("can_dispatch", accepted["message"])
                 decided = self.follow_cmd(accepted["next_step"], cfg, {
                     "<作者答覆代號>": "ans-1",
                     "<JSON檔>": decision_body,
