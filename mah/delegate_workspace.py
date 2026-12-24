@@ -3,10 +3,14 @@
 Only selected source bytes and HEAD/index trees are bound. These checks do not
 provide OS sandboxing or protect against adversarial handle replacement.
 """
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 from hashlib import sha1, sha256
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -72,6 +76,49 @@ RULES = {"version": "directory-v1-1", "private": sorted(PRIVATE_NAMES),
          "secret_pattern": SECRET_TEXT.pattern}
 
 
+# ---- Speed only. Every file is still opened, checked and hashed each time it was before. -----------------
+WORKERS = min(8, os.cpu_count() or 1)
+_FEW = 16
+
+
+def in_order(function, items):
+    """Yield function(item) in order while several files are worked on at once.
+
+    items may be a generator with checks of its own. A failure, there or in function, is raised at its own place
+    in the order, after the results before it, exactly as in a plain loop. Nothing keeps running afterwards.
+    """
+    source, failure = iter(items), []
+
+    def take(count):
+        taken = []
+        try:
+            for item in islice(source, count):
+                taken.append(item)
+        except BaseException as exc:
+            failure.append(exc)
+        return taken
+
+    first = take(_FEW)
+    if failure or len(first) < _FEW or WORKERS == 1:
+        for item in first:
+            yield function(item)
+        if not failure:
+            yield from map(function, source)
+    else:
+        with ThreadPoolExecutor(WORKERS) as pool:
+            waiting = deque(pool.submit(function, item) for item in first)
+            try:
+                while waiting:
+                    if not failure:
+                        waiting.extend(pool.submit(function, item) for item in take(4 * WORKERS - len(waiting)))
+                    yield waiting.popleft().result()
+            finally:
+                for later in waiting:
+                    later.cancel()
+    if failure:
+        raise failure[0]
+
+
 def canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
@@ -98,6 +145,12 @@ def _reserved_name(part):
 def _path(value):
     if not isinstance(value, str) or not value or len(value) > 1024:
         _fail("Expected an explicit relative file path")
+    return _safe_path(value)
+
+
+@lru_cache(maxsize=1 << 16)
+def _safe_path(value):
+    """The same name always gets the same answer, so it is worked out once. A refusal is never remembered."""
     value.encode("utf-8")
     parts = value.split("/")
     if (any(c in value for c in '\\:*?"<>|%#[]@!$&\'()+,;=')
@@ -138,7 +191,18 @@ def _denied(path):
 
 
 def _info(path, directory=False):
-    info = path.lstat()
+    return _ordinary(path.lstat(), directory)
+
+
+def _present(path):
+    """What lexists() and the lstat() right after it would say, in one question."""
+    try:
+        return path.lstat()
+    except (OSError, ValueError):
+        return None
+
+
+def _ordinary(info, directory=False):
     if (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
             or not info.st_ino or (not directory and info.st_nlink != 1)
             or not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))):
@@ -179,15 +243,17 @@ def _read(root, path, limit=1024 * 1024, *, check_streams=False):
         current = root
         for part in parts[:-1]:
             current /= part
-            if not os.path.lexists(current):
+            found = _present(current)
+            if found is None:
                 return None
-            _info(current, True)
+            _ordinary(found, True)
             if os.path.lexists(current / ".git"):
                 _fail("Snapshot cannot cross a nested Git repository")
         target = root / path
-        if not os.path.lexists(target):
+        found = _present(target)
+        if found is None:
             return None
-        linfo = _info(target)
+        linfo = _ordinary(found)
         if check_streams:
             try:
                 named_stream = has_named_data_stream(target)
@@ -278,11 +344,25 @@ def _read(root, path, limit=1024 * 1024, *, check_streams=False):
                 os.close(fd)
             if dfd is not None:
                 os.close(dfd)
+    _check_text(raw)
+    return raw
+
+
+_plain = set()  # Digests of contents that passed, under the rule that they passed.
+
+
+def _check_text(raw):
+    """Identical bytes under an identical rule get an identical answer. Only a pass is remembered."""
+    seen = sha256(raw).digest(), SECRET_TEXT
+    if seen in _plain:
+        return
     text = raw.decode("utf-8")
     if ("\0" in text or SECRET_TEXT.search(text)
             or text.lstrip("\ufeff").startswith("version https://git-lfs.github.com/spec/v1")):
         _fail("Snapshot requires UTF-8 text without secrets, NUL or LFS pointers")
-    return raw
+    if len(_plain) >= 1 << 16:
+        _plain.clear()
+    _plain.add(seen)
 
 
 def _entry(raw):
@@ -294,7 +374,7 @@ def inventory(root, limits=None, *, allow_empty=False, check_streams=False, incl
     """Full filesystem manifest; never consult Git ignore rules or follow links."""
     limits = _limits(limits)
     root = _directory(root)
-    files, directories = {}, set()
+    files, directories, total = {}, set(), 0
     def walk(folder):
         with os.scandir(folder) as entries:
             children = sorted(e.name for e in entries)
@@ -308,15 +388,19 @@ def inventory(root, limits=None, *, allow_empty=False, check_streams=False, incl
             if stat.S_ISDIR(info.st_mode):
                 _info(target, True)
                 directories.add(relative)
-                walk(target)
+                yield from walk(target)
             else:
-                raw = _read(root, relative, limits.max_file_bytes, check_streams=check_streams)
-                if raw is None:
-                    _fail("Incomplete snapshot inventory")
-                files[relative] = _entry(raw)
-                if len(files) > limits.max_files or sum(f["bytes"] for f in files.values()) > limits.max_bytes:
-                    _fail("Snapshot aggregate budget exceeded")
-    walk(root)
+                yield relative
+    def look(relative):
+        raw = _read(root, relative, limits.max_file_bytes, check_streams=check_streams)
+        if raw is None:
+            _fail("Incomplete snapshot inventory")
+        return relative, _entry(raw)
+    for relative, entry in in_order(look, walk(root)):
+        files[relative] = entry
+        total += entry["bytes"]
+        if len(files) > limits.max_files or total > limits.max_bytes:
+            _fail("Snapshot aggregate budget exceeded")
     _paths([*files, *(d + "/__directory_probe__" for d in directories)])
     required = {p for f in files for p in (str(a) for a in Path(f).parents) if p != "."}
     if not allow_empty and directories != {p.replace("\\", "/") for p in required}:
@@ -548,11 +632,17 @@ def _source(repo, reads, writes, limits, excluded=()):
     ignored = _ignored(repo, selected)
     files, blobs, modes = {}, {}, {}
     seen = {}
-    with _Blobs(*_git_command(repo, "cat-file", "--batch")) as objects:
+
+    def allowed():
         for path in selected:
             if _denied(path) or path in ignored:
                 _fail("Explicit scope includes an excluded path")
-            raw = _read(repo, path, limits.max_file_bytes, check_streams=True)
+            yield path
+
+    def look(path):
+        return path, _read(repo, path, limits.max_file_bytes, check_streams=True)
+    with _Blobs(*_git_command(repo, "cat-file", "--batch")) as objects:
+        for path, raw in in_order(look, allowed()):
             mode = (index.get(path) or heads.get(path) or {"mode": "100644"})["mode"]
             record = {"included": raw is not None, "reason": None if raw is not None else "absent", "worktree": None}
             for label, table in (("head", heads), ("index", index)):
@@ -743,6 +833,19 @@ def _check_copy(root, limits, base, modes):
         _fail("Snapshot modes differ from receipt")
 
 
+def write_all(destination, contents, modes):
+    """Write (path, bytes) pairs one file at a time per worker. Each file is complete or absent, as before."""
+    def write(item):
+        path, raw = item
+        target = destination / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(target, raw)
+        if os.name != "nt":
+            target.chmod(0o755 if modes[path] == "100755" else 0o644)
+    for _ in in_order(write, contents):
+        pass
+
+
 def _publish_snapshot(workspace, control, receipt, source, base, blobs, limits, check_inputs):
     """Publish across disjoint roots. A pending receipt is never a trust anchor."""
     staging = control.with_name("snapshot.pending")
@@ -771,12 +874,7 @@ def _publish_snapshot(workspace, control, receipt, source, base, blobs, limits, 
             stage.mkdir()
             for destination in (tree, stage / "base"):
                 destination.mkdir()
-                for path, raw in blobs.items():
-                    target = destination / path
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    atomic_write(target, raw)
-                    if os.name != "nt":
-                        target.chmod(0o755 if receipt["modes"][path] == "100755" else 0o644)
+                write_all(destination, blobs.items(), receipt["modes"])
             created = datetime.now(timezone.utc).isoformat()
 
         receipt = receipt | {"workspace_identity": _identity(_directory(tree)), "created_at": created}

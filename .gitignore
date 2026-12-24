@@ -472,3 +472,4 @@
 !/tests/v2/test_settle.py
 !/mah/relay_cleanup.py
 !/tests/v2/test_relay_cleanup.py
+!/tests/v2/test_in_order.py

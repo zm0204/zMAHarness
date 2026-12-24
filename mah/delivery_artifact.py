@@ -245,7 +245,8 @@ def _modes(root, files, original):
 
 def _copy(root, destination, manifest, modes, limits):
     destination.mkdir()
-    for path, entry in manifest["files"].items():
+    def copy(item):
+        path, entry = item
         raw = dw._read(root, path, limits.max_file_bytes)
         if raw is None or dw._entry(raw) != entry:
             _fail("bytes changed during collection")
@@ -254,6 +255,8 @@ def _copy(root, destination, manifest, modes, limits):
         atomic_write(target, raw)
         if os.name != "nt":
             target.chmod(0o755 if modes[path] == "100755" else 0o644)
+    for _ in dw.in_order(copy, manifest["files"].items()):
+        pass
     if dw.inventory(destination, limits) != manifest or _modes(destination, manifest["files"], modes) != modes:
         _fail("archive copy verification failed")
 
@@ -335,9 +338,8 @@ class _Git:
 
     @staticmethod
     def _blobs(root, manifest, paths):
-        for number, path in enumerate(paths, 1):
-            raw = dw._read(root, path)
-            if raw is None or dw._entry(raw) != manifest["files"][path]:
+        for number, raw in enumerate(dw.in_order(lambda path: dw._read(root, path), paths), 1):
+            if raw is None or dw._entry(raw) != manifest["files"][paths[number - 1]]:
                 _fail("sealed bytes changed before Git import")
             yield b"blob\nmark :%d\ndata %d\n%b\nget-mark :%d\n" % (number, len(raw), raw, number)
         yield b"done\n"
@@ -367,7 +369,7 @@ def _diff(store, base_tree, candidate_tree, changes, limits):
 
 def _materialize(store, tree, root):
     actual, modes = {}, {}
-    with dw._Blobs([*store.argv, "cat-file", "--batch"], store.env, store.root) as objects:
+    def blobs(objects):
         for row in store.run("ls-tree", "-rz", "--full-tree", tree).split(b"\0")[:-1]:
             meta, name = row.split(b"\t", 1)
             mode, kind, oid = meta.decode("ascii").split()
@@ -375,13 +377,11 @@ def _materialize(store, tree, root):
                 _fail("round-trip object type mismatch")
             path = name.decode("utf-8")
             blob = objects.read(oid, MIB)
-            target = root / path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write(target, blob)
-            if os.name != "nt":
-                target.chmod(0o755 if mode == "100755" else 0o644)
             actual[path] = dw._entry(blob)
             modes[path] = mode
+            yield path, blob
+    with dw._Blobs([*store.argv, "cat-file", "--batch"], store.env, store.root) as objects:
+        dw.write_all(root, blobs(objects), modes)
     return actual, modes
 
 
@@ -407,7 +407,7 @@ def _roundtrip(root, base_root, base, candidate, base_modes, candidate_modes, pa
 
 def _archive_manifest(root):
     """Include every archive file, allowing larger control JSON than Worker text."""
-    files, directories = {}, set()
+    files, directories, total = {}, set(), 0
     dw._directory(root)
     def walk(folder):
         with os.scandir(folder) as entries:
@@ -419,15 +419,19 @@ def _archive_manifest(root):
             if stat.S_ISDIR(target.lstat().st_mode):
                 dw._info(target, True)
                 directories.add(path)
-                walk(target)
+                yield from walk(target)
             else:
                 dw._info(target)
                 if path in {"delivery.receipt.json", "SEALED"}:
                     continue
-                files[path] = dw._entry(dw._read(root, path, 32 * MIB, check_streams=True))
-                if len(files) > 20032 or sum(x["bytes"] for x in files.values()) > 264 * MIB:
-                    _fail("archive budget exceeded")
-    walk(root)
+                yield path
+    def look(path):
+        return path, dw._entry(dw._read(root, path, 32 * MIB, check_streams=True))
+    for path, entry in dw.in_order(look, walk(root)):
+        files[path] = entry
+        total += entry["bytes"]
+        if len(files) > 20032 or total > 264 * MIB:
+            _fail("archive budget exceeded")
     dw._paths(files)
     required = {str(parent).replace("\\", "/") for p in files for parent in Path(p).parents if str(parent) != "."}
     if directories != required | {"base", "candidate", "evidence"}:
