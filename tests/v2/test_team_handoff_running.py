@@ -55,7 +55,7 @@ class TeamHandoffRunningTests(TeamCase):
         with (patch.object(collaboration, "_OFFLINE_JOINT_WORKER", script),
               patch.object(collaboration, "sleep", during_wait),
               patch.object(collaboration, "_spawn_offline_writer", wraps=collaboration._spawn_offline_writer) as spawn):
-            self.dispatch(1, "worker-2", {"two.txt": "sorted"}, code=10)
+            self.dispatch(1, "worker-2", {"two.txt": "sorted"}, code=31)
             run = self.call("status")["runs"][-1]
             self.assertEqual(run["state"], "COLLECTING")
             self.assertEqual(self.call("takeover")["next"], "accept_worker")

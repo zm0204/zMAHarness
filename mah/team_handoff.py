@@ -137,6 +137,14 @@ class _ExitPending(LedgerError):
     """Another dispatch still needs to commit its exit evidence."""
 
 
+class HandedOver(LedgerError):
+    """The Worker ended after another controller took over. Its exit is already recorded."""
+
+    def __init__(self, controller_id):
+        super().__init__(31, f"任務已交接，現在由 {controller_id} 負責")
+        self.controller_id = controller_id
+
+
 class DispatchLock(ExitStack):
     """A per-launch manager view for the two existing writer adapters."""
 
@@ -170,12 +178,25 @@ class DispatchLock(ExitStack):
         # The managed adapter collects internally immediately after this call.
         self.resume()
 
+    def _check_transfer(self):
+        # A superseded lease never becomes current again, so this needs no lock.
+        with _checked(), closing(connect_read_only(self.manager.database)) as db:
+            db.execute("BEGIN")
+            head = _history(db, self.task_id)[0]
+        if head and (head.controller_id, journal._lease(head)) != (self.controller_id, self.lease):
+            raise HandedOver(head.controller_id)
+
     def resume(self):
         if self.released:
-            self.enter_context(command_lock(self.manager, self.task_id, self.doing + "的收尾檢查", advice=(
-                "Worker 已執行完，收尾檢查還沒做。請用 mah team status 查進度，依提示用 accept-worker 接續原 Run，不可重派")))
-            self.released = False
-            settled_parent(self.manager, self.task_id, self.controller_id, lease=self.lease, action="collect")
+            self._check_transfer()
+            try:
+                self.enter_context(command_lock(self.manager, self.task_id, self.doing + "的收尾檢查", advice=(
+                    "Worker 已執行完，收尾檢查還沒做。請用 mah team status 查進度，依提示用 accept-worker 接續原 Run，不可重派")))
+                self.released = False
+                settled_parent(self.manager, self.task_id, self.controller_id, lease=self.lease, action="collect")
+            except LedgerError:
+                self._check_transfer()
+                raise
 
 
 def settled_parent(manager, task_id, controller_id, *, lease, action):

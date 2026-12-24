@@ -117,6 +117,8 @@ python -B -m mah team takeover --task-id sample --controller-id bravo
 python -B -m mah team status --task-id sample --controller-id bravo --lease <租約>
 ```
 
+Worker 執行中也能交接。原主控還在等的派工指令會在 Worker 結束後說明已交接給誰、Worker 有沒有做完，附 `run_id` 和用量，結束碼為 31。這不是派工失敗，也沒有收件。現任主控查 `status` 後對同一個 Run 執行 `accept-worker`，不可重派。
+
 `packet` 是交接當時的摘要。以目前的 `status` 或 `takeover` 回傳的 `next_step` 為準，保留任務代號、現任主控和完整租約，將尖括號連同內容換成實際參數。只在本機用 `status` 查看原卡、留言與工作副本，勿把私人路徑、原始對話或憑證寫入摘要。
 
 | 階段或線索 | 接手後的下一步 |

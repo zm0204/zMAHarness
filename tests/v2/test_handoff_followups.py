@@ -1,13 +1,20 @@
 """What each side of a controller handoff sees, with offline Workers and a local ledger."""
-from contextlib import chdir, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, chdir, closing, redirect_stdout
 import io
 import json
 from pathlib import Path
 import shlex
+import subprocess
+import sys
 from unittest.mock import patch
 
-from mah import cli
+from mah import cli, collaboration, joint_handoff, team_handoff
 from mah.config import load_config
+from mah.db import connect_read_only
+from mah.ledger import GrantLedger, dump
+from mah.run_manager import RunManager
+import test_claude_write
+import test_joint_claude
 from test_team_service import TeamCase
 
 
@@ -65,7 +72,6 @@ class DiscoveryTests(HandoffCase):
         self.assertEqual(self.call("takeover")["epoch"], 1)
 
     def ledger_card(self):
-        from mah.ledger import GrantLedger
         return GrantLedger(load_config(self.config).database).get_card(self.prepared["card_id"])["content_json"]
 
     def test_one_broken_task_does_not_hide_the_others(self):
@@ -82,3 +88,147 @@ class DiscoveryTests(HandoffCase):
     def test_list_without_a_ledger_creates_nothing(self):
         self.cli("team", "list", code=2)
         self.assertFalse(load_config(self.config).database.exists())
+
+
+class RunningTests(HandoffCase):
+    """The first controller's dispatch is still waiting when its successor takes over."""
+
+    def around(self, *, after_exit=lambda manager: None):
+        """Transfer once the Worker has been released, then observe the recorded exit."""
+        stack = ExitStack()
+        release = team_handoff.DispatchLock.mark_write_releasing
+
+        def released(lock, *args):
+            release(lock, *args)
+            self.sent = self.transfer()
+
+        stack.enter_context(patch.object(team_handoff.DispatchLock, "mark_write_releasing", released))
+        for name in ("record_exit", "record_write_exit"):
+            def recorded(manager, *args, original=getattr(RunManager, name), **kwargs):
+                original(manager, *args, **kwargs)
+                after_exit(manager)
+
+            stack.enter_context(patch.object(RunManager, name, recorded))
+        return stack
+
+    def interrupted_dispatch(self, run):
+        """The original command adds nothing to the ledger once the exit is recorded."""
+        kept = []
+        with self.around(after_exit=lambda _: kept.append(self.dump())):
+            result = run()
+        self.assertEqual([self.dump()], kept)
+        return result
+
+    def dump(self):
+        with closing(connect_read_only(self.ledger.database)) as db:
+            return list(db.iterdump())
+
+    def test_original_command_reports_the_transfer_without_collecting(self):
+        self.start()
+        self.round(1, ONE, {"one.txt": "one"})
+        result = self.interrupted_dispatch(lambda: self.dispatch(1, TWO, {"two.txt": "two"}, code=31))
+        self.assertNotIn("error", result)
+        self.assertEqual((result["handed_over_to"], result["worker"], result["round"], result["state"]),
+                         ("second", TWO, 1, "COLLECTING"))
+        for text in ("已交接給 second", "已做完", "由現任主控收件", "用量"):
+            self.assertIn(text, result["message"])
+        self.assertEqual(result["usage"], dict(total_tokens="未知", cost_usd="未知"))
+        self.assertNotIn(self.sent["lease"], json.dumps(self.raw_result))
+        self.assertNotIn("takeover", json.dumps(self.raw_result))
+        self.follow(self.sent)
+        run = self.call("status")["runs"][-1]
+        self.assertEqual(run["run_id"], result["run_id"])
+        with patch("mah.team_service._run_fake", side_effect=AssertionError("dispatched again")):
+            self.assertTrue(self.call("accept-worker", "--run-id", result["run_id"])["received"])
+        self.assertEqual(self.call("status")["workers"][TWO]["used"], 1)
+
+    def test_transfer_is_reported_while_the_successor_holds_the_task_lock(self):
+        self.start()
+        with patch.object(team_handoff, "DISPATCH_WAIT_SECONDS", 0.2), ExitStack() as held:
+            with self.around(after_exit=lambda manager: held.enter_context(
+                    joint_handoff._writer(manager, "sample", doing="接手核對"))):
+                result = self.dispatch(1, ONE, {"one.txt": "one"}, code=31)
+        self.assertEqual(result["handed_over_to"], "second")
+
+    def test_failed_worker_is_not_described_as_finished(self):
+        self.start()
+        writer = collaboration._run_offline_writer
+
+        def failing(*args, **kwargs):
+            return writer(*args, **(kwargs | dict(scenario="failed")))
+
+        with patch.object(collaboration, "_run_offline_writer", failing):
+            result = self.interrupted_dispatch(lambda: self.dispatch(1, ONE, {}, code=31))
+        self.assertEqual((result["handed_over_to"], result["state"]), ("second", "FAILED"))
+        self.assertIn("沒有成功", result["message"])
+        self.assertNotIn("已做完", result["message"])
+
+    def test_managed_worker_usage_reaches_the_first_controller(self):
+        joint = test_joint_claude.JointClaudeTests()
+        self.addCleanup(joint.doCleanups)
+        joint.setUp()
+        f = self.fixture = joint.fixture
+        self.config = f.root / "harness.local.toml"
+        self.ledger, self.manager = f.ledger, f.manager
+
+        def spawn(argv, **options):
+            if argv[0] == str(f.exe):
+                return f.spawn(argv, **options)
+            args = list(argv)
+            offset = args.index(str(f.exe))
+            run_id = json.loads(args[-1])["properties"]["run_id"]["const"]
+            f.script.write_text(test_claude_write.FAKE_CLAUDE.replace("permission_denials=", "total_cost_usd=0.25, usage=dict("
+                "input_tokens=100, output_tokens=20, cache_creation_input_tokens=0, cache_read_input_tokens=3), "
+                "permission_denials="), encoding="utf-8")
+            result = dict(schema_version="2.0", run_id=run_id, template="delegate-implement", status="completed",
+                          summary="Updated", blocked_reason=None, open_questions=[],
+                          template_payload=dict(changed_files=["answer.txt"], commands_run=[], notes=""))
+            joint.settings.write_text(dump(dict(scenario="success", init={}, attempts=[], result=result, create=False,
+                                                workspace=str(options["cwd"]), version=joint.version)), encoding="utf-8")
+            args[offset:offset + 1] = [sys.executable, "-I", "-B", str(f.script)]
+            return subprocess.Popen(args, **options)
+
+        joint.spawn.side_effect = spawn
+        self.repo, self.task = f.repo, f.root / "task.md"
+        self.task.write_bytes(joint.task)
+        self.workers = [dict(participant=ONE, write_scope=["answer.txt"], adapter="claude-print", model="sonnet",
+                             effort="low"), dict(participant=TWO, write_scope=["local.txt"])]
+        prepared = self.call("prepare", "--repo", f.repo, "--task-file", self.task, "--plan-file",
+                             self.json_file(joint.plan), "--workers-file", self.json_file(self.workers),
+                             "--controller-file", "api.txt")
+        self.cli("grant", "approve", prepared["card_id"], "--sha", prepared["card_sha256"], "--via", "codex_prompt")
+        result = self.interrupted_dispatch(lambda: self.call("dispatch", "--worker", ONE, "--round", 1, code=31))
+        self.assertEqual(result["usage"], dict(total_tokens=123, cost_usd=0.25))
+        self.assertIn("123 tokens", result["message"])
+        self.follow(self.sent)
+        accepted = self.call("accept-worker", "--run-id", result["run_id"])
+        self.assertTrue(accepted["received"])
+        self.assertEqual(accepted["total_tokens"], 123)
+
+
+class FencedTests(HandoffCase):
+    def test_replaced_controller_learns_who_is_in_charge(self):
+        self.start()
+        run = self.dispatch(1, ONE, {"one.txt": "one"})["run_id"]
+        old, sent = self.common.copy(), self.transfer()
+        before = self.ledger.database.read_bytes()
+        post = self.json_file(dict(kind="message", parent="sample:1", summary="late"))
+        for args in (("post", "--request-id", "late", "--body-file", post), ("accept-worker", "--run-id", run),
+                     ("integrate",), ("status",), ("takeover",), ("handoff", "--to", "third", "--operation-id", "x")):
+            with self.subTest(action=args[0]):
+                self.common = old
+                result = self.call(*args, code=10)
+                self.assertIn("現在由 second 負責", result["error"])
+                self.assertIn("Controller fenced", result["error"])
+                self.assertIn("second", result["next_step"])
+                self.assertNotIn("takeover", json.dumps(result))
+                self.assertNotIn(sent["lease"], json.dumps(result))
+        self.assertEqual(self.ledger.database.read_bytes(), before)
+
+    def test_current_controller_without_its_lease_is_still_sent_to_takeover(self):
+        self.start()
+        self.transfer()
+        self.common = ["--task-id", "sample", "--controller-id", "second"]
+        result = self.call("integrate", code=10)
+        self.assertEqual(result["next_step"], "mah team takeover --task-id sample --controller-id second")
+        self.assertEqual(self.call("takeover")["controller"], "second")

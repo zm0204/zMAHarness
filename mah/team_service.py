@@ -893,15 +893,18 @@ def dispatch(manager, task_id, controller_id, *, worker, number, instructions, e
             for source in _overlays(manager, inputs):
                 delivery_artifact.verify_delivery(source.delivery)
             launch = lock.launch
-            if spec["adapter"] == "fake":
-                _run_fake(launch, child, task, edits, posts=posts)
-            else:
-                adapter = write_adapter(spec["adapter"], config, spec["model"], spec["effort"], manager=launch)
-                launch.dispatch(adapter, grant_id=child["grant_id"], run_id=snapshot.run_id, repo_root=snapshot.repo,
-                                template=DELEGATE_TEMPLATE, model=spec["model"], effort=spec["effort"], task=task,
-                                workspace=snapshot.workspace, worktree_root=manager.database.parent / "team",
-                                timeout_s=spec["timeout_seconds"])
-        lock.resume()
+            try:
+                if spec["adapter"] == "fake":
+                    _run_fake(launch, child, task, edits, posts=posts)
+                else:
+                    adapter = write_adapter(spec["adapter"], config, spec["model"], spec["effort"], manager=launch)
+                    launch.dispatch(adapter, grant_id=child["grant_id"], run_id=snapshot.run_id, repo_root=snapshot.repo,
+                                    template=DELEGATE_TEMPLATE, model=spec["model"], effort=spec["effort"], task=task,
+                                    workspace=snapshot.workspace, worktree_root=manager.database.parent / "team",
+                                    timeout_s=spec["timeout_seconds"])
+                lock.resume()
+            except team_handoff.HandedOver as exc:
+                return _handed_over(manager, exc.controller_id, snapshot.run_id, worker, number)
         stopped = team_plan.team_status(manager.ledger, parent["grant_id"])["stopped"]
         run = manager.ledger.get_run(snapshot.run_id)
         if stopped and run["state"] in ("COLLECTING", "DELIVERED"):
@@ -912,6 +915,28 @@ def dispatch(manager, task_id, controller_id, *, worker, number, instructions, e
         return dict(run_id=snapshot.run_id, state=result["state"], reason=result["state_reason"],
                     gate=result["gate"], worker=worker, round=number) | _reported(result) | progress(
                         manager, task_id, controller_id)
+
+
+def _handed_over(manager, controller_id, run_id, worker, number):
+    """Tell the previous controller how the Worker ended. Collection belongs to the current one."""
+    run = manager.ledger.get_run(run_id)
+    folder = manager.root / run_id
+    failure = worker_result.failure(folder, run)
+    if run["state"] in ("COLLECTING", "DELIVERED", "SUCCEEDED") or run["state_reason"] == "no_change":
+        ended = "已做完，由現任主控收件"
+    elif run["state"] == "FAILED":
+        reason = worker_result.failure_text(failure) if failure else str(run["state_reason"])
+        ended = f"已結束但沒有成功（{reason}），由現任主控查核"
+    else:
+        ended = "已結束但結果不明，由現任主控查核，不可重派"
+    unknown = worker_result.UNKNOWN
+    usage = worker_result.usage(folder, run) or dict(total_tokens=unknown, cost_usd=unknown)
+    extra = dict(failure=failure, model_info=worker_result.model_view(folder, run))
+    return dict(handed_over_to=controller_id, run_id=run_id, worker=worker, round=number, state=run["state"],
+                usage=usage, message=f"任務已交接給 {controller_id}。{worker} 第 {number} 輪{ended}。"
+                f"{worker_result.usage_text(usage)}。這個指令不收件。",
+                next_step=f"這個對話不用再操作，請由現任主控 {controller_id} 接續") | {
+                    key: value for key, value in extra.items() if value is not None}
 
 
 def _reported(result):

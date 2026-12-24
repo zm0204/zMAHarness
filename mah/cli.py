@@ -63,7 +63,8 @@ def _team_commands(groups):
                               "claude-print 自己讀寫檔案，codex-exec 是提案式，修改由 mah 套用。每輪完整提示上限 256 KiB，超限不啟動")
     prepare.add_argument("--ttl-minutes", type=int, default=120, help="授權有效分鐘數，預設 120")
     action("status", "唯讀查看團隊卡、輪次、CLI 回報模型、自測建議與整合前的自述提醒")
-    dispatch = action("dispatch", "派指定輪次，重跑時沿用原卡。回傳巢狀過深仍記錄失敗與用量。錯誤訊息先替換匯入引用再截短")
+    dispatch = action("dispatch", "派指定輪次，重跑時沿用原卡。回傳巢狀過深仍記錄失敗與用量。錯誤訊息先替換匯入引用再截短。"
+                      "執行中已交接時，Worker 結束後只回報結果和用量，不收件，結束碼 31")
     dispatch.add_argument("--worker", required=True, choices=("worker-1", "worker-2"), help="本輪負責人")
     dispatch.add_argument("--round", type=int, required=True, help="這位 Worker 的輪次，從 1 開始")
     instructions = dispatch.add_mutually_exclusive_group()
@@ -1048,7 +1049,7 @@ def main(argv=None):
             if args.action == "integrate" and result.get("adapter") == "fake":
                 result["adapter"] = "mah 本機整合"
             _team_output(result, _shared_config(config, args))
-            return 30 if "error" in result else 0
+            return 31 if "handed_over_to" in result else 30 if "error" in result else 0
         if args.group == "joint":
             _team_output(joint_command(manager, config, args), _shared_config(config, args))
             return 0
