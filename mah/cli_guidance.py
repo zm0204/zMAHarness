@@ -14,7 +14,7 @@ from .db import connect_read_only
 
 _SUBCOMMANDS = (
     "team|joint|grant|audit|card|isolation|dispatch|cleanup|import|delegate|"
-    "preflight|route|models|status|collect|verify|accept|reject|resolve|delivery|bundle|worktree"
+    "preflight|route|models|where|status|collect|verify|accept|reject|resolve|delivery|bundle|worktree"
 )
 _COMMAND_RE = re.compile(rf"(?<![A-Za-z0-9_.-])(?<!-m )mah (?=(?:{_SUBCOMMANDS})\b)")
 _AUDIT_RE = re.compile(r"\bmah audit ([A-Za-z0-9][A-Za-z0-9_.-]*)")

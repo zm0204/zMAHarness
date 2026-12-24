@@ -201,6 +201,8 @@ def parser():
     prepare.add_argument("--run-id")
     prepare.add_argument("--timeout", type=int, default=TEMPLATE_TIMEOUTS[DELEGATE_TEMPLATE])
     prepare.add_argument("--ttl-minutes", type=int)
+    where_cmd = groups.add_parser("where", help="顯示目前載入的程式副本、Python 與設定檔位置（離線唯讀）")
+    where_cmd.add_argument("--config", type=Path, default=argparse.SUPPRESS, help="本機 TOML 設定檔")
     check = groups.add_parser("preflight", description="逐項列出檢查結果。未檢查或無法確認的額度不代表可用，不呼叫模型。", help="出卡前的唯讀可行性檢查")
     check.add_argument("--repo", type=Path, required=True)
     check.add_argument("--adapter", choices=dispatchable_names(), default=DEFAULTS["defaults"]["review"]["adapter"])
@@ -947,6 +949,11 @@ def main(argv=None):
         output(dict(error=str(exc), message="請核對指令與必要參數", next_step=_command_hint("mah team --help", config_path)))
         return exc.code
     try:
+        if args.group == "where":
+            from .config import where_report
+
+            output(where_report(args.config))
+            return 0
         if args.group == "import":
             from .external_cli import import_command
 

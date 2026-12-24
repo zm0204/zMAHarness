@@ -9,7 +9,7 @@ from typing import Any
 
 from .adapters.registry import executable_lookup, executable_missing_reason, preflight_check, refused_model_reason
 from .config import HOME_VARIABLE, Config, ConfigError, adapter_enabled, default_config_path, load_config, \
-    sandbox_redirect_detected
+    missing_config_hint, sandbox_redirect_detected
 from .executable_path import EXECUTABLE_INSIDE_PROJECT, inside_roots
 from .ledger import TARGET_ID, LedgerError, valid_id
 from .login_status import codex_login_reasons, login_reasons
@@ -110,6 +110,7 @@ def common_checks(repo, config_path=None):
             reasons.append(f"ZMAHARNESS_HOME 指定的位置沒有設定檔：{path}")
         else:
             reasons.append(f"找不到本機設定檔 {path}，請先執行 setup.ps1。")
+        reasons.append(missing_config_hint(path))
 
     redirected = sandbox_redirect_detected()
     return CommonCheckReport(
