@@ -128,7 +128,7 @@
 !/docs/ADAPTERS.md
 !/tests/v2/test_agy_print.py
 !/tests/v2/fixtures/
-!/tests/v2/fixtures/agy-1.5.5-phase0b2-redacted.json
+!/tests/v2/fixtures/agy-1.5.5-analysis-redacted.json
 !/tests/v2/test_agy_process.py
 !/tests/v2/fixtures/agy-1.5.5-review-smoke-redacted.json
 !/tests/v2/fixtures/agy-1.5.9-claude-sonnet-narration-redacted.json
@@ -318,10 +318,10 @@
 !/tests/v2/test_joint_decision_policy.py
 !/tests/v2/test_joint_verification_binding.py
 !/tests/v2/test_joint_writeback.py
-!/docs/v2/PHASE5B_C1.md
+!/docs/v2/DIRECTORY_SNAPSHOT.md
 !/mah/delivery_artifact.py
 !/tests/v2/test_delivery_artifact.py
-!/docs/v2/PHASE5B_C2.md
+!/docs/v2/SEALED_DELIVERY.md
 !/mah/delivery_service.py
 !/tests/v2/test_delivery_service.py
 !/mah/joint_report.py

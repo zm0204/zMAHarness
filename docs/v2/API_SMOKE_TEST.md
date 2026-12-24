@@ -1,10 +1,10 @@
-# openai-api 真實 Smoke Test（4a-1 精簡版）
+# openai-api 真實 Smoke Test（精簡版）
 
 ## 目的與範圍
 
-依第 4 階段規格（`spec-api-worker.md` §9.2，S0～S10）在 `phase4a-1` 分支（基準 commit `3961358`）對 `openai-api` 執行一次免費的本機 LM Studio 真實派工驗收，確認 `preflight` → 對話出卡 → `bundle` → `card` → `grant` → `dispatch` → 獨立查核 → `verify` → `accept` → 重複 `collect` → 伺服器關閉後 `preflight` 阻擋的完整鏈路。
+依第 4 階段規格（§9.2，S0～S10，基準 commit `3961358`）對 `openai-api` 執行一次免費的本機 LM Studio 真實派工驗收，確認 `preflight` → 對話出卡 → `bundle` → `card` → `grant` → `dispatch` → 獨立查核 → `verify` → `accept` → 重複 `collect` → 伺服器關閉後 `preflight` 阻擋的完整鏈路。
 
-4a-1 尚未實作 `mah route` 與 `mah models` 的 `openai-api` 整合，本次不經 `mah route`，由主控依 `mah preflight` 結果手寫卡片，仍完整遵守先出卡、暫停、收到使用者同意回覆後才建卡核准派工的規則。
+精簡版尚未實作 `mah route` 與 `mah models` 的 `openai-api` 整合，本次不經 `mah route`，由主控依 `mah preflight` 結果手寫卡片，仍完整遵守先出卡、暫停、收到使用者同意回覆後才建卡核准派工的規則。
 
 ## 環境與設定
 
@@ -31,7 +31,7 @@ S5 在對話中以原生互動卡片提出單檔 `mah/adapters/base.py`（92 行
 
 | 步驟 | 執行內容 | 結果 |
 | --- | --- | --- |
-| S0 | 4a-1 離線測試與乾淨 clone 檢查 | 事前於 `phase4a-1`（`3961358`）通過 |
+| S0 | 精簡版離線測試與乾淨 clone 檢查 | 事前於 `精簡測試版`（`3961358`）通過 |
 | S1 | 啟動 LM Studio 本機伺服器（`127.0.0.1:1234`）並載入 `qwen2.5-7b-instruct-1m` | 伺服器執行中，`/v1/models` 已列出目標模型 |
 | S2 | 備份並更新 `harness.local.toml` | 已加入 `"openai-api"`、`[api]`、`[api.providers.lmstudio]`，無金鑰 |
 | S3～S4 | `python -B -m mah preflight --repo <repo> --adapter openai-api --model lmstudio:qwen2.5-7b-instruct-1m` | 結束碼 `0`；`ok: true`、`billing: "local"`、`billing_notice: null`、`adapter_executable_found: null` |
@@ -78,15 +78,15 @@ Worker 回傳 5 項 `minor` 發現，主控逐一回到 `mah/adapters/base.py` �
 
 ## V 系列待查證項目實際觀察
 
-| # | 項目 | 4a-1 精簡 smoke 觀察結果 |
+| # | 項目 | 精簡 smoke 觀察結果 |
 | --- | --- | --- |
-| V3 | LM Studio `/v1/models` 是否列出未載入的模型；未載入時首次請求的行為 | 本次測試前已先載入 `qwen2.5-7b-instruct-1m`，`/v1/models` 確實列出該模型且 `mah preflight` 通過。未載入模型是否出現在 `/v1/models` 及未載入時首次請求行為尚未在此批實測，留待 4a-2（`mah models`）階段確認。 |
-| V4 | LM Studio 模型 ID 是否可能含 `TARGET_ID` 不允許的字元 | 本次實測模型 ID 為 `qwen2.5-7b-instruct-1m`，僅含英數字、`.`、`-`，與前綴組合成 `lmstudio:qwen2.5-7b-instruct-1m` 完全符合 `ledger.TARGET_ID`。其他可能含 `@` 等字元的 LM Studio 模型 ID 留待 4a-2 `mah models --all` 確認。 |
+| V3 | LM Studio `/v1/models` 是否列出未載入的模型；未載入時首次請求的行為 | 本次測試前已先載入 `qwen2.5-7b-instruct-1m`，`/v1/models` 確實列出該模型且 `mah preflight` 通過。未載入模型是否出現在 `/v1/models` 及未載入時首次請求行為尚未在此批實測，留待整合版（`mah models`）階段確認。 |
+| V4 | LM Studio 模型 ID 是否可能含 `TARGET_ID` 不允許的字元 | 本次實測模型 ID 為 `qwen2.5-7b-instruct-1m`，僅含英數字、`.`、`-`，與前綴組合成 `lmstudio:qwen2.5-7b-instruct-1m` 完全符合 `ledger.TARGET_ID`。其他可能含 `@` 等字元的 LM Studio 模型 ID 留待整合版 `mah models --all` 確認。 |
 | V5 | LM Studio 回應的 `id` 格式、是否回報 `usage` | **已確認**。原始回應 `id` 為 `chatcmpl-2lx4avuutkf1rlxsg7uim8`（`chatcmpl-<隨機英數>`），`model` 與 `system_fingerprint` 皆為 `qwen2.5-7b-instruct-1m`，且完整回報 `usage`（`prompt_tokens`、`completion_tokens`、`total_tokens` 與 `completion_tokens_details.reasoning_tokens`）。額外觀察：非思考型模型仍在 `choices[0].message` 附帶 `"reasoning_content": ""` 與 `"tool_calls": []`；Adapter 正確將空陣列 `tool_calls` 視為正常回應、將空字串 `reasoning_content` 判定為 `reasoning_field_present: false`。 |
 | V7 | LM Studio 本機伺服器的預設綁定位址、是否有 API 權杖選項 | 本次本機伺服器綁定於 `http://127.0.0.1:1234`（僅 loopback，不開啟區域網路服務，未啟用 API 權杖驗證），與規格 §2.1 設定一致。 |
 | V8 | Windows 沙盒是否以 10013 擋 loopback | **於 Antigravity 環境確認**：Antigravity Windows 沙盒以 `WinError 10013` 阻擋 loopback，因此本次 `mah` 指令於沙盒外執行；S10 關閉伺服器後於沙盒外重跑 `mah preflight` 觸發連線被拒（`10061`），正確擋下並回報「找不到本機模型伺服器（127.0.0.1:1234）…」。Codex Desktop Windows 沙盒內的實際行為留待 Codex 主控實測（10061 與沙盒內 10013 分流已由離線測試涵蓋）。 |
 
-註：為確保 S9 驗收條件「伺服器端只有一筆 `/v1/chat/completions` 請求」，本次未對不存在模型送出額外推論請求；V1、V2、V6、V12、V13 依規格留待 4a-2 或對應 provider 的 smoke 階段查證。
+註：為確保 S9 驗收條件「伺服器端只有一筆 `/v1/chat/completions` 請求」，本次未對不存在模型送出額外推論請求；V1、V2、V6、V12、V13 依規格留待整合版或對應 provider 的 smoke 階段查證。
 
 ## 去識別化
 
@@ -94,11 +94,11 @@ Worker 回傳 5 項 `minor` 發現，主控逐一回到 `mah/adapters/base.py` �
 
 ---
 
-# openai-api 真實 Smoke Test（4a-2：3d 整合與 LM Studio）
+# openai-api 真實 Smoke Test（整合版：模型路由整合與 LM Studio）
 
 ## 目的與範圍
 
-依第 4 階段規格（`spec-api-worker.md` §9.3，步驟 0～16 與 9 條驗收條件）在 `phase4a-2` 分支（基準 commit `3a62f26`）對 `openai-api` 執行免費的本機 LM Studio 真實 smoke。與 4a-1 精簡版的差異是這次經過 `mah models`、`models.local.toml` 別名與 `mah route` 出卡，並加測服務關閉、`FAILED_PRE_SUBMIT` 退款關閉 Grant、停用 `openai-api` 的基準比對，以及思考型模型（步驟 16）。
+依第 4 階段規格（§9.3，步驟 0～16 與 9 條驗收條件，基準 commit `3a62f26`）對 `openai-api` 執行免費的本機 LM Studio 真實 smoke。與精簡版的差異是這次經過 `mah models`、`models.local.toml` 別名與 `mah route` 出卡，並加測服務關閉、`FAILED_PRE_SUBMIT` 退款關閉 Grant、停用 `openai-api` 的基準比對，以及思考型模型（步驟 16）。
 
 主控分兩段：步驟 0～14 由 Codex 主控執行，用量耗盡後由 Claude 主控接手步驟 15、16、驗收條件 7 與本紀錄。全程不修改程式碼；`harness.local.toml`、`models.local.toml` 的每次變更都由使用者親手完成。
 
@@ -115,7 +115,7 @@ Worker 回傳 5 項 `minor` 發現，主控逐一回到 `mah/adapters/base.py` �
 ## 規格勘誤
 
 1. **dispatch 到 `COLLECTING` 的結束碼是 30，不是 0。** 規格 §9.3 步驟 10 的預期「結束碼 0」不正確；`COLLECTING` 本來就以結束碼 30 交給主控查核（`verify` 通過後才進入 `SUCCEEDED`）。步驟 10 以結束碼 30、`COLLECTING`／`structured_result_collected` 判為通過。
-2. **驗收條件 5 改寫為「沙盒外擋；沙盒內放行並標 `needs_unsandboxed_dispatch`；Run 與 Grant 不變」。** 依據：`mah/adapters/api_providers.py` 在 `sandbox_redirect_detected` 時刻意放行 `permission_denied`（規格 §5.2 D14 允許沙盒的 10013），規格 §9.3 步驟 14 與條件 5 要求沙盒內也擋，兩處互相矛盾。V8 已確認 Codex 沙盒對 loopback 一律回 10013，沙盒內無法分辨「服務沒開」與「被沙盒擋」，因此放行並標示需沙盒外派工是合理設計。依此改寫後條件 5 記為通過。
+2. **驗收條件 5 改寫為「沙盒外擋；沙盒內放行並標 `needs_unsandboxed_dispatch`；Run 與 Grant 不變」。** 依據：`mah/adapters/api_providers.py` 在 `sandbox_redirect_detected` 時刻意放行 `permission_denied`（規格 §5.2 允許沙盒的 10013），規格 §9.3 步驟 14 與條件 5 要求沙盒內也擋，兩處互相矛盾。V8 已確認 Codex 沙盒對 loopback 一律回 10013，沙盒內無法分辨「服務沒開」與「被沙盒擋」，因此放行並標示需沙盒外派工是合理設計。依此改寫後條件 5 記為通過。
 
 ## 執行經過（步驟 0～16）
 
@@ -144,7 +144,7 @@ Worker 回傳 5 項 `minor` 發現，主控逐一回到 `mah/adapters/base.py` �
 - `workspace_changed = false`，`pid`、`exit_code`、`model_observed` 皆為 null。
 - 這個 Run 停在 `FAILED_PRE_SUBMIT`，依規格不執行 `resolve`。
 
-## 步驟 16：思考型模型（D13 的依據）
+## 步驟 16：思考型模型
 
 - 路由：`mah route --override lmstudio:qwen/qwen3-8b --adapter openai-api`（`--card-effort medium`）→ `ok: true`，`recommended.model = "lmstudio:qwen/qwen3-8b"`、`effort = "medium"`、`status = "unclassified"`、`family = null`、`billing = "local"`、`billing_notice = null`。模型 ID 含 `/`，路由、卡片與派工都接受。
 - Run：`api-91b1e8f761844896abe0fa4462f1f50f`；Card：`card-e93612966b304ab09b9f2b1df0497282`；Grant：`9f4d72a2d6b84efda52e4e5deae19fa2`。任務、檔案與步驟 10 相同（同一份 `base.py` 與指示）。
@@ -166,7 +166,7 @@ Worker 回傳 5 項 `minor` 發現，主控逐一回到 `mah/adapters/base.py` �
 | --- | --- | --- | --- |
 | 1 | 經別名與 `mah route` 出卡，到達 `COLLECTING`，`verify` 為 `verified`，並記錄採納 | **通過** | 步驟 6、8a、10、12：Run `api-ca1ae520d97b45e39665fb201715bac0` 為 `SUCCEEDED`／`result_verified`，`acceptance_status = ACCEPTED` |
 | 2 | 收據與帳本 | **通過** | 步驟 11 的 13 項檢查全部為真：`exit_code`、`pid`、`cli_version` 為 null，`model_observed = "qwen2.5-7b-instruct-1m"`；`conversation_id = "api:<run_id>"` 且與 `api.capture.json` 一致；檔案齊全、雜湊一致、`capture_matches` 為真；`api.request.json` 無工具鍵，`api.process.json` 回應標頭只有 `content-type`；收據不含請求標頭或 `Authorization`；`workspace_changed = false`（派工前後雜湊 `c50ffb14…37b4e3d2b` 相同） |
-| 3 | 3d 整合 | **通過** | 步驟 6：本機覆寫模型 `available: true`；步驟 8a：不傳 `--adapter` 的別名展開為 `lmstudio:qwen2.5-7b-instruct-1m`、`effort = medium`；步驟 8c：`--mode worktree` 被拒（結束碼 30） |
+| 3 | 模型路由整合 | **通過** | 步驟 6：本機覆寫模型 `available: true`；步驟 8a：不傳 `--adapter` 的別名展開為 `lmstudio:qwen2.5-7b-instruct-1m`、`effort = medium`；步驟 8c：`--mode worktree` 被拒（結束碼 30） |
 | 4 | 不重送 | **通過** | 步驟 13：重複 `collect` 後帳本、Grant、收據不變；使用者確認伺服器紀錄只有 1 筆推論請求 |
 | 5 | 服務沒開時 `preflight` 與 `route` 擋下，沒有 Run、沒有消耗 Grant | **通過（依勘誤 2 的改寫）** | 步驟 14：沙盒外兩者結束碼 30、`ok: false`；沙盒內放行並標 `needs_unsandboxed_dispatch: true`；帳本 18／18／18 前後不變，Run 與 Grant 無變動 |
 | 6 | 確定沒送出時 Run 為 `FAILED_PRE_SUBMIT`、Grant 為 `CLOSED`，同一 Grant 無法再派工 | **通過** | 步驟 15：`FAILED_PRE_SUBMIT`／`process_not_started`、Grant `CLOSED` 且 `used_dispatches = 0`、再派工結束碼 12 |
@@ -179,21 +179,21 @@ Worker 回傳 5 項 `minor` 發現，主控逐一回到 `mah/adapters/base.py` �
 - 做法：使用者從 `adapters.enabled` 暫時移除 `"openai-api"`（`[api.providers.lmstudio]` 保留）；主控用 `git worktree` 在 `%TEMP%` 建立 `7b0f6c9`，不切換目前的 checkout。以同一份設定，對兩邊各跑 `mah route --task review --level light --mode bundle --controller claude` 與 `doctor.ps1`／`models_report`，比較後移除 worktree，並請使用者改回設定。基準用 `7b0f6c9` 的實際輸出，而不是 fixture。
 - `mah route`：決策欄位（`ok`、`card`、`recommended`、`alternate`、`reasons`、`needs_unsandboxed_dispatch`）兩邊完全相同。在真實設定下，兩邊只有 `catalog.local_overrides` 與 `warnings` 不同，因為 `models.local.toml` 含 `openai-api` 路由，`7b0f6c9` 不支援，會整份忽略並多一條警告。為排除這個干擾，另用只含 `harness.local.toml`、沒有 `models.local.toml` 的暫存 `LOCALAPPDATA` 再比一次，快取暖機後 `mah route` 輸出逐位元組相同。
 - Doctor 額度摘要：兩邊都是 `額度 chatgpt ok（6%/17%）、claude ok（24%/23%）`，沒有 `local:*` 或 `api:*`。
-- 附註：`models_report` 的偵測欄位在目前分支多一個 `openai-api disabled`（`7b0f6c9` 沒有）。這屬於 4a-2「沒有目錄 route 時也列出 `openai-api`」的預期行為，不在額度摘要內，這裡如實記錄。
+- 附註：`models_report` 的偵測欄位在目前分支多一個 `openai-api disabled`（`7b0f6c9` 沒有）。這屬於整合版「沒有目錄 route 時也列出 `openai-api`」的預期行為，不在額度摘要內，這裡如實記錄。
 - 附註：`7b0f6c9` 的 `doctor.ps1` 在 worktree 無法完整通過，因為 `zmaharness.pth` 指向主副本、worktree 沒有 `.local\settings.json`；這是環境因素，不影響模型與額度那一行。
 - 附註：「openai-api 未啟用，已略過 api.providers 設定」這條警告只出現在 `mah models`，這次的 `mah route` 與 Doctor 輸出裡沒有。
 
 ## 沙盒內 `mah models --refresh --all` 不返回：既有問題，另開一批修（已修，待沙盒實測）
 
-- 現象：在 Codex 沙盒內，伺服器關閉時執行 `python -B -m mah models --refresh --all`，60 秒內沒有任何輸出，被監督程式終止（`phase4a-2`：60.018 秒；步驟 4 第一次曾超過 3 分鐘），設定的整體逾時上限是 25 秒。
-- 結論：**這是既有問題，不是 4a-2 引入**，不擋 4a-2。`main` 的 `7b0f6c9` 同樣重現（60.035 秒，stdout 為 0 位元組）。
+- 現象：在 Codex 沙盒內，伺服器關閉時執行 `python -B -m mah models --refresh --all`，60 秒內沒有任何輸出，被監督程式終止（`整合測試版`：60.018 秒；步驟 4 第一次曾超過 3 分鐘），設定的整體逾時上限是 25 秒。
+- 結論：**這是既有問題，不是整合版引入**，不擋整合版。`main` 的 `7b0f6c9` 同樣重現（60.035 秒，stdout 為 0 位元組）。
 - 堆疊（`faulthandler`，30 秒時傾印）：主執行緒在 `model_detect.py:154` 的 `update_routing_cache` 等待 `_CACHE_LOCK`（由 `models_report:766` 呼叫）；偵測工作執行緒在 `detect_adapters:383 → update_routing_cache:157 → write_routing_cache:146 → atomic_io.atomic_write:11 → tempfile.NamedTemporaryFile → _mkstemp_inner:256 os.open`。也就是持有共用鎖時寫入快取，繞過了整體逾時。
 - 僅為推論：Python `tempfile` 在 Windows 遇到 `PermissionError` 會重試，可能與沙盒的寫入限制互動；未做獨立的權限迴圈實驗。
 - 處理：在同一分支的後續 commit 修正（`atomic_write` 改為自行產生隨機檔名、`os.open` 加 `O_EXCL` 只試一次，失敗立即拋出；路由快取寫入遇 `OSError` 本來就會略過）。離線測試已覆蓋，Codex 沙盒內的實測等 Codex 恢復後另外做，尚未驗證。證據見 smoke 暫存目錄的 `step14-main-comparison.json` 與 `step14-main-faulthandler.stderr.log`。
 
 ## V 系列待查證項目實際觀察
 
-| # | 項目 | 4a-2 觀察結果 |
+| # | 項目 | 整合版觀察結果 |
 | --- | --- | --- |
 | V3 | LM Studio `/v1/models` 是否列出未載入的模型；未載入時首次請求的行為 | 部分確認。載入 Qwen3 後，`/v1/models` 同時列出 `qwen/qwen3-8b`、`qwen2.5-7b-instruct-1m` 與 `text-embedding-nomic-embed-text-v1.5`；步驟 4 時列出的也包含 embedding 模型，所以清單不只含目前載入的聊天模型，`mah` 把它們都列為未分級。各模型當下是否已載入，本次沒有從 LM Studio 端逐一確認；「未載入時首次請求的行為」沒有測。 |
 | V4 | LM Studio 模型 ID 是否可能含 `TARGET_ID` 不允許的字元 | 已確認可能含 `/`。`qwen/qwen3-8b` 組成 `lmstudio:qwen/qwen3-8b` 後，`route`、`preflight`、`card create`、`grant approve`、`dispatch` 與帳本都接受。 |
@@ -209,11 +209,11 @@ Worker 回傳 5 項 `minor` 發現，主控逐一回到 `mah/adapters/base.py` �
 ## 合併前建議
 
 1. **V12 的 404 比對器對 LM Studio 不會觸發**：打錯模型名時，LM Studio 會悄悄用目前載入的模型跑完。已在後續 commit 修正：`openai-api` 在 HTTP 200 後比對回應的 `model` 與核准模型（去掉 `<provider>:` 前綴、忽略大小寫）；本機 kind（`lmstudio`、`ollama`）不一致時判 `FAILED`／`model_mismatch`，不寫 `result.json` 與 `DONE`、不重試、Grant 不退回；雲端 kind 與缺 `model` 欄位只記錄。`api.capture.json` 的 `observation.model_match` 為 `match`、`mismatch` 或 `unknown`。
-2. **規格需要更新**：勘誤 1、2 要寫回 `spec-api-worker.md`；README 的「Worker 驗收狀態」只寫實際驗收到的 provider（LM Studio 的非思考型與思考型各一次）。
+2. **規格需要更新**：勘誤 1、2 要寫回 API Worker 規格；README 的「Worker 驗收狀態」只寫實際驗收到的 provider（LM Studio 的非思考型與思考型各一次）。
 3. **步驟 16 的 Run**：已 `verify` 並 `reject-result`，最終為 `SUCCEEDED`／`REJECTED`，不再擋後續派工。
 4. **沙盒 hang**：已在後續 commit 修正（見上節），Codex 沙盒內的實測等 Codex 恢復後另外做。
 5. **小項**：LM Studio 的 embedding 模型會出現在未分級清單；設定的 `max_output_tokens = 8192` 與這次載入的 context 8192 相同，本次沒出問題（prompt 1,742、completion 1,518），但較長的輸入可能超出。
 
-## 去識別化（4a-2）
+## 去識別化（整合版）
 
 本節路徑中的本機使用者名稱一律以 `<user>` 取代；不記錄任何金鑰、憑證或私人專案資訊。

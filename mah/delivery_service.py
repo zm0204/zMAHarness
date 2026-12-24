@@ -509,7 +509,7 @@ class DeliveryService:
             atomic_write(staging / 'policy.json', dw.canonical(policy))
             core = dict(schema_version=1, receipt_sha256=sealed.receipt_sha256, check_id=check_id,
                         input_digests=inputs, policy_sha256=policy_hash, checks=dict.fromkeys(CORE, True))
-            # C2 rehashes the full archive, paths, scope, D6 and secret policy before every scan.
+            # The collector rehashes the full archive, paths, scope, delivery limits and secret policy before every scan.
             _publish(staging / 'core.receipt.json', dw.canonical(core))
             request = dict(schema_version='1.0', scan_id=check_id,
                 artifact=dict(kind=kind, path=str(sealed.path / ('artifact.patch' if kind == 'diff' else 'candidate'))),

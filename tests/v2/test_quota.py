@@ -309,7 +309,7 @@ class Agy429CooldownTests(unittest.TestCase):
 
 class AppendixCD13StaleAndDispatchRefreshTests(unittest.TestCase):
     def setUp(self):
-        fixture = TemporaryDirectory(prefix="mah-d13-")
+        fixture = TemporaryDirectory(prefix="mah-quota-")
         self.addCleanup(fixture.cleanup)
         self.root = Path(fixture.name)
         self.tools = self.root / "tools"

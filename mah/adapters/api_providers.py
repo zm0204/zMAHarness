@@ -91,7 +91,7 @@ def _config_error(message: str):
 
 
 def parse_base_url(raw_url, *, label: str) -> tuple[str, str, str, int, str]:
-    """Validate a 4a-1 loopback base_url and return (normalized_url, scheme, host, port, base_path)."""
+    """Validate a loopback base_url and return (normalized_url, scheme, host, port, base_path)."""
     if (type(raw_url) is not str or not raw_url or raw_url != raw_url.strip()
             or any(ch.isspace() or ch in ("\r", "\n", "\0") for ch in raw_url)):
         raise _config_error(f"{label} 必須是不含空白的單行 URL 字串")
@@ -114,7 +114,7 @@ def parse_base_url(raw_url, *, label: str) -> tuple[str, str, str, int, str]:
             raise _config_error(f"{label} 的主機與埠號格式無效")
         port_str = rest[1:] if rest.startswith(":") else None
         if raw_host.lower() != "::1":
-            raise _config_error(f"{label} 在 4a 僅允許本機 loopback 字面值（127.0.0.1、[::1]、localhost）")
+            raise _config_error(f"{label} 僅允許本機 loopback 字面值（127.0.0.1、[::1]、localhost）")
         host = "::1"
         host_for_url = "[::1]"
     else:
@@ -124,7 +124,7 @@ def parse_base_url(raw_url, *, label: str) -> tuple[str, str, str, int, str]:
             raw_host, port_str = netloc, None
         lowered = raw_host.lower()
         if lowered not in ("127.0.0.1", "localhost"):
-            raise _config_error(f"{label} 在 4a 僅允許本機 loopback 字面值（127.0.0.1、[::1]、localhost）")
+            raise _config_error(f"{label} 僅允許本機 loopback 字面值（127.0.0.1、[::1]、localhost）")
         host = "127.0.0.1"
         host_for_url = "127.0.0.1"
 
@@ -188,12 +188,12 @@ def parse_providers(raw_providers, *, api_defaults: dict) -> dict[str, ApiProvid
         if type(kind) is not str or not kind or kind != kind.strip():
             raise _config_error(f"api.providers.{name}.kind 必須是非空字串")
         if kind in CLOUD_KINDS_4B:
-            raise _config_error(f"api.providers.{name}.kind 為 {kind}，4b 才支援雲端與 custom provider")
+            raise _config_error(f"api.providers.{name}.kind 為 {kind}，目前不支援雲端與 custom provider")
         if kind not in PROVIDER_KINDS_4A:
-            raise _config_error(f"api.providers.{name}.kind 無效：{kind}（4a 僅支援 lmstudio、ollama，其他類型 4b 才支援）")
+            raise _config_error(f"api.providers.{name}.kind 無效：{kind}（僅支援 lmstudio、ollama）")
 
         if "structured_output" in table:
-            raise _config_error(f"api.providers.{name}.structured_output 只限 4b 的 custom provider 使用")
+            raise _config_error(f"api.providers.{name}.structured_output 只限 custom provider 使用")
         structured_output = "json_schema_strict" if kind == "lmstudio" else "json_object"
 
         if "base_url" not in table:

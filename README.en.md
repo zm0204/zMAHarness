@@ -161,7 +161,7 @@ Open your target Git project in your controller. Invoke `$zmaharness` in Codex D
 ### Trust model for consent
 
 - **In-conversation approval (`codex_prompt`, default)**: after the author agrees in chat, the controller runs `python -B -m mah grant approve --via codex_prompt`. The CLI verifies the card hash, scope, and count, but cannot stop a controller that ignores the Skill.
-- **Terminal approval (`manual_cli`)**: set `approval.mode = "manual_cli"` in `harness.local.toml` to require the author to type an interactive confirmation code in a terminal for every approval and final writeback/rejection decision.
+- **Terminal approval (`manual_cli`)**: set `approval.mode = "manual_cli"` in `harness.local.toml` to require the author to type an interactive confirmation code in a terminal for every approval and final writeback/rejection decision. The original single-Worker joint card covers one local integration. No separate integration card approval is needed. The author still decides whether to apply or reject the result.
 
 ### Implementation & multi-worker workflows
 
@@ -213,4 +213,4 @@ On Windows without Developer Mode, symlink tests are skipped normally.
 
 ## How this was built & License
 
-The author defined the requirements, architecture, and acceptance criteria, collaborating with Codex (GPT), Claude, and Gemini with independent verification before every merge. Licensed under MIT ([LICENSE](LICENSE)); see [DISCLAIMER.md](DISCLAIMER.md) and [SECURITY.md](SECURITY.md).
+The author defined the requirements, architecture, and acceptance criteria. Multiple AI models collaborated on implementation and independent verification. Licensed under MIT ([LICENSE](LICENSE)); see [DISCLAIMER.md](DISCLAIMER.md) and [SECURITY.md](SECURITY.md).

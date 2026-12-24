@@ -792,7 +792,7 @@ class CodexFixtureTests(CodexPreflightFixture, WorkerFixture, unittest.TestCase)
         self.assertEqual(self.verify()["verification"]["reason"], "result_partial")
 
     def test_usage_limit_smoke_is_a_process_failure_without_tool_items(self):
-        """The 3c smoke (codex-cli 0.169.0, gpt-6.1-terra) stopped at the account usage limit before inference."""
+        """The CLI smoke test (codex-cli 0.169.0, gpt-6.1-terra) stopped at the account usage limit before inference."""
         jsonl = FIXTURES / "codex-0.169.0-usage-limit-redacted.jsonl"
         events = [json.loads(line) for line in jsonl.read_text(encoding="utf-8").splitlines()]
         self.assertEqual([event["type"] for event in events],
@@ -810,7 +810,7 @@ class CodexFixtureTests(CodexPreflightFixture, WorkerFixture, unittest.TestCase)
         self.assertFalse((self.directory() / "result.json").exists())
 
     def replay_smoke(self, name):
-        """Replay a 3c smoke (codex-cli 0.169.0): JSONL to stdout, its last agent_message to the -o file."""
+        """Replay a CLI smoke test (codex-cli 0.169.0): JSONL to stdout, its last agent_message to the -o file."""
         jsonl = FIXTURES / f"codex-0.169.0-{name}-smoke-redacted.jsonl"
         events = [json.loads(line) for line in jsonl.read_text(encoding="utf-8").splitlines()]
         self.assertEqual([event.get("item", {}).get("type", event["type"]) for event in events],

@@ -338,7 +338,7 @@ class OverallDeadlineTests(unittest.TestCase):
         self.assertIn(PARTIAL_TIMEOUT_WARNING, stalled["warnings"])
 
     def test_mah_models_overall_deadline_keeps_completed_queries_and_cached_quota(self):
-        # Seed a stale tight ChatGPT quota snapshot so timeout falls back to cache (D13).
+        # Seed a stale tight ChatGPT quota snapshot so timeout falls back to cache.
         cpath = cache_path(self.config)
         cpath.parent.mkdir(parents=True, exist_ok=True)
         reset_later = (self.now + timedelta(hours=4)).isoformat(timespec="seconds")

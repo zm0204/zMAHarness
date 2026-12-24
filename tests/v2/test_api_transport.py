@@ -225,17 +225,17 @@ base_url = "http://127.0.0.1:1234/v1?x=1"
 kind = "lmstudio"
 base_url = "http://127.0.0.1:1234/v1#frag"
 """, "base_url"),
-            ("cloud_kind_deepseek_in_4a", """
+            ("cloud_kind_deepseek_unsupported", """
 [api.providers.ds]
 kind = "deepseek"
 base_url = "http://127.0.0.1:1234/v1"
-""", "4b 才支援"),
-            ("custom_kind_in_4a", """
+""", "目前不支援雲端與 custom provider"),
+            ("custom_kind_unsupported", """
 [api.providers.c]
 kind = "custom"
 base_url = "http://127.0.0.1:1234/v1"
-""", "4b 才支援"),
-            ("structured_output_on_4a_provider", """
+""", "目前不支援雲端與 custom provider"),
+            ("structured_output_on_local_provider", """
 [api.providers.lmstudio]
 kind = "lmstudio"
 base_url = "http://127.0.0.1:1234/v1"

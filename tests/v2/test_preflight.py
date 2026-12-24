@@ -19,7 +19,7 @@ from mah.preflight import GIT_NOT_INSTALLED, INVALID_MODEL_ID, NOT_A_GIT_REPOSIT
     git_toplevel, preflight, require_unsandboxed_dispatch
 
 REPO = Path(__file__).resolve().parents[2]
-SANDBOX_LOCAL = r"C:\Users\user\AppData\Local\Packages\openai.codex_2p2nqsd0c76g0\AC\#!sandbox.{0F1E2D3C}"
+SANDBOX_LOCAL = r"C:\Users\fixture-account\AppData\Local\Packages\openai.codex_2p2nqsd0c76g0\AC\#!sandbox.{0F1E2D3C}"
 WINDOWS = unittest.skipUnless(os.name == "nt", "AppContainer redirects exist only on Windows")
 
 
@@ -37,12 +37,12 @@ def snapshot(root):
 class PathResolutionTests(unittest.TestCase):
     @WINDOWS
     def test_appcontainer_redirect_uses_the_profile_local_folder(self):
-        with clean_environment(LOCALAPPDATA=SANDBOX_LOCAL, USERPROFILE=r"C:\Users\user"):
+        with clean_environment(LOCALAPPDATA=SANDBOX_LOCAL, USERPROFILE=r"C:\Users\fixture-account"):
             self.assertTrue(sandbox_redirect_detected())
-            self.assertEqual(user_local_appdata(), Path(r"C:\Users\user\AppData\Local"))
-            self.assertEqual(zmaharness_home(), (Path(r"C:\Users\user\AppData\Local\zMAHarness"), "sandbox_redirect"))
-            self.assertEqual(default_config_path(), Path(r"C:\Users\user\AppData\Local\zMAHarness\harness.local.toml"))
-        with clean_environment(LOCALAPPDATA=SANDBOX_LOCAL.lower(), USERPROFILE=r"C:\Users\user"):
+            self.assertEqual(user_local_appdata(), Path(r"C:\Users\fixture-account\AppData\Local"))
+            self.assertEqual(zmaharness_home(), (Path(r"C:\Users\fixture-account\AppData\Local\zMAHarness"), "sandbox_redirect"))
+            self.assertEqual(default_config_path(), Path(r"C:\Users\fixture-account\AppData\Local\zMAHarness\harness.local.toml"))
+        with clean_environment(LOCALAPPDATA=SANDBOX_LOCAL.lower(), USERPROFILE=r"C:\Users\fixture-account"):
             self.assertTrue(sandbox_redirect_detected())
 
     def test_ordinary_local_folder_is_unchanged(self):
@@ -55,7 +55,7 @@ class PathResolutionTests(unittest.TestCase):
 
     @WINDOWS
     def test_zmaharness_home_has_the_highest_priority(self):
-        with TemporaryDirectory() as home, clean_environment(LOCALAPPDATA=SANDBOX_LOCAL, USERPROFILE=r"C:\Users\user",
+        with TemporaryDirectory() as home, clean_environment(LOCALAPPDATA=SANDBOX_LOCAL, USERPROFILE=r"C:\Users\fixture-account",
                                                              ZMAHARNESS_HOME=home):
             self.assertEqual(zmaharness_home(), (Path(home), "ZMAHARNESS_HOME"))
             self.assertEqual(default_config_path(), Path(home) / "harness.local.toml")

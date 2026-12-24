@@ -1,12 +1,12 @@
-# Phase 5b C1：純目錄快照交接
+# 純目錄快照交接
 
-日期：2026-12-03（台灣）。只實作 C1，不接 Adapter、帳本 schema 或 CLI。
+日期：2026-12-03（台灣）。只實作目錄快照，不接 Adapter、帳本 schema 或 CLI。
 
 ## 基準與已決範圍
 
 - 公開程式基準：`a69012e732a8548be988905df874511624ee6882`。
 - main 已依指示 fast-forward，原 `agy-worktree-lockdown` 分支保留；main CI：`47041078895`，success。
-- 依 5b 規格 §9。
+- 依交付規格 §9。
 - 沒有 `source.guard.json`、沒有全 repo bytes 掃描、沒有 ADS 列舉、沒有晚置換 handle 防護；這些依 §9.1 刪減／延後。
 - 保留 symlink、junction、所有 reparse point、hardlink、`.git`／短名別名拒絕；收集目錄不使用 Git ignore。
 - 固定預算最多 10,000 選中路徑、工作區內容 100 MiB、單檔 1 MiB；可縮小，不可放大。
@@ -29,12 +29,12 @@
 - HEAD 綁 commit OID 及 tree OID；index tree 指紋為排序後 stage-0 路徑／mode／OID 映射的 canonical SHA-256，不呼叫可能寫 objects 的 `write-tree`。
 - 另綁選中檔祖先 `.gitignore`、`info/exclude` 及生效的全域 exclude 檔內容指紋，沒有掃描其他 ignored 檔或 git-dir。
 - `check_snapshot(binding)` 用於啟動前，重驗收據、來源、Worker/base bytes 與 Linux mode。
-- `check_source(binding)` 供後續 C2／C5 export／verify 使用，重算選中 bytes、HEAD/index tree 與 ignore 規則，漂移即拒絕 stale。
+- `check_source(binding)` 供後續可信收集／交付服務 export／verify 使用，重算選中 bytes、HEAD/index tree 與 ignore 規則，漂移即拒絕 stale。
 - `inventory(root, limits=None)` 完整列舉含 hidden／ignored 的內容，拒絕額外空目錄、敏感設定、連結、碰撞及超限。
 
 ## 清理邊界
 
-`cleanup_snapshot` 是 C1 的獨立檔案系統 primitive，預設 dry-run。C5 接線時必須提供真正 Run／程序樹觀測結果；這些參數不是 Worker 自報證據。
+`cleanup_snapshot` 是目錄快照的獨立檔案系統 primitive，預設 dry-run。交付服務接線時必須提供真正 Run／程序樹觀測結果；這些參數不是 Worker 自報證據。
 
 - 必須過保留期、程序樹已空、終態且沒有待驗收／進行中 check／隔離診斷。
 - DELIVERED、SUCCEEDED+PENDING 與程序不明一律保留。
@@ -84,12 +84,12 @@
 - 本機沙盒外：`python -B -m unittest discover -s tests/v1 -q`：29 tests，OK。
 - 本機沙盒外完整 V2：原目錄跑完 643 tests，47 failures／93 errors／1 skip。外層 make video 本身是 Git repo，干擾既有同層暫存 fixture；改用系統暫存區乾淨 clone 重跑，最終結果見交付回報。測試程序清除繼承的 `GIT_CONFIG_*`，避免 Windows 空值環境還原造成既有 fixture 假失敗。
 - 本機真實 symlink：帳號沒有 SeCreateSymbolicLinkPrivilege，Developer Mode 未啟用，WinError 1314。保留失敗，不跳過；由 GitHub Windows runner 驗證真實 symlink 門檻。
-- 初次 C1 CI `47045544966`：V1 通過、V2 的 24 個 C1 案例因 runner 8.3 短名與 Git 完整根路徑比較而誤拒；已修正並新增短名回歸測試。
-- 最終完整 V2 與分支 CI 的 commit／run ID 由交付回報記錄，可依 `phase5b-c1` 分支核對。
+- 初次目錄快照 CI `47045544966`：V1 通過、V2 的 24 個目錄快照案例因 runner 8.3 短名與 Git 完整根路徑比較而誤拒；已修正並新增短名回歸測試。
+- 最終完整 V2 與分支 CI 的 commit／run ID 由交付回報記錄。
 
 ## 與規格的差異及後續接點
 
-- C1 不新增卡／Grant／invocation 欄位與清理 CLI 分流；依本輪範圍保留給 C5，收據已帶格式及 scope hashes。
-- 額外提供兩個必填儲存根路徑與 `check_source`／`expand_read_scope`，讓無帳本的 C1 可獨立使用。
+- 目錄快照不新增卡／Grant／invocation 欄位與清理 CLI 分流；依本輪範圍保留給交付服務，收據已帶格式及 scope hashes。
+- 額外提供兩個必填儲存根路徑與 `check_source`／`expand_read_scope`，讓無帳本的目錄快照可獨立使用。
 - index tree 使用不寫入來源 Git 的語意指紋，與 Git OID 分開命名。
 - 核心程式約 504 行，超過 §9.4 的 350–450 行估計；保留完整路徑／index flags／ignore 指紋／清理檢查，未砍必要負例。

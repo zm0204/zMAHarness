@@ -1,9 +1,9 @@
-"""C4 append-only delivery Ledger. No CLI, Adapter, scanner or process launcher.
+"""Append-only delivery ledger. No CLI, Adapter, scanner or process launcher.
 
-The controller supplies archived C3 receipts, not Worker JSON. C2 seal rehashes,
+The controller supplies archived check receipts, not Worker JSON. Delivery seal rehashes,
 selected source/HEAD/index observations, and filesystem/Git work normally happen before
 BEGIN IMMEDIATE. Team consent also rechecks the pinned archives and source under the
-writer lock. C5 handles failed observations by
+writer lock. The delivery service handles failed observations by
 appending invalidated (which atomically fails a DELIVERED Run).
 """
 from contextlib import closing, contextmanager
@@ -326,12 +326,12 @@ def project(events):
 
 
 def _gate(result, sealed):
-    """Validate the C3 runner shape and recompute override eligibility, never trust pass strings."""
+    """Validate the check runner shape and recompute override eligibility, never trust pass strings."""
     allowed = {'verdict', 'category', 'modules', 'protocol_revision', 'schema_sha256s', 'policy_sha256',
                'coverage', 'notice', 'reason'}
     _require(isinstance(result, dict) and result.keys() <= allowed and result.get('verdict') in {'READY', 'BLOCKED'}
              and isinstance(result.get('modules'), list) and result.get('protocol_revision') == PROTOCOL_REVISION,
-             'Invalid C3 result')
+             'Invalid checker result')
     _require('policy_sha256' not in result or result['policy_sha256'] == sealed['policy_sha256'], 'Result policy changed')
     category = result.get('category')
     _require(category in {None, 'finding_high', 'artifact_invalid', 'stale', 'core_failed', 'checker_error'},
@@ -341,7 +341,7 @@ def _gate(result, sealed):
     for module in result['modules']:
         allowed_module = {'name', 'version', 'ruleset_sha256', 'config_sha256', 'verdict', 'material_sha256s',
                           'report_sha256', 'report_base64', 'coverages', 'findings', 'failed', 'diagnostics', 'reason', 'category'}
-        _require(isinstance(module, dict) and module.keys() <= allowed_module, 'Invalid C3 module result')
+        _require(isinstance(module, dict) and module.keys() <= allowed_module, 'Invalid checker module result')
         name = module.get('name')
         _require(name in configured and name not in seen and
                  all(module.get(k) == v for k, v in configured[name].items()), 'Module identity/policy changed')
@@ -360,7 +360,7 @@ def _gate(result, sealed):
         high = False
         for finding in module['findings']:
             _require(isinstance(finding, dict) and _text(finding.get('id')) and finding.get('module') == name
-                     and finding.get('severity') in {'critical', 'high', 'medium', 'low', 'info'}, 'Invalid C3 finding')
+                     and finding.get('severity') in {'critical', 'high', 'medium', 'low', 'info'}, 'Invalid checker finding')
             if finding['severity'] in {'high', 'critical'}:
                 _require(finding['id'].startswith(module['report_sha256'] + ':'), 'Finding/report hash mismatch')
                 _require(finding['id'] not in findings, 'Duplicate blocking finding')
@@ -420,16 +420,16 @@ class DeliveryLedger:
         self.root = Path(runs_root).resolve()
 
     def _seal(self, row):
-        # C2 publishes exactly this path. No arbitrary paths are persisted in SQL.
+        # The collector publishes exactly this path. No arbitrary paths are persisted in SQL.
         return SealedDelivery(row['run_id'], self.root / row['run_id'] / 'delivery' / row['run_id'], row['receipt_sha256'])
 
     def _check_evidence(self, sealed, payload):
-        """Read C5-owned control archives, never Worker paths or arbitrary DB paths.
+        """Read service-owned control archives, never Worker paths or arbitrary DB paths.
 
         checks/<check_id>/ contains policy.json, core.receipt.json (the common
         binding plus checks), check.receipt.json (event payload minus its own
-        check_receipt_sha256), and reports/<raw-sha256>.sarif. C5 publishes these
-        bytes before append; C4 only verifies them, and never runs a checker.
+        check_receipt_sha256), and reports/<raw-sha256>.sarif. The delivery service publishes these
+        bytes before append; the ledger only verifies them, and never runs a checker.
         """
         folder = self.root / sealed.run_id / 'checks' / payload['check_id']
         def read(name):
@@ -448,7 +448,7 @@ class DeliveryLedger:
         result = payload['result']
         if 'schema_sha256s' in result:
             _require(result['schema_sha256s'] == {p.name: sha256(p.read_bytes()).hexdigest()
-                     for p in validator.SCHEMA_DIR.glob('*.json')}, 'C3 protocol schema binding mismatch')
+                     for p in validator.SCHEMA_DIR.glob('*.json')}, 'Delivery protocol schema binding mismatch')
         for module in result['modules']:
             if 'report_sha256' not in module:
                 continue
@@ -470,7 +470,7 @@ class DeliveryLedger:
                     matches |= all(json.loads(json.dumps(value)) == module.get(key) for key, value in asdict(report).items())
                 except validator.ProtocolError:
                     continue
-            _require(matches, 'C3 module projection does not match its archived SARIF bytes')
+            _require(matches, 'Checker module projection does not match its archived SARIF bytes')
 
     @staticmethod
     def _source_binding(sealed):
@@ -573,10 +573,10 @@ class DeliveryLedger:
         _require(isinstance(sealed, SealedDelivery) and valid_id(ID, delivery_id) and valid_id(ID, operation_id)
                  and type(expected_seq) is int and expected_seq == 0, 'Invalid seal operation')
         _require(sealed.path == self._seal({'run_id': sealed.run_id, 'receipt_sha256': sealed.receipt_sha256}).path,
-                 'C2 archive must use its derived Run path')
+                 'Delivery archive must use its derived Run path')
         receipt = verify_delivery(sealed)  # potentially expensive: OUTSIDE the transaction
         _require(isinstance(receipt, dict) and FIELDS['sealed'] - {'policy_sha256', 'modules'} <= receipt.keys(),
-                 'Malformed C2 receipt fields')
+                 'Malformed delivery receipt fields')
         payload = _payload('sealed', 'mah', {k: receipt[k] for k in FIELDS['sealed'] - {'policy_sha256', 'modules'}} |
                            dict(schema_version=1, receipt_sha256=sealed.receipt_sha256,
                                 policy_sha256=policy_sha256, modules=list(modules)))
@@ -590,7 +590,7 @@ class DeliveryLedger:
             grant = db.execute('SELECT * FROM grants JOIN cards USING(card_id) WHERE grant_id=?', (run['grant_id'],)).fetchone()
             _require(grant is not None and payload['card_sha256'] == grant['content_sha256']
                      and all(payload[k] == run[k] for k in ('task_sha256', 'grant_id', 'adapter', 'model_requested')),
-                     'C2 authorization does not match this Run/Grant/card')
+                     'Delivery authorization does not match this Run/Grant/card')
             _require(not db.execute('SELECT 1 FROM deliveries WHERE run_id=? OR delivery_id=?',
                                     (sealed.run_id, delivery_id)).fetchone(), 'Each Run has exactly one immutable delivery')
             now = timestamp(self.ledger.clock())
@@ -838,7 +838,7 @@ class DeliveryLedger:
         if 'input_digests' in p:
             _require(all(digest == compute_input_digest(kind, sealed['patch_sha256'],
                 sealed['base_manifest_sha256'], sealed['candidate_manifest_sha256'])
-                for kind, digest in p['input_digests'].items()), 'Check inputs do not bind the C2 artifact')
+                for kind, digest in p['input_digests'].items()), 'Check inputs do not bind the delivery artifact')
         if 'source_manifest_sha256' in p:
             _require(p['source_manifest_sha256'] == sealed['source_manifest_sha256'] and
                      p['base_tree'] == sealed['base_tree'], 'Source/base changed; invalidate instead')

@@ -563,7 +563,7 @@ def stage_pair(pair, *, staging_root=None):
 
 
 def _verify_sealed_worker(pair, worker_sealed):
-    """Verify a pinned C2 delivery matches the worker snapshot and return (receipt, files, changes)."""
+    """Verify a pinned delivery matches the worker snapshot and return (receipt, files, changes)."""
     right_receipt, _, right_base = dw._load(pair.worker, allow_missing=True)
     _require(all(a == "modify" for a in right_receipt["write_scope"].values()),
              "Only modifications are supported")
@@ -1757,7 +1757,7 @@ def _run_offline_writer(manager, *, run_id, workspace, task_sha256, timeout_seco
 def stage_joint_candidate(manager, storage, *, grant_id, staging_root=None):
     """Yield a checked temporary candidate only when Ledger and both sides are ready.
 
-    When a sealed C2 Worker delivery exists, Worker bytes are read strictly from the
+    When a sealed Worker delivery exists, Worker bytes are read strictly from the
     verified sealed archive (never from the mutable Worker workspace).
     """
     record, pair = open_joint_pair(manager, storage, grant_id=grant_id)

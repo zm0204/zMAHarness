@@ -1036,9 +1036,11 @@ def main(argv=None):
                 preview = report["preview"]
                 if preview["items"]:
                     report["message"] = "請作者核對草案並勾選項目。每項填一個 --item，確認後才執行。"
+                    # Keep the same hint when a draft is reopened with an equivalent config path.
+                    config_path = os.path.abspath(args.config) if args.config is not None else None
                     report["next_step"] = _command_hint(
                         f"mah import approve {preview['review_id']} --sha {report['sha256']} "
-                        "--item <作者勾選的item_id> --confirm", args.config)
+                        "--item <作者勾選的item_id> --confirm", config_path)
                 else:
                     report["message"] = "沒有可勾選的項目，請核對來源與範圍後重新提出草案。"
             output(report)

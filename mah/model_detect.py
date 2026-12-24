@@ -1,4 +1,4 @@
-"""Read-only account model detection, routing cache I/O, and `mah models` report (spec 3d)."""
+"""Read-only account model detection, routing cache I/O, and `mah models` report."""
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta

@@ -17,7 +17,7 @@ from mah.verifier import VerificationEvidence, Verifier
 
 
 ROOT = Path(__file__).resolve().parents[2]
-REAL_STDOUT = Path(__file__).with_name("fixtures") / "agy-1.5.5-phase0b2-redacted.json"
+REAL_STDOUT = Path(__file__).with_name("fixtures") / "agy-1.5.5-analysis-redacted.json"
 REAL_REVIEW = Path(__file__).with_name("fixtures") / "agy-1.5.5-review-smoke-redacted.json"
 NARRATED_REVIEW = Path(__file__).with_name("fixtures") / "agy-1.5.9-claude-sonnet-narration-redacted.json"
 MODEL = "gemini-3.8-flash-low"

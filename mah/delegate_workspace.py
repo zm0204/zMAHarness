@@ -1,4 +1,4 @@
-"""Directory-v1 snapshots (phase 5b C1); no Adapter, ledger or CLI integration.
+"""Directory-v1 snapshots; no Adapter, ledger or CLI integration.
 
 Only selected source bytes and HEAD/index trees are bound. These checks do not
 provide OS sandboxing or protect against adversarial handle replacement.
@@ -954,7 +954,7 @@ def check_source(binding):
 
 def cleanup_snapshot(binding, *, apply=False, state=None, acceptance_status="PENDING", expired=False,
                      tree_empty=False, active_checks=False, quarantined=False):
-    """C1 filesystem primitive; C5 supplies observed Run retention/process evidence.
+    """Snapshot filesystem primitive. The delivery service supplies observed Run retention/process evidence.
 
     Keep control evidence for Run cleanup. Default is a dry-run, never open a DB.
     """

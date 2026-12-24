@@ -1,4 +1,4 @@
-"""Model routing, heterogeneous selection, quota-aware fallback, and manual overrides (spec 3d §5)."""
+"""Model routing, heterogeneous selection, quota-aware fallback, and manual overrides."""
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -182,7 +182,7 @@ def _quota_summary_text(pools, quota_states, *, tight_percent, now):
 
 
 def _build_note(option2, top_unconstrained, quota_states, *, tight_percent, now):
-    """Build the single-sentence card note and structured note_data (spec §5.4 + Appendix C D13)."""
+    """Build the single-sentence card note and structured note_data (spec §5.4)."""
     if top_unconstrained is not None and (
         option2.model.key != top_unconstrained.model.key
         or option2.route.adapter != top_unconstrained.route.adapter
@@ -1307,7 +1307,7 @@ def _route_normal(common, catalog, *, task, level, mode, controller, refresh, ve
             out.update(_verbose_payload(detected, quota_states, skipped, config))
         return with_mode_hint(out)
 
-    # Option 3 selection (§5.2 & §5.3 & Appendix C D7).
+    # Option 3 selection (§5.2 & §5.3).
     option3 = None
     option3_purpose = None
     lists = []
@@ -1389,7 +1389,7 @@ def route(repo, *, task, level, mode, controller, config_path=None, override=Non
     def finish(result):
         if delegate:
             result.update(template=DELEGATE_TEMPLATE, workspace_format="directory-v1")
-        # API-disabled JSON must retain its exact pre-4a-2 shape.
+        # API-disabled JSON must retain its exact original shape.
         if adapter_enabled(common.config, "openai-api"):
             for key in ("recommended", "alternate"):
                 candidate = result.get(key)

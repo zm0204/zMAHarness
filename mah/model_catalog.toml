@@ -212,7 +212,7 @@ cost = "premium"
 billing = "subscription"
 efforts = ["low", "medium", "high", "xhigh"]
 routes = [{ adapter = "codex-exec", id = "gpt-5.6-terra", quota = "chatgpt" }]
-note = "3b 真實派工 SUCCEEDED／ACCEPTED（medium）。"
+note = "真實派工 SUCCEEDED／ACCEPTED（medium）。"
 
 [[models]]
 key = "gpt-5.6-luna"
@@ -226,7 +226,7 @@ routes = [{ adapter = "codex-exec", id = "gpt-5.6-luna", quota = "chatgpt" }]
 
 # ───────────── 任務 × 等級 ─────────────
 # 第一個通過篩選的候選就是選項 2。後面的候選只在前面的被排除（主控同家族、模式不支援、
-# 帳號沒有、額度用完或冷卻中）時才會用到；標「額度備援」的是 3d 新增、原 SKILL 沒有的候選。
+# 帳號沒有、額度用完或冷卻中）時才會用到；標「額度備援」的是 模型路由新增、原 SKILL 沒有的候選。
 
 [[cells]]
 task = "review"

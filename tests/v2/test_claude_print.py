@@ -177,17 +177,17 @@ class LinuxClaudeExecutableTests(unittest.TestCase):
         wrapper = self.write_bin(self.home / ".local" / "bin" / "claude", b"#!/bin/sh\nexec /bin/true\n")
         with patch.dict(os.environ, {"HOME": str(self.home), "PATH": str(wrapper.parent)}):
             self.assertIsNone(resolve_claude_executable("claude"))
-        self.assertTrue(_is_wsl_windows_mount(Path("/mnt/c/Users/user/AppData/Roaming/npm/claude")))
+        self.assertTrue(_is_wsl_windows_mount(Path("/mnt/c/Users/fixture-account/AppData/Roaming/npm/claude")))
         self.assertTrue(_is_wsl_windows_mount(Path("/mnt/d/tools/claude.exe")))
         self.assertFalse(_is_wsl_windows_mount(Path("/mnt/disk1/claude")))
         self.assertFalse(_is_wsl_windows_mount(Path("/home/user/.local/bin/claude")))
-        self.assertIsNone(resolve_claude_executable("/mnt/c/Users/user/AppData/Roaming/npm/claude"))
+        self.assertIsNone(resolve_claude_executable("/mnt/c/Users/fixture-account/AppData/Roaming/npm/claude"))
         # Even if a symlink resolves to /mnt/c, it is rejected before inspecting the target.
-        with patch("mah.adapters.claude_print.which", return_value="/mnt/c/Users/user/AppData/Roaming/npm/claude"):
+        with patch("mah.adapters.claude_print.which", return_value="/mnt/c/Users/fixture-account/AppData/Roaming/npm/claude"):
             self.assertIsNone(resolve_claude_executable("claude"))
         link = self.home / ".local" / "bin" / "claude"
         link.unlink()
-        link.symlink_to("/mnt/c/Users/user/AppData/Roaming/npm/claude")
+        link.symlink_to("/mnt/c/Users/fixture-account/AppData/Roaming/npm/claude")
         with patch.dict(os.environ, {"HOME": str(self.home), "PATH": str(link.parent)}):
             self.assertIsNone(resolve_claude_executable("claude"))
 

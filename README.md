@@ -161,7 +161,7 @@ python -B -m mah joint apply --task-id demo-1 --report-sha256 <report_sha256> --
 ### 同意的信任模型
 
 - **對話核准（`codex_prompt`，預設）**：作者在對話中同意後，由主控執行 `python -B -m mah grant approve --via codex_prompt` 記錄核准。此紀錄由主控寫入，CLI 驗證卡片雜湊、範圍與次數，但無法阻止不遵守 Skill 的主控自行寫入。
-- **終端機核准（`manual_cli`）**：需要硬性保證時，在本機 TOML 設 `approval.mode = "manual_cli"`，之後每張卡（及共同開發／團隊最終採納拒絕）都須由作者在互動終端機親自輸入確認碼。
+- **終端機核准（`manual_cli`）**：需要硬性保證時，在本機 TOML 設 `approval.mode = "manual_cli"`，之後每張卡（及共同開發／團隊最終採納拒絕）都須由作者在互動終端機親自輸入確認碼。單一 Worker 共同開發的原卡已包含一次本機整合，無須再核准整合卡。最終採納或拒絕仍由作者決定。
 
 ### 實作與多工流程
 
@@ -213,4 +213,4 @@ Windows 未開啟開發人員模式時，符號連結測試會正常略過。
 
 ## 開發方式與授權
 
-本專案由作者定義需求、架構與驗收標準，並與 Codex（GPT）、Claude、Gemini 多模型協作實作與獨立驗收。授權採 MIT，見 [LICENSE](LICENSE)；使用風險見 [DISCLAIMER.md](DISCLAIMER.md)；安全問題回報見 [SECURITY.md](SECURITY.md)。
+本專案由作者定義需求、架構與驗收標準，並以多種 AI 模型協作實作與獨立驗收。授權採 MIT，見 [LICENSE](LICENSE)；使用風險見 [DISCLAIMER.md](DISCLAIMER.md)；安全問題回報見 [SECURITY.md](SECURITY.md)。

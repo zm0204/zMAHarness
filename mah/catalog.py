@@ -1,4 +1,4 @@
-"""Model catalog loading, validation, local override merging and ID expansion (spec 3d)."""
+"""Model catalog loading, validation, local override merging and ID expansion."""
 from dataclasses import dataclass, replace
 from pathlib import Path
 import re

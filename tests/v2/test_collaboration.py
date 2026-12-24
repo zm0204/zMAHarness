@@ -803,7 +803,7 @@ class JointLedgerAuthorizationTests(unittest.TestCase):
         self.assertEqual(final_view["action"], "complete")
         self.assertEqual(final_view["receipt_sha256"], sealed_review.receipt_sha256)
 
-        # 6. Delete source repo, both workspaces, and original C2 delivery; archive still verifies!
+        # 6. Delete source repo, both workspaces, and original delivery; archive still verifies!
         def rmtree(path):
             shutil.rmtree(path, onexc=lambda fn, p, _: (os.chmod(p, 0o600), fn(p)))
 

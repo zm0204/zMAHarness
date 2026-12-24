@@ -1,4 +1,4 @@
-"""Phase 5b C1 Snapshot fixtures; local toy repositories, no model/network calls."""
+"""Snapshot fixtures; local toy repositories, no model/network calls."""
 from dataclasses import replace
 from hashlib import sha256
 import json

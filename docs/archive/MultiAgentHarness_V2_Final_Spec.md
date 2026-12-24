@@ -82,7 +82,7 @@ V1 的程式、測試、SQLite 收據、Run ID、內容雜湊、防重複送出�
 
 ### 2.1 V1 既有基礎（根據 Draft 0.1 的描述，需由 Phase 0A 盤點確認）
 
-- 私有儲存庫 `zm0204/MultiAgentHarness`，家中與學校電腦都有部署紀錄；學校端同步到 `3217e8c`，24／24 項離線測試通過。
+- 私有儲存庫 `MultiAgentHarness`，家中與學校電腦都有部署紀錄；學校端同步到 `3217e8c`，24／24 項離線測試通過。
 - Sol → Terra Low Computer Use → Antigravity Gemini Flash → `result.md`／`DONE` → Sol 驗收：兩台電腦各有成功的真實紀錄。學校端採用固定工作區加相對路徑。
 - 已有 SQLite 收據、Run ID、內容雜湊、禁止自動重送不明送出（`SUBMISSION_UNKNOWN`）。
 - GitHub 上的程式目前以離線模擬與驗證為主，**沒有**正式的 GUI 橋接或自動派工器。真實的成功派工來自 Codex 工作階段中的人工流程。
@@ -720,7 +720,7 @@ flowchart TD
 5. 超出範圍的任何調整（模型、等級、Adapter、筆數、模板、任務範圍），都要提出新卡片。
 6. Adapter 不可用時，**不得自動改用其他 Adapter 或模型**；必須提出新卡片。
 
-### 7.6 L3 阻斷規則（所有 Adapter 共用）
+### 7.6 阻斷規則（所有 Adapter 共用）
 
 遇到付款、登入驗證、敏感權限、工具或系統明確拒絕、送出狀態不明、額度或模型超出授權時：
 
@@ -883,7 +883,7 @@ GUI 路徑由 `mah` 與 Controller、Terra 協作完成，`mah` 不直接操作 
 3. Terra **必須**先在畫面上確認模型與思考程度和 handoff 一致（V-C3）。不一致或無法辨識時不得送出，回報後由 Controller 執行 `mah gui mark --not-submitted`，run 轉為 `CANCELLED` 並歸還筆數。
 4. 送出後，Terra 回報 `submitted` 或 `unclear`；Controller 分別執行 `mah gui mark --submitted`（轉為 `RUNNING`）或 `--unclear`（轉為 `SUBMISSION_UNKNOWN`）。
 5. `mah collect <run_id>` 輪詢 `DONE`，接受 V2 的 `result.json`，或 V1 格式的 `result.md`。V1 格式會被轉換成 `result.json`，其中 `template_payload` 標示 `{"legacy_v1": true}`。
-6. GUI 操作的普通異常處理（L1、L2）見附錄 A。
+6. GUI 操作的普通異常處理（普通 GUI 問題與策略問題）見附錄 A。
 
 **強制力說明：** `mah` 無法阻止 Terra 在 GUI 上多點一次送出，所以 GUI 路徑的上限屬於**預留制**：Skill 與 Terra 的指示必須嚴格遵守「每次送出對應一個已預留的 run_id」。這是已知限制，也是 CLI 路徑優先的原因之一。
 
@@ -1091,9 +1091,9 @@ GUI 路徑由 `mah` 與 Controller、Terra 協作完成，`mah` 不直接操作 
 ## 附錄 A：GUI Adapter 操作規則（只適用於 gui-terra）
 
 - **固定工作區：** 維持 Antigravity 已開啟的 `gui_workspace_root`，用相對路徑 `runs/<run_id>/task.md` 交接；避免重新建立專案、開啟檔案選擇器和重複切換視窗。
-- **L1（普通 GUI 問題）：** 焦點錯誤、非敏感對話框沒有關閉、按鈕暫時沒有反應等。Terra 可以在同一次操作中嘗試最多 3 次合理修復，不需要每一步都詢問 Controller；**尚未送出前**的重試不涉及外部派工。
-- **L2（策略問題）：** 同一種做法反覆失敗，或工作區策略不適合。交回 Controller 決定替代做法；不因一般 GUI 卡關就直接要求使用者接手。
-- **L3：** 依第 7.6 節處理。
+- **普通 GUI 問題：** 焦點錯誤、非敏感對話框沒有關閉、按鈕暫時沒有反應等。Terra 可以在同一次操作中嘗試最多 3 次合理修復，不需要每一步都詢問 Controller；**尚未送出前**的重試不涉及外部派工。
+- **策略問題：** 同一種做法反覆失敗，或工作區策略不適合。交回 Controller 決定替代做法；不因一般 GUI 卡關就直接要求使用者接手。
+- **必須停止的情況：** 依第 7.6 節處理。
 - **送出後**的任何不確定情況都標記為 `unclear`，轉為 `SUBMISSION_UNKNOWN`，**不得**用重新點擊送出來確認。
 - **效率原則：** 優先使用直接輸入路徑、快捷鍵與最少必要操作；GUI 操作者的模型與等級維持 V1 實測的設定，不提供額外的可調設定。
 
@@ -1106,7 +1106,7 @@ description: 只在符合觸發條件 T1-T5（修正 2 輪仍失敗、高風險 
 ---
 ```
 
-（全文放在 `skills/harness/SKILL.md` 與 `references/`，內容包括：觸發條件表、預先詢問條件、卡片 JSON 格式、`mah` 命令速查、結束碼處理、不受信任資料規則、L3 規則、GUI 交接規則。全文必須 ≤ 400 行；細節放到 references，需要時才讀取。）
+（全文放在 `skills/harness/SKILL.md` 與 `references/`，內容包括：觸發條件表、預先詢問條件、卡片 JSON 格式、`mah` 命令速查、結束碼處理、不受信任資料規則、阻斷規則、GUI 交接規則。全文必須 ≤ 400 行；細節放到 references，需要時才讀取。）
 
 ## 附錄 C：與 Draft 0.1 的對照
 

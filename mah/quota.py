@@ -1,4 +1,4 @@
-"""Quota status queries (ChatGPT app-server, Claude /usage, passive agy 429) and cache rules (spec 3d)."""
+"""Quota status queries (ChatGPT app-server, Claude /usage, passive agy 429) and cache rules."""
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -37,7 +37,7 @@ QUOTA_TIMEOUT_SECONDS = 10
 STALE_SNAPSHOT_MAX_AGE = timedelta(hours=24)
 FUTURE_SKEW_TOLERANCE = timedelta(minutes=5)
 
-# Verified in PowerShell (D12): --no-session-persistence keeps local_command="usage", num_turns=0, total_cost_usd=0.
+# Verified in PowerShell: --no-session-persistence keeps local_command="usage", num_turns=0, total_cost_usd=0.
 CLAUDE_USAGE_ARGS = ("-p", "/usage", "--output-format", "json", "--no-session-persistence")
 CLAUDE_BREAKER_WARNING = "Claude /usage 沒有在本機處理，已停用 Claude 額度查詢，直到 Claude CLI 更新。"
 
@@ -630,7 +630,7 @@ def _decode_cached_quota(pool, entry, *, now, ttl_minutes, tight_percent):
             source=source, fetched_at=entry["fetched_at"], stale=False, ordinary_usage_allowed=ordinary,
         ), True
 
-    # Appendix C D13: expired snapshot (<= 24h) preserves tight/exhausted when resets_at has not passed.
+    # expired snapshot (<= 24h) preserves tight/exhausted when resets_at has not passed.
     if age > STALE_SNAPSHOT_MAX_AGE:
         return None, False
     stale_candidate = QuotaState(
@@ -686,7 +686,7 @@ def _resolve_adapter_executable(config, adapter, exclude_roots):
 
 
 def cached_quota_fallback(config, catalog, pool_name, *, now=None):
-    """Return usable cached snapshot (fresh or D13 stale tight/exhausted) or unknown when a query times out."""
+    """Return usable cached snapshot (fresh or stale tight/exhausted) or unknown when a query times out."""
     moment = now or datetime.now(UTC)
     routing = catalog.routing if catalog is not None else None
     tight_percent = routing.tight_percent if routing is not None else 90
@@ -765,7 +765,7 @@ def get_quota_states(config, catalog=None, pools=None, *, refresh=False, now=Non
                                    tight_percent=tight_percent)
         if live.state != "unknown":
             return live, _encode_cached_quota(live)
-        # Live failed -> Appendix C D13 stale fallback if tight/exhausted & unreset.
+        # Live failed -> stale fallback if tight/exhausted & unreset.
         return cached_state or live, None
 
     def fetch_claude():
@@ -852,7 +852,7 @@ def get_quota_states(config, catalog=None, pools=None, *, refresh=False, now=Non
 
 
 def refresh_routing_cache_best_effort(config, *, now=None):
-    """Appendix C D13: best-effort parallel refresh of detection and quota after an unsandboxed dispatch."""
+    """best-effort parallel refresh of detection and quota after an unsandboxed dispatch."""
     try:
         moment = now or datetime.now(UTC)
         catalog, _ = load_catalog(local_path=local_catalog_path(config))

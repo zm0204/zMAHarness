@@ -1,4 +1,4 @@
-"""C2 fixtures: real contained toy processes, raw bytes, no models or network."""
+"""Delivery fixtures: real contained toy processes, raw bytes, no models or network."""
 from dataclasses import asdict, replace
 from hashlib import sha256
 import json
@@ -45,8 +45,8 @@ class DeliveryArtifactTests(unittest.TestCase):
         self.repo = self.root / 'source'
         self.repo.mkdir()
         self.git('init', '-q')
-        self.git('config', 'user.name', 'C2 Fixture')
-        self.git('config', 'user.email', 'c2@example.invalid')
+        self.git('config', 'user.name', 'Delivery Fixture')
+        self.git('config', 'user.email', 'fixture@example.invalid')
         self.git('config', 'core.autocrlf', 'false')
         self.put('a.txt', b'before\n')
         self.put('context.txt', b'read only\n')
@@ -427,7 +427,7 @@ class DeliveryArtifactTests(unittest.TestCase):
                 if ceiling == 2:
                     self.assertEqual(len(da.verify_delivery(self.collect())['changes']), 2)
                 else:
-                    self.rejected('D6')
+                    self.rejected('delivery changed path/after-byte limit exceeded')
 
     def test_d6_added_plus_deleted_lines_equal_and_one_over(self):
         for ceiling in (2, 1):
@@ -437,7 +437,7 @@ class DeliveryArtifactTests(unittest.TestCase):
                 changes = da.verify_delivery(self.collect())['changes']
                 self.assertEqual(sum(c['added_lines'] + c['deleted_lines'] for c in changes), 2)
             else:
-                self.rejected('D6 line')
+                self.rejected('delivery line limit')
 
     def test_d6_after_file_bytes_equal_and_one_over(self):
         for ceiling in (6, 5):
@@ -446,7 +446,7 @@ class DeliveryArtifactTests(unittest.TestCase):
             if ceiling == 6:
                 self.assertTrue(da.verify_delivery(self.collect())['complete'])
             else:
-                self.rejected('D6')
+                self.rejected('delivery changed path/after-byte limit exceeded')
 
     def test_d6_after_total_bytes_equal_and_one_over_excludes_read_only(self):
         for ceiling in (12, 11):
@@ -456,7 +456,7 @@ class DeliveryArtifactTests(unittest.TestCase):
             if ceiling == 12:
                 self.assertEqual(sum(c['after_bytes'] for c in da.verify_delivery(self.collect())['changes']), 12)
             else:
-                self.rejected('D6')
+                self.rejected('delivery changed path/after-byte limit exceeded')
 
     def test_d6_patch_bytes_equal_and_one_over_without_truncation(self):
         self.prepare()

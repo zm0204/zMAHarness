@@ -1,4 +1,4 @@
-"""C4 migration/fault/CAS fixtures; real C2 bytes and C3 reports, no models."""
+"""Ledger migration/fault/CAS fixtures with real delivery bytes and checker reports, no models."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from copy import deepcopy
@@ -238,7 +238,7 @@ class DeliveryLedgerTests(unittest.TestCase):
         self.receipt = artifact.verify_delivery(self.sealed)
         self.journal = journal.DeliveryLedger(self.ledger, self.root / 'runs')
         self.policy_path = self.root / 'policy.json'
-        self.policy_path.write_bytes(b'{"name":"C4 fixture"}')
+        self.policy_path.write_bytes(b'{"name":"ledger fixture"}')
         self.policy = sha256(self.policy_path.read_bytes()).hexdigest()
         self.inputs = {'diff': validator.compute_input_digest('diff', *(self.receipt[k] for k in
                        ('patch_sha256', 'base_manifest_sha256', 'candidate_manifest_sha256')))}
@@ -431,7 +431,7 @@ class DeliveryLedgerTests(unittest.TestCase):
         with closing(storage.connect(self.ledger.database)) as db:
             self.assertEqual(db.execute('SELECT count(*) FROM deliveries').fetchone()[0], 0)
             self.assertEqual(db.execute('SELECT count(*) FROM delivery_events').fetchone()[0], 0)
-        artifact.verify_delivery(self.sealed)  # SQL rollback must not remove the C2 seal.
+        artifact.verify_delivery(self.sealed)  # SQL rollback must not remove the delivery seal.
         self.seal()
         before = self.journal.show('delivery')
         with patch.object(self.journal, '_insert', side_effect=sqlite3.OperationalError('start fault')):
@@ -607,7 +607,7 @@ class DeliveryLedgerTests(unittest.TestCase):
         with patch.object(journal, 'verify_delivery', side_effect=outside_lock), \
              patch.object(journal.dw, '_git', side_effect=outside(journal.dw._git)), \
              patch.object(blobs, 'read', outside(blobs.read)), \
-             patch.object(runner, '_invoke', side_effect=AssertionError('no scanner launcher in C4')):
+             patch.object(runner, '_invoke', side_effect=AssertionError('no scanner launcher in the ledger')):
             self.seal()
             self.start()
             self.finish()

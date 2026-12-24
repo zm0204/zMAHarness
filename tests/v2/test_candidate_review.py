@@ -1,4 +1,4 @@
-"""Candidate review using C1 snapshots and the contained offline C2 toy Worker."""
+"""Candidate review using directory snapshots and the contained offline toy Worker."""
 from dataclasses import replace
 import os
 from pathlib import Path
@@ -59,7 +59,7 @@ class CandidateReviewTests(unittest.TestCase):
         self.prepare()
         before = files(self.toy.repo)
         worker = files(self.worker.path)
-        # C2 alone is sufficient for this side even at seal time.
+        # Delivery verification alone is sufficient for this side even at seal time.
         shutil.rmtree(self.toy.snapshot.workspace)
         archive = TemporaryDirectory()
         self.addCleanup(archive.cleanup)
@@ -203,7 +203,7 @@ class CandidateReviewTests(unittest.TestCase):
         # Controller adds 1,998 and deletes one. Worker adds and deletes one.
         for root in (self.controller.workspace, self.staged):
             self.toy.put("context.txt", b"line\n" * 1998, root)
-        with self.assertRaisesRegex(LedgerError, "D6"):
+        with self.assertRaisesRegex(LedgerError, "delivery line limit or incomplete diff"):
             self.seal()
         self.assertFalse((self.archives / "task-1").exists())
 

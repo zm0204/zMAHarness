@@ -819,7 +819,7 @@ class OpenAIApiAdapter:
         if not isinstance(message, dict):
             return "FAILED", "api_error_in_body", None
 
-        # Local servers fall back to whatever model is loaded; cloud kinds only record the comparison (4b decides).
+        # Local servers fall back to whatever model is loaded; cloud kinds only record the comparison.
         if provider_kind in LOCAL_PROVIDER_KINDS and (observed or {}).get("model_match") == "mismatch":
             return "FAILED", "model_mismatch", None
 

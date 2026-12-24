@@ -1,16 +1,16 @@
 """Offline review of an already integrated directory. No merge or acceptance.
 
-Prepare two C1 snapshots of the same selected base with distinct write scopes.
+Prepare two directory snapshots of the same selected base with distinct write scopes.
 Edit the controller snapshot's workspace independently. Pass the Worker's
-controller-pinned C2 SealedDelivery and the integrator's separate output to
+controller-pinned SealedDelivery and the integrator's separate output to
 seal_candidate. task_sha256 is the expected digest of the delivered task.md.
 Keep the returned SealedCandidate outside the archive. verify_candidate needs
 only that binding and the archive, never the original paths, Git or a launcher.
 
-worker/ is a complete C2 archive (including base/, candidate/, evidence/ and
+worker/ is a complete delivery archive (including base/, candidate/, evidence/ and
 artifact.patch). controller/ and candidate/ are the other two raw trees.
 All three patches are relative to worker/base/. Never use SEALED as a trust
-anchor. As with C1/C2 the caller owns the storage and must quiesce writers.
+anchor. As with snapshots and archives the caller owns the storage and must quiesce writers.
 """
 from dataclasses import dataclass
 from pathlib import Path
@@ -111,7 +111,7 @@ def _worker(sealed):
     _require(isinstance(sealed, da.SealedDelivery) and valid_id(RUN_ID, sealed.run_id)
              and valid_id(SHA256, sealed.receipt_sha256), "expected pinned Worker delivery")
     receipt = da.verify_delivery(sealed)
-    # C2 verifies file bytes and modes. Also inspect Windows alternate streams.
+    # Delivery verification checks file bytes and modes. Also inspect Windows alternate streams.
     _no_streams(sealed.path, (*receipt["files"], "delivery.receipt.json", "SEALED"))
     return receipt
 
@@ -173,7 +173,7 @@ def _project(task_id, task_sha256, snapshot, source, worker, delivery, controlle
 
 
 def _patches(storage, worker, base, sides, receipt, controller, candidate):
-    """C2 raw import, bounded diff and independent cached round-trip only."""
+    """Delivery raw import, bounded diff and independent cached round-trip only."""
     roots = {"controller": controller, "candidate": candidate}
     return _build_patches(storage, worker.path / "base", base, sides, roots,
                           {role: receipt[role]["changes"] for role in roots}, expected_tree=receipt["base_tree"])
@@ -193,7 +193,7 @@ def _build_patches(storage, base_root, base, sides, roots, changed, *, expected_
             changes = {p: {} for p in changed[role]}
             sizes = [manifest["files"][p]["bytes"] for p in changes if p in manifest["files"]]
             _require(len(changes) <= limits.max_changed_paths and sum(sizes) <= limits.max_after_total_bytes
-                     and max(sizes, default=0) <= limits.max_after_file_bytes, "D6 path/byte limit")
+                     and max(sizes, default=0) <= limits.max_after_file_bytes, "delivery path/byte limit")
             target, _ = store.tree(root, manifest, modes, role)
             patch = da._diff(store, tree, target, changes, limits)
             da._roundtrip(Path(temp) / role, base_root, base[0], manifest, base[1], modes, patch, target)
@@ -202,7 +202,7 @@ def _build_patches(storage, base_root, base, sides, roots, changed, *, expected_
 
 
 def _copy_worker(worker, delivery, target):
-    # Only copy names covered by the pinned C2 receipt. Reverify the new C2
+    # Only copy names covered by the pinned delivery receipt. Reverify the new delivery
     # archive before publication, including completely empty base/result trees.
     target.mkdir()
     for folder in ("base", "candidate", "evidence"):
@@ -267,7 +267,7 @@ def _check_source(controller, worker, delivery):
     current = dw.check_source(controller)
     _no_streams(controller.control, ("snapshot.receipt.json", "source.manifest.json", "base.manifest.json"))
     if dw._digest(current) != delivery["source_manifest_sha256"]:
-        # C1 checks only selected paths. A Worker-only create or a different
+        # Snapshot validation checks only selected paths. A Worker-only create or a different
         # ignore-rule selection must still be checked against the live source.
         other = _document(worker.path, "snapshot.receipt.json")
         origin = _document(worker.path, "source.manifest.json")

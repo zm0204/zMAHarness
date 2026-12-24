@@ -108,7 +108,7 @@ Harness 保留原安全旗標，現在會在預留授權前與啟動前拒絕已
 本機 `agy` 1.5.5 的 `--version`、`--help` 均以 0 結束。已確認旗標包含
 `-p`、`--model`、`--effort`、`--mode`、`--sandbox`、`--settings`、`--output-format`、
 `--json-schema`、`--print-timeout`、`--disable-slash-commands` 及 `--log-file`。
-輸入採 Phase 0B-2 已使用的單一 `-p` 參數。中文往返及實際 schema 約束待實測。
+輸入採 先前已使用的單一 `-p` 參數。中文往返及實際 schema 約束待實測。
 
 ## 核准範圍
 

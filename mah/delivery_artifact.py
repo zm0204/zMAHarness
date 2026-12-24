@@ -1,7 +1,7 @@
-"""Phase 5b C2: trusted offline collection; no Adapter, database or CLI wiring.
+"""Trusted offline collection; no Adapter, database or CLI wiring.
 
 ExecutionBinding hashes come from the controller, never from Worker JSON. The
-controller must observe a contained process tree; C5 owns that launcher/wiring.
+controller must observe a contained process tree; the delivery service owns that launcher/wiring.
 Adversarial handle replacement remains deferred by spec §9.
 """
 from contextlib import contextmanager
@@ -151,11 +151,11 @@ def _limits(value):
     if isinstance(value, dict):
         value = DeliveryLimits(**value)
     if not isinstance(value, DeliveryLimits):
-        _fail("invalid D6 limits")
+        _fail("invalid delivery limits")
     for key, maximum in asdict(DeliveryLimits()).items():
         number = getattr(value, key)
         if type(number) is not int or not 0 < number <= maximum:
-            _fail("D6 limits may only reduce the fixed ceilings")
+            _fail("delivery limits may only reduce the fixed ceilings")
     return value
 
 
@@ -352,7 +352,7 @@ def _diff(store, base_tree, candidate_tree, changes, limits):
         changes[path].update(added_lines=int(added), deleted_lines=int(deleted))
         lines += int(added) + int(deleted)
     if seen != changes.keys() or not patch or lines > limits.max_changed_lines:
-        _fail("D6 line limit or incomplete diff")
+        _fail("delivery line limit or incomplete diff")
     return patch
 
 
@@ -501,7 +501,7 @@ def collect_candidate(run, snapshot, execution_evidence, *, allow_no_change=Fals
     """Seal one candidate per Run, or verify/reuse a previously published seal.
 
     An opted-in team round may return None for a verified empty change set.
-    Caller retains SealedDelivery.receipt_sha256 in trusted control state. C4/C5
+    Caller retains SealedDelivery.receipt_sha256 in trusted control state. The ledger and delivery service
     will persist it and publish events; this primitive never changes Run state.
     """
     authorization = _authorization(run, snapshot)
@@ -569,7 +569,7 @@ def collect_candidate(run, snapshot, execution_evidence, *, allow_no_change=Fals
     if (len(changes) > limits.max_changed_paths
             or any(c["after_bytes"] > limits.max_after_file_bytes for c in changes.values())
             or sum(c["after_bytes"] for c in changes.values()) > limits.max_after_total_bytes):
-        _fail("D6 changed path/after-byte limit exceeded")
+        _fail("delivery changed path/after-byte limit exceeded")
     pending.mkdir()
     operation = {"run_id": snapshot.run_id, "created_at": datetime.now(timezone.utc).isoformat()}
     atomic_write(pending / "operation.json", dw.canonical(operation))

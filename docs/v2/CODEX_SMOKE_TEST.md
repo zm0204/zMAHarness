@@ -100,7 +100,7 @@ Adapter 的對應：`thread_id` → `conversation_id`；`turn.started` 的數量
 - `CODEX_HOME` 的全域 `AGENTS.md` 會注入 Worker，沒有可關閉的設定（本機目前為空檔）。工具全關時影響僅限回答內容，輸出仍受 schema 與 Verifier 約束。
 - Worker 與主控使用同一個 Windows 帳號；唯讀依賴 CLI 的設定，沒有 OS 層的強制。Codex 仍會寫入自己在 `CODEX_HOME` 的狀態（`--ephemeral` 只避免保存 session）。
 
-## 第 3c 階段：codex-cli 0.169.0、`gpt-6.1-terra · low`
+## 新版 CLI 驗證：codex-cli 0.169.0、`gpt-6.1-terra · low`
 
 ### 結論
 
@@ -113,7 +113,7 @@ Adapter 的對應：`thread_id` → `conversation_id`；`turn.started` 的數量
 - 使用者在對話中核准指令清單：只呼叫一次模型，失敗不重試，partial 時以 `mah resolve --mark-failed` 結案。
   本次 `mah grant approve <card_id> --sha <SHA-256> --via codex_prompt` 依據這個同意執行。
 - Windows 11、PowerShell 5.1、Python 3.13、`codex-cli 0.169.0`（npm 的 `@openai/codex`，原生 `codex.exe` 路徑版面與 0.154.0 相同）。
-- 臨時根目錄 `C:\Users\<user>\AppData\Local\Temp\zmah-codex-smoke-3c-<run-id>`，以 `ZMAHARNESS_HOME` 指向它，臨時 TOML 只啟用 `codex-exec`。
+- 臨時根目錄 `C:\Users\<user>\AppData\Local\Temp\zmah-codex-smoke-<run-id>`，以 `ZMAHARNESS_HOME` 指向它，臨時 TOML 只啟用 `codex-exec`。
   正式 TOML 與帳本完全沒有碰。依使用者指示保留這個目錄。
 - Guard：`OPENAI_API_KEY`、`CODEX_API_KEY` 在 Process、User、Machine 層級都沒有設定。
   沿用 3b 的環境過濾檢查，合成的 `CODEX_THREAD_ID`、`CODEX_SANDBOX` 都被濾掉，沒有 `OPENAI_*` 或 `CODEX_HOME` 以外的 `CODEX_*` 洩漏。
@@ -162,7 +162,7 @@ C:\Users\<user>\AppData\Roaming\npm\node_modules\@openai\codex\node_modules\@ope
 - `tests/v2/fixtures/codex-0.169.0-usage-limit-redacted.jsonl`：保留原始位元組，只把 `thread_id` 換成 `00000000-0000-4000-8000-000000000002`。
   輸出中沒有使用者路徑或 email；本節的使用者路徑寫成 `C:\Users\<user>`，臨時根目錄寫成 `<smoke-root>`，Run ID 寫成 `<run-id>`。
 
-## 第 3c 階段補跑：`gpt-6.1-terra · low` 與 `gpt-6.1-sol · low`（2026-11-15）
+## 新版 CLI 驗證補跑：`gpt-6.1-terra · low` 與 `gpt-6.1-sol · low`（2026-11-15）
 
 ### 結論
 
