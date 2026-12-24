@@ -164,14 +164,14 @@ def _assess(manager, task_id, *, cutoff, confirmed):
     entry.update(copies=sum(path.parent.name == "copies" for path in targets), bytes=sum(size for size, _ in sizes))
     if reason is None and any(linked or _is_link(path) for (_, linked), path in zip(sizes, places)):
         reason = "contains_link"
-    if phase in relay.FINISHED:
+    if reason is None:  # Reading every copy is only worth it when they are about to go.
         rows = unwritten(manager, view, folder, applied=phase == "applied")
         if rows:
             digest = dw._digest([view.task_id, rows])
             entry["unwritten"] = dict(
                 items=[dict(copy=name, path=scope_files._shown(path), reason=why) for name, path, why, _ in rows[:SHOWN]],
                 omitted=max(0, len(rows) - SHOWN), sha256=digest)
-            if reason is None and digest not in confirmed:
+            if digest not in confirmed:
                 reason = "relay_unwritten"
                 entry["discard_command"] = f"mah cleanup --apply --discard-relay {digest}"
     return entry | dict(action="keep" if reason else "delete", **(dict(reason=reason) if reason else {})), view, targets
