@@ -82,6 +82,6 @@ class JointSummaryTests(unittest.TestCase):
 
     def test_legacy_report_rebuilds_byte_for_byte(self):
         # Pin the entire canonical document, including the original UTF-8 text and receipt.
-        report = jr._legacy_report(jr.build_report(**test_joint_report.example()))
+        report = jr._legacy_report(jr.build_report(**test_joint_report.legacy_example()))
         self.assertEqual(jr.digest(report), "fb97dfa6165e0c1d55b28147b4807bf074c32219da61df8a6583a54bc36e498b")
         self.assertEqual(jr.verify_report(report), report["receipt"])

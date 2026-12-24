@@ -168,7 +168,9 @@ Worker 的說明、備註、風險、留言和失敗診斷若原樣回引完整�
     "self_tests": []
   },
   "risks": ["大量資料的匯出時間尚未量測"],
-  "objections": [],
+  "objections": [
+    {"summary": "欄位要依畫面順序或字母順序", "status": "resolved", "resolution": "作者選擇依畫面順序"}
+  ],
   "unknowns": null
 }
 ```
@@ -183,7 +185,10 @@ Worker 的說明、備註、風險、留言和失敗診斷若原樣回引完整�
 | 各自的 `self_tests` | 開發自測物件清單。沒有紀錄填 `[]`，不能填 `null`。自測不列入獨立驗收 |
 | 每項自測的 `test_id` | 測試名稱或識別碼，填字串 |
 | 每項自測的 `status` | 只可填 `passed`（通過）、`failed`（失敗）、`skipped`（略過）、`error`（錯誤）、`timed_out`（逾時）或 `unknown`（未知） |
-| `risks`、`objections`、`unknowns` | 分別列出未解風險、異議、未知事項。各填字串清單，確定沒有填 `[]`，情況未知填 `null` |
+| `risks`、`unknowns` | 分別列出未解風險、未知事項。各填字串清單，確定沒有填 `[]`，情況未知填 `null`。只列出，不阻擋採納 |
+| `objections` | 異議清單。每則填 `summary` 和 `status`。`resolved`（已解決）必須再填 `resolution` 說明怎麼解決，`unresolved`（未解決）不填。沒有標明的一律當成未解決。確定沒有填 `[]`，情況未知填 `null` |
+
+**有未解決的異議就不能採納。** 報告的 `blockers` 會列出是哪一則。屬於需求的異議先問使用者，解決後改好摘要檔重新執行 `report`，把新報告交給使用者。舊雜湊不能再用，使用者仍可直接拒絕。
 
 用時、用量、費用由 mah 依據執行紀錄填入，摘要檔不必提供。若沿用既有摘要，最外層、雙方物件及選填的 `integration` 物件可含 `duration_seconds`、`cost_usd`（有限的非負數或 `null`）、`total_tokens`（非負整數或 `null`）。`worker.duration_basis` 若有提供，只可填 `launch_to_delivery`。出報告時仍以執行紀錄為準。
 寫回完成、拒絕或停止寫回後，`joint status` 只顯示結果與稽核指引。尚待復原的任務仍依 `recover_apply` 接續。

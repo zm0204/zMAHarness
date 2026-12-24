@@ -318,6 +318,11 @@ def _status(manager, storage, task_id, include_checkpoint):
         out["next_instruction"] = "首次寫回前驗收已過期。未寫回，任務已結束。如要繼續，請重新出卡。"
     if out["next"] == "writeback_stopped" and not out["applied"]:
         out["next_instruction"] = "舊決定缺少共同開發確認紀錄，請重新出卡。"
+    if out["next"] == "await_user_decision":
+        try:
+            out.update(_blocked_step(task_id, _report(manager, state)["receipt"]))
+        except (OSError, KeyError, TypeError, ValueError):
+            pass  # apply and reject still require the stored report and name the actual fault.
     if out["next"] == "accept" and out["integration"]["acceptance_expired"]:
         out["next_instruction"] = (f"獨立驗收已過期。執行 mah joint accept --task-id {task_id} 重驗封存候選，"
                                    f"再執行 mah joint report --task-id {task_id}。不需重新派工、整合或核准卡片。")
@@ -999,7 +1004,17 @@ def report_output(manager, state, document):
     return dict(report_sha256=document["report_sha256"], blockers=document["receipt"]["blockers"],
                 text=document["text"], patch_path=str(sealed.path / "artifact.patch"),
                 changes=[{k: item[k] for k in ("path", "added_lines", "deleted_lines")}
-                         for item in receipt["changes"]])
+                         for item in receipt["changes"]],
+                **_blocked_step(state["task_id"], document["receipt"]))
+
+
+def _blocked_step(task_id, receipt):
+    """What the Controller must do before the author can adopt this report. Empty when nothing blocks."""
+    if not receipt["blockers"]:
+        return {}
+    return dict(next_instruction=(
+        "目前不能採納：" + "、".join(receipt["blockers"]) + "。解決後在摘要檔把該則異議的 status 改成 resolved，"
+        f"用 resolution 寫明怎麼解決，再執行 mah joint report --task-id {task_id} --summary-file <摘要檔>。作者仍可拒絕"))
 
 
 def _decision_file(storage, task_id, payload):
@@ -1055,6 +1070,8 @@ def apply(manager, storage, task_id, *, decision_ref, reason, approved_via="code
     _require(pin and pin["report_sha256"] == state["report_sha256"] == report_sha256,
              "請用 --report-sha256 指定使用者已確認的最新報告", 10)
     report_doc = _report(manager, state)
+    blocked = _blocked_step(task_id, report_doc["receipt"])
+    _require(not blocked, blocked.get("next_instruction"), 10)
     record = _record(manager, state)
     consent = _confirm_manual(service, state, approved_via, confirm, "apply", task_id, record, report_doc)
     view, _, evidence = _current_evidence(service, state, record, task_id, source=False)

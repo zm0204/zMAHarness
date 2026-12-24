@@ -516,11 +516,15 @@ def _command(manager, storage, args, invoke):
                     if action == "report":
                         from . import joint_service
 
-                        require(not args.summary_file, "Cannot replace the pending report")
                         state = joint_service._load(storage, tid)
                         built = joint_service._report(manager, state)
                         require(built["report_sha256"] == pinned, "Pending report changed")
-                        return joint_service.report_output(manager, state, built) | dict(next=result["next"])
+                        # Only a report the author cannot adopt may be replaced, to record how it was resolved.
+                        replace = args.summary_file and built["receipt"]["blockers"]
+                        require(replace or not args.summary_file, "Cannot replace the pending report")
+                        if not replace:
+                            return joint_service.report_output(manager, state, built) | dict(next=result["next"])
+                        result["next"] = "report"
                     if action == "apply":
                         require(getattr(args, "report_sha256", None) == pinned,
                                 "請用 --report-sha256 指定使用者看過的最新報告")

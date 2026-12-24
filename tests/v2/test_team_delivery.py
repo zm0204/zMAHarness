@@ -725,6 +725,6 @@ class TeamDeliveryTests(unittest.TestCase):
             (test_joint_report.example, "fb97dfa6165e0c1d55b28147b4807bf074c32219da61df8a6583a54bc36e498b"),
             (test_joint_report.overridden, "0363c5751ed26539e345af4daff87febe425a9764a05bc917175d36fecf15b47"),
         ):
-            document = joint_report._legacy_report(joint_report.build_report(**example()))
+            document = joint_report._legacy_report(joint_report.build_report(**test_joint_report.legacy_example(example)))
             self.assertEqual(joint_report.digest(document), expected)
             self.assertEqual(joint_report.verify_report(document), document["receipt"])

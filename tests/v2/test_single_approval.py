@@ -4,9 +4,10 @@ from pathlib import Path
 import unittest
 
 import test_joint_claude
+import test_joint_report
 import test_joint_review
 from test_proposal_flows import JointCase
-from mah import joint_report
+from mah import joint_report, joint_service
 from mah.db import transaction
 from mah.delegate_card import delegate_card_view
 from mah.ledger import LedgerError, digest, dump
@@ -104,6 +105,93 @@ class CodexTaskOnCardTests(JointCase):
         self.send()
         raw = (self.root / "launched" / self.worker_run() / "prompt").read_bytes()
         self.assertTrue(raw.startswith(shown_task(self.card["card_text"], "sample").encode()), raw[:200])
+
+
+class ObjectionTests(unittest.TestCase):
+    OPEN = dict(summary="欄位順序待確認", status="unresolved")
+    DONE = dict(summary="欄位順序待確認", status="resolved", resolution="作者選擇依檔案順序")
+
+    def request(self, *objections):
+        data = test_joint_report.example()
+        data["summary"]["objections"] = list(objections)
+        return test_joint_report.request(data)
+
+    def test_open_or_unmarked_objections_block_adoption_until_resolved(self):
+        unmarked = {k: v for k, v in self.OPEN.items() if k != "status"}
+        for objection in (self.OPEN, unmarked, self.OPEN["summary"]):
+            with self.subTest(objection=objection):
+                args = self.request(self.DONE, objection)
+                blocker, = args["report"]["receipt"]["blockers"]
+                self.assertIn("欄位順序待確認", blocker)
+                self.assertIn("目前不得採納並套用", args["report"]["text"])
+                self.assertIn("未解決", args["report"]["text"])
+                with self.assertRaisesRegex(joint_report.ReportError, "不能採納"):
+                    joint_report.validate_decision(**args)
+        args = self.request(self.DONE)
+        self.assertEqual(args["report"]["receipt"]["blockers"], [])
+        self.assertIn("作者選擇依檔案順序", args["report"]["text"])
+        self.assertTrue(joint_report.validate_decision(**args)["can_apply"])
+
+    def test_risks_and_unknowns_never_block(self):
+        data = test_joint_report.example()
+        data["summary"].update(objections=[], risks=["大量資料尚未量測"], unknowns=["舊版相容性"])
+        self.assertEqual(joint_report.build_report(**data)["receipt"]["blockers"], [])
+
+    def test_a_resolved_objection_must_say_how(self):
+        for bad, field in ((dict(self.DONE, resolution=" "), "resolution"),
+                           ({k: v for k, v in self.DONE.items() if k != "resolution"}, "resolution"),
+                           (dict(self.OPEN, resolution="已處理"), "resolution"), (dict(self.OPEN, status="done"), "status"),
+                           (dict(status="resolved"), "summary"), (dict(self.OPEN, note="x"), "note"), (1, "objections[0]")):
+            with self.subTest(bad=bad), self.assertRaises(joint_report.ReportError) as caught:
+                self.request(bad)
+            self.assertIn("summary.objections[0]", str(caught.exception))
+            self.assertIn(field, str(caught.exception))
+
+    def reported(self, c, *objections, extra=()):
+        summary = {k: v for k, v in test_joint_report.example()["summary"].items()} | dict(objections=list(objections))
+        path = c.f.root / "summary.json"
+        path.write_text(json.dumps(summary, ensure_ascii=False), encoding="utf-8")
+        return json.loads(c.command("joint", "report", "--task-id", "review", "--summary-file", path, *extra))
+
+    def test_blocked_report_can_be_corrected_then_adopted(self):
+        c = reviewed(self)
+        c.integrate()
+        joint_service.accept(*c.args)
+        blocked = self.reported(c, "欄位順序待確認")
+        self.assertEqual(len(blocked["blockers"]), 1)
+        self.assertIn("resolution", blocked["next_instruction"])
+        self.assertIn("resolution", json.loads(c.command("joint", "status", "--task-id", "review"))["next_instruction"])
+        c.decide("apply", blocked, expect=10)
+        # The author is never asked to type a confirmation for a report that cannot be adopted.
+        c.decide("apply", blocked, mode="manual_cli", terminal="confirm", expect=10)
+        c.f.assert_source_untouched()
+        self.assertEqual(c.history()[-1]["kind"], "verified")
+        fixed = self.reported(c, self.DONE)
+        self.assertEqual(fixed["blockers"], [])
+        self.assertNotIn("next_instruction", fixed)
+        c.decide("apply", blocked, expect=10)
+        c.decide("apply", fixed)
+        self.assertEqual((c.f.repo / "ui.py").read_bytes(), b"ui = 2\n")
+
+    def test_blocked_report_can_still_be_rejected(self):
+        c = reviewed(self)
+        c.integrate()
+        joint_service.accept(*c.args)
+        c.decide("reject", self.reported(c, "欄位順序待確認"))
+        c.f.assert_source_untouched()
+
+    def test_next_controller_can_correct_a_blocked_report(self):
+        c = reviewed(self)
+        c.integrate()
+        joint_service.accept(*c.args)
+        self.reported(c, "欄位順序待確認")
+        c.command("joint", "handoff", "--task-id", "review", "--controller", "alpha", "--to", "bravo", "--operation-id", "one")
+        lease = json.loads(c.command("joint", "takeover", "--task-id", "review", "--controller", "bravo"))["lease"]
+        owner = ("--controller", "bravo", "--lease", lease)
+        self.assertEqual(self.reported(c, self.DONE, extra=owner)["blockers"], [])
+        # A report without open objections still cannot be replaced after a handoff.
+        path = c.f.root / "summary.json"
+        c.command("joint", "report", "--task-id", "review", "--summary-file", path, *owner, expect=10)
 
 
 if __name__ == "__main__":
