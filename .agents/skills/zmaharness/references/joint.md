@@ -29,15 +29,15 @@ Worker 的說明、備註、風險、留言和失敗診斷若原樣回引完整�
 
 - 主控只在 `controller_workspace` 修改自己負責的檔案，不直接改使用者的專案。
 - 共同開發卡要讓使用者看完整的 `card_text`，並取得這張卡的同意後才核准。不得代替使用者核准。
-- 原卡使用對話核准且目前設定也允許時，mah 自動建立整合卡並沿用同一次核准。整合只在本機確定性執行，不送任何模型。
-- 原卡使用 `manual_cli`，或目前設定要求 `manual_cli` 時，整合卡也必須由使用者在互動終端親手核准。把 `integrate` 提示的 `mah grant approve … --via manual_cli` 指令交給使用者，核准後再執行 `integrate`。這個模式需要額外核准整合卡，請勿以此模式試用真實 Worker。
-- 報告的 `text` 要完整交給使用者。只有使用者對這份報告明確說「採納並套用」，才能執行 `apply`；說不要就執行 `reject`。沉默、先前的同意或核准共同開發卡，都不算採納。
+- 原卡列明「整合由 mah 在本機執行一次」。對話核准和終端核准都只核准這一次，整合授權由原卡衍生，沿用原核准方式，不超過原期限。整合不送任何模型。最後的採納仍要另外決定。
+- 舊版建立的卡沒有列明整合。這種卡以 `manual_cli` 核准，或目前設定要求 `manual_cli` 時，整合卡仍須由使用者在互動終端親手核准。把 `integrate` 提示的 `mah grant approve … --via manual_cli` 指令交給使用者，核准後再執行 `integrate`。
+- 報告的 `text` 要完整交給使用者。只有使用者對這份報告明確說「採納並套用」，才能執行 `apply`；說不要就執行 `reject`。對話模式下由主控負責確認使用者真的說了這句話，程式無法核對對話內容。沉默、只同意派工、核准共同開發卡、要求修改，都不算採納。要由程式把關，就把 `approval.mode` 設為 `manual_cli`，由使用者在終端親手確認。
 - 驗收失敗、閘門阻擋或來源已變動時不寫回。要照實告訴使用者，由主控繼續處理。
 - 判斷進度只看 `next`。其他狀態欄位是內部紀錄，供排查問題。`accept-worker`、`integrate`、`accept`、`report`、`apply` 都會回傳 `next`，不必每步另查 `status`。
 
 ## 步驟
 
-1. 寫任務檔，以及整合後要跑的獨立驗收計畫 JSON。直接執行的專案測試檔請用 `--shared-file` 列為共用唯讀，不能由主控或 Worker 修改，由它去呼叫開發中的程式。使用 pytest 或 unittest 自動探索時，請核對出卡提醒及實際測試檔的唯讀範圍。
+1. 寫任務檔，以及整合後要跑的獨立驗收計畫 JSON。直接執行的專案測試檔請用 `--shared-file` 列為共用唯讀，不能由主控或 Worker 修改，由它去呼叫開發中的程式。使用 `pytest` 或 `unittest` 自動探索時，出卡前會先算出實際會被選到的檔案。只要有一個是主控或 Worker 可以改的，就拒絕出卡並指出檔名，`conftest.py` 和 pytest 設定檔也算。可改用 `-s tests` 或 `pytest tests` 指定只含唯讀測試的資料夾。其他工具（例如 `npm test`）無法判斷時仍可出卡，但卡片會多一行【驗收測試來源】，請提醒使用者先確認。
 
    ```json
    [{"test_id": "unit", "argv": ["python", "-m", "pytest", "-q"], "cwd_relative": "."}]
@@ -55,7 +55,7 @@ Worker 的說明、備註、風險、留言和失敗診斷若原樣回引完整�
 
    設定檔 `[approval]` 的 `grant_ttl_minutes` 是授權期限上限。`prepare` 預設 120 分鐘，從核准時起算。可加 `--ttl-minutes 60` 指定分鐘數。若上限低於 120，需明確指定不超過上限的正整數。
 
-   把完整的 `card_text` 給使用者看，包含專案路徑、有效期限、分工、可讀寫範圍、Worker 逾時、驗收指令與工作目錄，以及真實 Worker 的 Adapter、模型、effort 和 CLI 版本。可用 `mah card show <card_id>` 重看相同卡面。停下來等這張卡的核准。拒絕就不派工。
+   把完整的 `card_text` 給使用者看，包含會逐字送給 Worker 的任務原文、專案路徑、有效期限、分工、可讀寫範圍、Worker 逾時、驗收指令與工作目錄，以及真實 Worker 的 Adapter、模型、effort 和 CLI 版本。可用 `mah card show <card_id>` 重看相同卡面。舊版建立的卡沒有保存任務原文，會另附 `task_notice`，請連同任務檔一起給使用者看。停下來等這張卡的核准。拒絕就不派工。
 
 3. 使用者同意這張卡且設定允許對話核准時，記錄一次對話核准。若設定為 `manual_cli`，改由使用者在互動終端執行同一指令並將 `--via` 改為 `manual_cli`，親手輸入確認碼。
 
@@ -128,6 +128,10 @@ Worker 的說明、備註、風險、留言和失敗診斷若原樣回引完整�
    - 已開始寫入後即使到期也要寫完。若中斷，復原已開始的寫入，不再套用一次。
    - 寫回完成後不會自動提交 Git。可用 `git diff` 檢查專案中的修改。
 
+指令失敗時，錯誤訊息會說明原因、檔案、專案有沒有被改動，以及下一步。獨立驗收沒過時，`accept` 以結束碼 30 結束，和團隊一致，輸出的 `error` 列出沒過的測試。
+
+專案在等待期間被改動時，`status` 會停在 `stop_and_inspect`，`changed_project_files` 列出變動的任務檔案，空清單表示只有 HEAD 或 index 變動。這時 Worker 的成果沒有問題，把檔名告訴使用者，由使用者決定還原或拒絕。
+
 任何時候都可以用 `python -B -m mah joint status --task-id <任務識別碼>` 查看 `next`：
 
 | `next` | 意思 |
@@ -168,7 +172,9 @@ Worker 的說明、備註、風險、留言和失敗診斷若原樣回引完整�
     "self_tests": []
   },
   "risks": ["大量資料的匯出時間尚未量測"],
-  "objections": [],
+  "objections": [
+    {"summary": "欄位要依畫面順序或字母順序", "status": "resolved", "resolution": "作者選擇依畫面順序"}
+  ],
   "unknowns": null
 }
 ```
@@ -183,7 +189,10 @@ Worker 的說明、備註、風險、留言和失敗診斷若原樣回引完整�
 | 各自的 `self_tests` | 開發自測物件清單。沒有紀錄填 `[]`，不能填 `null`。自測不列入獨立驗收 |
 | 每項自測的 `test_id` | 測試名稱或識別碼，填字串 |
 | 每項自測的 `status` | 只可填 `passed`（通過）、`failed`（失敗）、`skipped`（略過）、`error`（錯誤）、`timed_out`（逾時）或 `unknown`（未知） |
-| `risks`、`objections`、`unknowns` | 分別列出未解風險、異議、未知事項。各填字串清單，確定沒有填 `[]`，情況未知填 `null` |
+| `risks`、`unknowns` | 分別列出未解風險、未知事項。各填字串清單，確定沒有填 `[]`，情況未知填 `null`。只列出，不阻擋採納 |
+| `objections` | 異議清單。每則填 `summary` 和 `status`。`resolved`（已解決）必須再填 `resolution` 說明怎麼解決，`unresolved`（未解決）不填。沒有標明的一律當成未解決。確定沒有填 `[]`，情況未知填 `null` |
+
+**有未解決的異議就不能採納。** 報告的 `blockers` 會列出是哪一則。屬於需求的異議先問使用者，解決後改好摘要檔重新執行 `report`，把新報告交給使用者。舊雜湊不能再用，使用者仍可直接拒絕。
 
 用時、用量、費用由 mah 依據執行紀錄填入，摘要檔不必提供。若沿用既有摘要，最外層、雙方物件及選填的 `integration` 物件可含 `duration_seconds`、`cost_usd`（有限的非負數或 `null`）、`total_tokens`（非負整數或 `null`）。`worker.duration_basis` 若有提供，只可填 `launch_to_delivery`。出報告時仍以執行紀錄為準。
 寫回完成、拒絕或停止寫回後，`joint status` 只顯示結果與稽核指引。尚待復原的任務仍依 `recover_apply` 接續。

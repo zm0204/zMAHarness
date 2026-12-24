@@ -212,7 +212,7 @@ def prepare(manager, repo, *, task_id, controller_id, task, controller_files, sh
                                              task, team["controller"] | dict(write_scope=controller_files),
                                              shared, specs, team["baseline"], plan, ledger.limits, limit,
                                              legacy="parallel_rounds" not in team, imports=imports,
-                                             acceptance_only=acceptance_only)
+                                             acceptance_only=acceptance_only, notices=team.get("notices", ()))
             _require(dump(requested) == dump(card), "同一任務的提案內容不同，請核對原卡或改用新任務代號")
         else:
             paths = [*controller_files, *shared, *acceptance_only, *(p for w in specs for p in w["write_scope"])]
@@ -242,6 +242,24 @@ def prepare(manager, repo, *, task_id, controller_id, task, controller_files, sh
         return proposal
 
 
+def _source_warnings(card, team):
+    """An earlier card has no notices of its own. Report what it lacks without changing its text."""
+    from .acceptance_paths import check
+
+    def read(path):
+        try:
+            return dw._read(Path(card["repo_root"]), path)
+        except (OSError, ValueError):
+            return None
+
+    readonly = team_plan.read_only(team)
+    try:
+        found = check(team["integration_acceptance_plan"], set(team_plan._all_paths(team)) - set(readonly), readonly, read)
+    except LedgerError as exc:
+        return [str(exc)]
+    return [notice for notice in found.get("notices", []) if notice not in team.get("notices", ())]
+
+
 def _proposal(manager, parent, *, integrated=False):
     card = parent["card"]
     next_step = "mah team status"
@@ -252,11 +270,9 @@ def _proposal(manager, parent, *, integrated=False):
     result = dict(task_id=card["task_key"], card_id=card["card_id"], card_sha256=parent["sha"],
                   card_status=parent["card_status"], next_step=next_step, **delegate_card_view(card, manager.database))
     if parent["card_status"] == "PROPOSED":
-        from .acceptance_paths import check
-        team = parent["team"]
-        readonly = team_plan.read_only(team)
-        result.update(check(team["integration_acceptance_plan"], set(team_plan._all_paths(team)) - set(readonly),
-                            readonly))
+        warnings = _source_warnings(card, parent["team"])
+        if warnings:
+            result["warnings"] = warnings
     # A sealed integration or stopped team no longer needs the development copy.
     if not integrated:
         result["controller_workspace"] = str(_controller_snapshot(manager, card).workspace)

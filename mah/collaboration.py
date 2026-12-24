@@ -667,7 +667,8 @@ def _check_worker_profile(adapter, scope):
 
 def propose_joint_task(manager, pair, *, task, model="offline-double", effort="low",
                        timeout_seconds=60, ttl_minutes=60, card_id=None, adapter="fake",
-                       acceptance_plan=(), integration_plan=None, cli_version=None, imports=None):
+                       acceptance_plan=(), integration_plan=None, cli_version=None, imports=None, notices=(),
+                       integration=None):
     """Persist a joint task proposal in GrantLedger. Does not approve or dispatch anything."""
     profile = {"profile": WRITE_PROFILES.get(adapter, _JOINT_PROFILE)}
     if cli_version is not None:
@@ -713,6 +714,7 @@ def propose_joint_task(manager, pair, *, task, model="offline-double", effort="l
         "joint_task": {
             "version": 1,
             "task_id": pair.task_id,
+            "task": task.decode("utf-8"),
             "baseline": pair.baseline,
             "pair_receipt_sha256": pair.receipt_sha256,
             "shared_visibility": pair.shared_visibility,
@@ -729,6 +731,9 @@ def propose_joint_task(manager, pair, *, task, model="offline-double", effort="l
             },
         },
     }
+    if notices:
+        # Frozen with the card, so every later view and approval shows the author the same words.
+        delivery_scope["joint_task"]["notices"] = list(notices)
     if imports:
         delivery_scope["joint_task"]["imports"] = imports
     if integration_plan is not None:
@@ -737,6 +742,8 @@ def propose_joint_task(manager, pair, *, task, model="offline-double", effort="l
                  "integration_plan must be a non-empty sequence of test specifications", code=2)
         # Frozen at approval: the integrated candidate is accepted only against this plan.
         delivery_scope["joint_task"]["integration_acceptance_plan"] = list(integration_plan)
+        if integration is not None:
+            delivery_scope["joint_task"]["integration"] = integration
     task_hash = sha256(task).hexdigest()
     cid = f"joint-{uuid4().hex[:16]}" if card_id is None else card_id
     card_sha = manager.ledger.create_card(
@@ -1159,6 +1166,10 @@ def assess_joint_task(observation):
                 reasons.append(result_error)
             elif worker_ws_state == "invalid":
                 worker_state = "invalid_workspace"
+            elif worker_ws_state == "unavailable":
+                # The project changed before this result was sealed. That says nothing about the Worker.
+                worker_state = "unverified"
+                reasons.append("Worker result cannot be checked until the project matches the card")
             elif worker_ws_state == "pending":
                 worker_state = "completed_no_changes"
                 reasons.append("Worker completed without supplying file changes")
@@ -1304,6 +1315,8 @@ def inspect_joint_task(manager, storage, *, card_id=None, grant_id=None):
         try:
             sealed_receipt = artifact.verify_delivery(candidate_sealed)
             sealed_worker = candidate_sealed
+            worker_changes = tuple(sorted(change["path"] for change in sealed_receipt["changes"]))
+            worker_ws_state = "ready"
         except (LedgerError, OSError, ValueError) as exc:
             worker_delivery_error = f"Worker sealed delivery verification failed: {exc}"
 

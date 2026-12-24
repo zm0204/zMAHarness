@@ -59,9 +59,7 @@ class WorkerSettingsTests(unittest.TestCase):
         for value in (0, -1, TEMPLATE_TIMEOUTS[DELEGATE_TEMPLATE] + 1):
             with self.subTest(value=value):
                 self.prepare("--worker-timeout", value, expect=2)
-        with self.assertRaises(SystemExit) as error:
-            self.prepare("--worker-timeout", "1.5")
-        self.assertEqual(error.exception.code, 2)
+        self.prepare("--worker-timeout", "1.5", expect=2)
         for value in (True, 1.5):
             with self.assertRaises(LedgerError):
                 self.case.prepare(timeout_seconds=value)

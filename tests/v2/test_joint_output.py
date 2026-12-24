@@ -108,7 +108,7 @@ class JointOutputTests(unittest.TestCase):
     def test_failed_test_still_shows_its_log_and_next_step(self):
         case = self.fixture(test_joint_review.JointReviewTests)
         case.integrate([sys.executable, "-I", "-B", "-c", "print('failed check'); raise SystemExit(7)"])
-        result = json.loads(case.command("joint", "accept", "--task-id", "review"))
+        result = json.loads(case.command("joint", "accept", "--task-id", "review", expect=30))
         self.assertEqual(result["next"], "acceptance_failed")
         self.assertEqual(result["next"], json.loads(case.command("joint", "status", "--task-id", "review"))["next"])
         test, = result["tests"]

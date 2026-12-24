@@ -33,7 +33,8 @@ def example():
                    worker_receipt_sha256=h("worker receipt"), candidate_sha256=h("candidate receipt"),
                    candidate_manifest_sha256=h("integrated files"), candidate_modes_sha256=h({"a": "100644"}),
                    candidate_patch_sha256=h("combined patch"))
-    summary = dict(goal="匯出清單", risks=["大量資料尚未量測"], objections=["欄位順序待確認"],
+    summary = dict(goal="匯出清單", risks=["大量資料尚未量測"], objections=[
+                       dict(summary="欄位順序待確認", status="resolved", resolution="依檔案順序")],
                    unknowns=["舊版相容性"],
                    controller=dict(goal="串接匯出流程", changes=["新增匯出入口"],
                                    self_tests=[dict(test_id="preview", status="passed")]),
@@ -54,6 +55,13 @@ def example():
                       verification_receipt_sha256=h("frozen receipt"), tests=tests)
     return dict(subject=subject, summary=summary, acceptance_plan=plan,
                 gate=gate, acceptance=acceptance, reported_at=REPORTED)
+
+
+def legacy_example(build=example):
+    """The same report as issued before objections carried a state."""
+    data = build()
+    data["summary"]["objections"] = ["欄位順序待確認"]
+    return dict(data, objection_rule=None)
 
 
 def overridden():
@@ -87,7 +95,7 @@ class JointReportTests(unittest.TestCase):
         self.assertIn("18:01:00（UTC+8）", report["text"])
         with patch.object(jr, "local_offset", return_value=0):
             self.assertEqual(jr.verify_report(report), report["receipt"])
-            old = jr.build_report(**example(), time_offsets=None)
+            old = jr.build_report(**legacy_example(), time_offsets=None)
             self.assertEqual(old["report_sha256"], "0a2f0a85e5cbb6b20deb3ec00af8eb945f87e7a59f3c13ead45603a45b1343c1")
             self.assertEqual(jr.verify_report(old)["text_sha256"],
                              "666c8f1184cd8df6845da2064f1275bfcd42f70561013f2a1c5499e82ad67b21")

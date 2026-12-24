@@ -16,7 +16,7 @@ from uuid import uuid4
 from .adapters.registry import WRITE_PROFILES, create_adapter, dispatchable_names, has_factory, policy_for
 from .config import DEFAULTS, _local_path, adapter_enabled, load_config
 from .context_bundle import bundle_manifest, check_bundle, prepare_bundle, prepare_worktree
-from .delegate_card import delegate_card_text
+from .delegate_card import delegate_card_text, delegate_card_view
 from .delegate_prepare import check_t5_cooldown, check_write_version, claude_write_adapter
 from .ledger import (BRAND_NAME, DELEGATE_TEMPLATE, DESKTOP_APPROVAL_EVIDENCE, DISPATCH_SCOPE_FIELDS, IDENTIFIER,
                      READ_ONLY_TEMPLATES, RUN_ID, SHA256, SNAPSHOT_HEAD_FIELD, SUGGESTION_CARD_TITLE, TARGET_ID,
@@ -49,7 +49,8 @@ def _team_commands(groups):
     prepare.add_argument("--import-ref", action="append", help="作者核准的參考資料，不是指令。review_id:context_sha256，最多三份")
     prepare.add_argument("--repo", type=Path, required=True, help="目標 Git 專案根目錄")
     prepare.add_argument("--task-file", type=Path, required=True, help="UTF-8 任務原文，所有輪次共用")
-    prepare.add_argument("--plan-file", type=Path, required=True, help="整合驗收計畫 JSON 陣列，每項含 test_id、argv，可附 cwd_relative")
+    prepare.add_argument("--plan-file", type=Path, required=True, help="整合驗收計畫 JSON 陣列，每項含 test_id、argv，可附 cwd_relative。"
+                              "unittest 和 pytest 會先列出實際執行的檔案，有主控或 Worker 可改的就不出卡")
     prepare.add_argument("--controller-file", action="append", required=True, help="主控負責修改的既有檔案，可重複")
     prepare.add_argument("--shared-file", action="append", default=[], help="共用唯讀檔案，可重複")
     prepare.add_argument("--acceptance-only-file", action="append", default=[],
@@ -104,7 +105,7 @@ def _team_commands(groups):
 
 class _CommandParser(argparse.ArgumentParser):
     def error(self, message):
-        if self.prog == "mah team" or self.prog.startswith("mah team "):
+        if re.match("mah (team|joint)( |$)", self.prog):
             raise LedgerError(2, message)
         super().error(message)
 
@@ -143,7 +144,8 @@ def parser():
     joint_prepare.add_argument("--worker-file", action="append", required=True, help="Worker 負責修改的檔案，可重複")
     joint_prepare.add_argument("--shared-file", action="append", default=[], help="雙方共用的唯讀檔案，可重複")
     joint_prepare.add_argument("--plan-file", type=Path, required=True,
-                               help="整合後獨立驗收的測試 JSON：[{test_id, argv, cwd_relative?}]")
+                               help="整合後獨立驗收的測試 JSON：[{test_id, argv, cwd_relative?}]。"
+                                    "unittest 和 pytest 會先列出實際執行的檔案，有主控或 Worker 可改的就不出卡")
     joint_prepare.add_argument("--ttl-minutes", type=int, default=120, help="授權有效分鐘數，預設 120")
     joint_prepare.add_argument("--worker-adapter", choices=("fake", *WRITE_PROFILES), default="fake",
                                help="預設為離線替身。真實 Worker 須明確指定轉接器、模型及思考程度。claude-print 自己讀寫檔案。"
@@ -155,8 +157,8 @@ def parser():
                                help=f"Worker 逾時秒數（1～{TEMPLATE_TIMEOUTS[DELEGATE_TEMPLATE]}，"
                                     "真實 Worker 預設 180，離線替身預設 60）")
     for action, text in (("status", "目前狀態與下一步，結案後只列結果及稽核指令"), ("accept-worker", "主控驗收 Worker 的部分，收件自述與新封存結果會遮蔽敏感值"),
-                         ("integrate", "封存並由 mah 確定性整合，過安全閘門"),
-                         ("accept", "依核准時凍結的計畫做獨立驗收，過期後可重驗"), ("recover", "寫回中斷時復原")):
+                         ("integrate", "封存並由 mah 在本機整合一次，過安全閘門。原卡已列明整合時不必再核准"),
+                         ("accept", "依核准時凍結的計畫做獨立驗收，過期後可重驗。沒過時結束碼 30"), ("recover", "寫回中斷時復原")):
         detail = text + ("，含 CLI 回報模型" if action in ("status", "accept-worker") else "")
         command = joint.add_parser(action, help=text, description=detail)
         command.add_argument("--task-id", required=True, help="出卡時的共同開發任務代號")
@@ -169,7 +171,7 @@ def parser():
                                 help="離線替身 Worker 的修改內容 JSON：{相對路徑: 文字}")
     joint_report = joint.add_parser("report", description="顯示驗收時間與 UTC 時差、匯入引用提醒及 CLI 回報模型", help="產生交給使用者決定的報告")
     joint_report.add_argument("--task-id", required=True, help="出卡時的共同開發任務代號")
-    joint_report.add_argument("--summary-file", type=Path, help="選填，報告摘要 JSON")
+    joint_report.add_argument("--summary-file", type=Path, help="選填，報告摘要 JSON。objections 每則要標明 status，未解決的會阻擋採納")
     for action, text in (("apply", "使用者明確「採納並套用」後寫回"), ("reject", "使用者拒絕，不寫回")):
         decide = joint.add_parser(action, help=text, allow_abbrev=False)
         decide.add_argument("--task-id", required=True, help="出卡時的共同開發任務代號")
@@ -492,7 +494,10 @@ def show_card(card, database=None):
     if DELEGATE_TEMPLATE in content["allowed_templates"] and "delivery_scope" in content:
         if (content["trigger_ids"], content["prepare_mode"]) not in ((["T4"], "card"), (["T5"], "explicit")):
             raise LedgerError(2, "委派實作需要 T4 或 T5 派工與綁定範圍")
-        print(delegate_card_text(content, database=database))
+        view = delegate_card_view(content, database)
+        print(view["card_text"])
+        if "task_notice" in view:
+            print(view["task_notice"])
         return
     targets = "；".join(f"{target['adapter']} / {target['model']} / {target['effort_max']}"
                        for target in content["allowed_targets"])
@@ -843,6 +848,33 @@ def _team_output(result, config_path):
     output(result)
 
 
+def _joint_result(result, args):
+    """Explain the reasons in a status, and make a failed acceptance as visible as it is for a team."""
+    if not isinstance(result, dict):
+        return 0
+    joint = result.get("joint")
+    if isinstance(joint, dict) and joint.get("reasons"):
+        from .joint_messages import explain
+
+        joint["reasons"] = list(dict.fromkeys(map(explain, joint["reasons"])))
+    if args.action == "accept" and result.get("next") == "acceptance_failed":
+        from .joint_messages import error_text
+        from .joint_service import acceptance_failure
+
+        result["error"] = error_text(acceptance_failure(result["tests"]), action="accept", task_id=args.task_id)
+        return 30
+    return 0
+
+
+def _joint_error(args, exc, manager, config):
+    from .joint_messages import error_text, reason_of
+
+    storage = config.database.parent / "joint" if config is not None else None
+    text = error_text(reason_of(exc), action=args.action, task_id=getattr(args, "task_id", None),
+                      storage=storage, manager=manager)
+    print(f"錯誤：{_command_hint(text, args.config)}", file=sys.stderr)
+
+
 def _team_error(args, exc, manager):
     from . import team_service
 
@@ -918,7 +950,7 @@ def _joint_action(manager, config, args):
 
 
 def main(argv=None):
-    manager = None
+    manager = config = None
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
@@ -928,12 +960,20 @@ def main(argv=None):
         if extra:
             if args.group == "team":
                 raise LedgerError(2, "無法辨識團隊指令的參數 " + " ".join(extra))
+            if args.group == "joint":
+                raise LedgerError(2, "無法辨識的參數 " + " ".join(extra))
             root.error("unrecognized arguments: " + " ".join(extra))
     except LedgerError as exc:
         raw = list(sys.argv[1:] if argv is None else argv)
         config_path = raw[1] if len(raw) > 1 and raw[0] == "--config" else None
         if raw and raw[0].startswith("--config="):
             config_path = raw[0].split("=", 1)[1]
+        if "joint" in raw[:3]:
+            from .joint_messages import argument_text
+
+            hint = _command_hint("mah joint --help", config_path)
+            print(f"錯誤：{argument_text(str(exc))}。專案沒有被改動。下一步　用 {hint} 核對參數。", file=sys.stderr)
+            return exc.code
         # argparse can echo arbitrary author input. Only the help hint is ours.
         output(dict(error=str(exc), next_step=_command_hint("請用 mah team --help 核對指令與必要參數", config_path)))
         return exc.code
@@ -1028,7 +1068,9 @@ def main(argv=None):
             if args.group == "team":
                 _team_output(team_command(reader, config, args), args.config)
             else:
-                _team_output(joint_command(reader, config, args), args.config)
+                result = joint_command(reader, config, args)
+                _joint_result(result, args)
+                _team_output(result, args.config)
             return 0
         config.database.parent.mkdir(parents=True, exist_ok=True)
         ledger = GrantLedger(config.database, limits=config.ledger_limits)
@@ -1040,8 +1082,10 @@ def main(argv=None):
             _team_output(result, args.config)
             return 30 if "error" in result else 0
         if args.group == "joint":
-            _team_output(joint_command(manager, config, args), args.config)
-            return 0
+            result = joint_command(manager, config, args)
+            code = _joint_result(result, args)
+            _team_output(result, args.config)
+            return code
         run = ledger.get_run(args.run_id) if getattr(args, 'run_id', None) else None
         needs_run = args.group in {'collect', 'verify', 'accept', 'reject', 'reject-result', 'resolve'}
         if needs_run and run is None:
@@ -1168,12 +1212,18 @@ def main(argv=None):
         if args.group == "team":
             _team_error(args, exc, manager)
             return exc.code
-        message = _command_hint(str(exc), args.config) if args.group in ("joint", "isolation") else str(exc)
+        if args.group == "joint":
+            _joint_error(args, exc, manager, config)
+            return exc.code
+        message = _command_hint(str(exc), args.config) if args.group == "isolation" else str(exc)
         print(f"錯誤：{message}", file=sys.stderr)
         return exc.code
     except (OSError, ValueError, KeyError, TypeError, OverflowError, sqlite3.Error) as exc:
         if args.group == "team":
             _team_error(args, exc, manager)
+            return 2
+        if args.group == "joint":
+            _joint_error(args, exc, manager, config)
             return 2
         print(f"錯誤：{exc}", file=sys.stderr)
         return 2

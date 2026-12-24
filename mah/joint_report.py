@@ -45,6 +45,8 @@ _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 
 
 _LOCAL_ACCEPTANCE = "local_unisolated"
+# Reports without this marker were issued before objections carried a state. They are replayed unchanged.
+_OBJECTION_RULE = "unresolved-blocks-v1"
 _TEAM = "team-report-v1"
 _WORKERS = ("worker-1", "worker-2")
 _ISSUES = {"technical": ("技術異議", "主控裁決"), "ambiguity": ("需求歧義", "作者決定")}
@@ -419,13 +421,46 @@ def _summary_list(items, path, *, nullable=False):
         _summary_text(item, f"{path}[{index}]")
 
 
+def _summary_objections(items, path):
+    if items is None:
+        return
+    _require(type(items) is list, f"{path} 預期異議清單或 null")
+    for index, item in enumerate(items):
+        field = f"{path}[{index}]"
+        if type(item) is str:
+            _summary_text(item, field)  # Unmarked, so it counts as unresolved.
+            continue
+        _require(type(item) is dict, f"{field} 預期異議物件，欄位為 summary、status，已解決時加 resolution")
+        resolved = item.get("status", "unresolved") == "resolved"
+        _summary_fields(item, field, "summary", *(("status", "resolution") if resolved else ()),
+                        optional=() if resolved else ("status",))
+        _summary_text(item["summary"], field + ".summary")
+        _require(resolved or item.get("status", "unresolved") == "unresolved",
+                 f"{field}.status 預期 resolved（已解決）或 unresolved（未解決）")
+        if resolved:
+            _summary_text(item["resolution"], field + ".resolution")
+
+
+def _objection(item):
+    """Return the text and how it was resolved, or None while it is still open."""
+    if type(item) is str:
+        return item, None
+    return item["summary"], item.get("resolution")
+
+
+def _objection_blockers(summary):
+    return [f"異議尚未解決　{text}" for text, resolution in map(_objection, summary["objections"] or ())
+            if resolution is None]
+
+
 def validate_summary(row):
     """Check user input before merging measurements, and old receipts on replay."""
     _summary_fields(row, "summary", "goal", "controller", "worker", "risks", "objections", "unknowns",
                     optional=(*_METRICS, "integration"))
     _summary_text(row["goal"], "summary.goal")
-    for key in ("risks", "objections", "unknowns"):
+    for key in ("risks", "unknowns"):
         _summary_list(row[key], "summary." + key, nullable=True)
+    _summary_objections(row["objections"], "summary.objections")
     result = row | _metrics(row)
     if "integration" in row:
         _summary_fields(row["integration"], "summary.integration", optional=_METRICS)
@@ -732,6 +767,11 @@ def _render(r, gate_issues):
     lines.extend(["", "【未解事項與統計】"])
     for key, label in (("risks", "未解風險"), ("objections", "異議"), ("unknowns", "未知項目")):
         items = summary[key]
+        if key == "objections" and items and "objection_rule" in r:
+            lines.append(label + "（未解決的會阻擋採納）")
+            for text, resolution in map(_objection, items):
+                lines.append(f"  • 未解決　{text}" if resolution is None else f"  • 已解決　{text}　解決方式　{resolution}")
+            continue
         lines.append(label + "　" + ("未知" if items is None else "、".join(items) or "無"))
     if "integration" in summary:
         lines.append("整體時間從 Worker 啟動算到本機整合交付，包含中間等待。")
@@ -741,26 +781,35 @@ def _render(r, gate_issues):
     return "\n".join(lines)
 
 
-def build_report(*, subject, summary, acceptance_plan, gate, acceptance, reported_at, imports=None, time_offsets=_LOCAL):
+def build_report(*, subject, summary, acceptance_plan, gate, acceptance, reported_at, imports=None, time_offsets=_LOCAL,
+                 objection_rule=_OBJECTION_RULE):
     """Return detached JSON. None denotes missing gate or acceptance evidence.
 
     A malformed record raises ReportError. A well-formed negative report has
     blockers and is still eligible for a request for changes or rejection.
+    objection_rule is None only when replaying a report issued without it.
     """
     _subject(subject)
     summary = validate_summary(summary)
     gate_issues = _check_gate(gate, digest(subject))
     issues = gate_issues + _check_acceptance(acceptance, acceptance_plan, subject, gate, _time(reported_at))
+    _require(objection_rule in (None, _OBJECTION_RULE), "無法辨識報告的異議規則")
+    _require(objection_rule or all(type(item) is str for item in summary["objections"] or ()), "舊版報告的異議格式不符")
+    if objection_rule:
+        issues += _objection_blockers(summary)
     return _pack("joint-report-v1", subject, summary, acceptance_plan, gate, acceptance, reported_at,
-                 issues, gate_issues, imports, time_offsets)
+                 issues, gate_issues, imports, time_offsets, objection_rule)
 
 
-def _pack(kind, subject, summary, acceptance_plan, gate, acceptance, reported_at, issues, gate_issues, imports, time_offsets):
+def _pack(kind, subject, summary, acceptance_plan, gate, acceptance, reported_at, issues, gate_issues, imports, time_offsets,
+          objection_rule=None):
     receipt = dict(format=kind, reported_at=reported_at, subject=subject, acceptance_execution=_LOCAL_ACCEPTANCE,
                    summary=summary, acceptance_plan=acceptance_plan, gate=gate, acceptance=acceptance,
                    subject_sha256=digest(subject), plan_sha256=digest(acceptance_plan),
                    gate_sha256=digest(gate) if gate else None,
                    acceptance_sha256=digest(acceptance) if acceptance else None, blockers=issues)
+    if objection_rule:
+        receipt["objection_rule"] = objection_rule
     if time_offsets is not None:
         stamps = {"reported_at": reported_at}
         if acceptance:
@@ -811,9 +860,10 @@ def verify_report(report):
     receipt = report["receipt"]
     keys = ("subject", "summary", "acceptance_plan", "gate", "acceptance", "reported_at")
     _require(type(receipt) is dict and receipt.keys() >= set(keys), "報告收據不完整")
+    rule = {} if receipt.get("format") == _TEAM else dict(objection_rule=receipt.get("objection_rule"))
     build = build_team_report if receipt.get("format") == _TEAM else build_report
     expected = build(**{k: receipt[k] for k in keys}, imports=receipt.get("imports"),
-                     time_offsets=receipt.get("time_offsets"))
+                     time_offsets=receipt.get("time_offsets"), **rule)
     if "acceptance_execution" not in receipt:
         expected = _legacy_report(expected)
     _require(_canonical(report) == _canonical(expected), "交付報告、收據或雜湊不符")
@@ -876,7 +926,7 @@ def validate_decision(report, decision, *, user_decision_sha256, current, prior_
 
     apply = decision["decision"] == "accept_and_apply"
     if apply:
-        _require(not r["blockers"], "報告有未通過的檢核，不能採納")
+        _require(not r["blockers"], "報告有未通過的檢核，不能採納。" + "、".join(r["blockers"]))
     if apply or team:
         _require(all(current[k] == r[k] for k in pins), "目前交付、計畫、閘門或驗收證據已變動")
     if apply:

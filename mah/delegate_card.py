@@ -2,9 +2,11 @@
 import json
 
 from .adapters.registry import PROPOSAL_PROFILE
+from .ledger import check_card_task
 from .proposal import RECIPIENTS
 
 LOCAL_ACCEPTANCE_NOTICE = "測試在你的電腦上執行，沒有隔離"
+SHARED_QUOTA_NOTICE = "【共用額度】主控如果用同一家服務，額度也會共用"
 ACTIONS = {"create": "新增", "modify": "修改", "delete": "刪除"}
 LIMITS = {
     "max_changed_paths": "個變更檔案",
@@ -108,6 +110,7 @@ def _team_card_text(card, joint, limits, analysis):
         "【仍由你決定】釐清有歧義的需求、變更範圍、最後是否採納並套用。未經你同意不會寫回專案",
         f"【整合】由 mah 在本機執行一次，最長 {integration} 秒，不送任何模型",
         _acceptance_line(joint["integration_acceptance_plan"]),
+        *joint.get("notices", ()),
     ])
 
 
@@ -118,7 +121,7 @@ def _joint_card_text(card, scope, target, limits, analysis):
     lines = [
         "【zMAHarness 共同開發整合卡】" if integrated else "【zMAHarness 共同開發】",
         f"【專案】{card['repo_root']}",
-        f"【任務】{joint['task_id']}",
+        f"【任務】{joint['task_id']}" + (f" · {joint['task']}" if "task" in joint else ""),
         f"【有效期限】核准後有效 {card['ttl_minutes']} 分鐘",
         f"【主控負責】{'、'.join(joint['controller']['write_scope'])}",
         f"【Worker 負責】{'、'.join(joint['worker']['write_scope'])}",
@@ -128,6 +131,8 @@ def _joint_card_text(card, scope, target, limits, analysis):
     ]
     if integrated:
         lines.extend([f"【整合逾時】{card['timeout_seconds']} 秒", "【授權限制】僅在本機整合 1 次，不重派 Worker"])
+        if "integration" in joint:
+            lines.append(f"【授權來源】沿用原卡 {joint['joint_card_id']} 的授權 {joint['joint_grant_id']}，無需再次核准")
     else:
         context = sorted(set(scope["read_scope"]) - scope["write_scope"].keys())
         proposal = scope.get("profile") == PROPOSAL_PROFILE
@@ -139,9 +144,15 @@ def _joint_card_text(card, scope, target, limits, analysis):
             f"【Worker 可讀不可改】{'、'.join(context) or '無'}",
             "【授權限制】僅派工 1 次，Worker 只能修改自己負責的檔案，不能執行指令或連網",
         ])
+    integration = "【整合】由 mah 本機確定性整合，不送任何模型"
+    if "integration" in joint:
+        integration = f"【整合】整合由 mah 在本機執行一次，最長 {joint['integration']['timeout_seconds']} 秒，不送任何模型"
+        if not integrated:
+            integration += "。包含在這次核准內，不會再問一次"
     return "\n".join(lines + [
-        "【整合】由 mah 本機確定性整合，不送任何模型",
+        integration,
         _acceptance_line(plan),
+        *joint.get("notices", ()),
         "【最後決定】驗收後出一份報告，由你一次決定「採納並套用」或拒絕。沒有你的決定不會寫回",
     ])
 
@@ -151,6 +162,7 @@ def delegate_card_text(card, *, database=None):
 
 
 def delegate_card_view(card, database):
+    check_card_task(card)
     text = _card_body(card)
     joint = card["delivery_scope"].get("joint_task", {})
     references = {}
@@ -159,6 +171,10 @@ def delegate_card_view(card, database):
         references = (display(database, joint, full=True) if database is not None
                       else dict(reference_text=summary(joint["imports"])))
         text += "\n\n" + references["reference_text"]
+    if joint.get("version") == 1 and "task" not in joint and not joint.get("integrated"):
+        # Kept outside card_text: an earlier card is shown exactly as it was issued.
+        references["task_notice"] = ("提示　這張卡由舊版建立，沒有保存任務原文。原文在出卡時的任務檔，核准前請先看過。"
+                                     f"任務檔 SHA-256 {card.get('task_sha256', '未知')}")
     return dict(card_text=text, **references)
 
 

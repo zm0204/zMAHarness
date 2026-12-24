@@ -71,7 +71,7 @@ class CandidateTests(TeamCase):
                                   controller_files=["src/api.py"], worker_files=["ui.py"], shared=["contract.txt"],
                                   acceptance_plan=plan("ui.py", b"ui = 2\n")))
         case.run_id = joint.integrate(*case.args)["run_id"]
-        result = json.loads(case.command("joint", "accept", "--task-id", "review"))
+        result = json.loads(case.command("joint", "accept", "--task-id", "review", expect=30))
         self.assertEqual([t["status"] for t in result["tests"]], ["failed", "not_run", "not_run"])
         self.assertEqual(result["tests"][0]["changed_files"], ["ui.py"])
         self.assertEqual(case.history()[-1]["kind"], "discarded")

@@ -98,7 +98,8 @@ class ControllerCheckpointTests(unittest.TestCase):
         self.call("integrate", "--controller", "bravo", "--lease", seen["lease"], expect=10)
 
     def test_existing_review_requires_restoring_sealed_version_before_grant(self):
-        self.case.command("joint", "integrate", "--task-id", "review", *self.owner, mode="manual_cli", expect=10)
+        with patch.object(self.f.ledger, "approve", side_effect=LedgerError(10, "interrupted")):
+            self.call("integrate", *self.owner, expect=10)
         self.path.write_bytes(b"api = 3\n")
         seen = self.call("takeover", *self.owner)
         self.assertEqual(seen["next"], "reconcile")

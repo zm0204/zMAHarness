@@ -22,6 +22,8 @@ TEMPLATE_TIMEOUTS = {"review": 900, "second-opinion": 900, "research": 1200, "de
 TEMPLATES = set(TEMPLATE_TIMEOUTS)
 READ_ONLY_TEMPLATES = frozenset({"review", "second-opinion", "research"})
 DESKTOP_APPROVAL_EVIDENCE = "codex_desktop_decision"
+# A manually approved joint card also covers its one local integration. The integration grant records which.
+INHERITED = "inherited:"
 DISPATCH_SCOPE_FIELDS = {"timeout_seconds", "workspace_path", "task_sha256"}
 BOUND_SCOPE_FIELDS = DISPATCH_SCOPE_FIELDS | {"workspace_identity"}
 # Optional: the snapshot commit a Disposable Worktree card was approved for (spec 2e). Old cards lack it.
@@ -173,6 +175,14 @@ def bound_scope(content, card_sha256):
     return scope
 
 
+def check_card_task(content):
+    """A single-Worker card that carries its task shows exactly the bytes its approval binds."""
+    joint = (content.get("delivery_scope") or {}).get("joint_task")
+    if isinstance(joint, dict) and joint.get("version") == 1 and "task" in joint:
+        if not isinstance(joint["task"], str) or digest(joint["task"]) != content.get("task_sha256"):
+            raise LedgerError(10, "卡片上的任務原文與雜湊不符，沒有核准也沒有派工。請重新出卡")
+
+
 def _team_kind(content):
     joint = content.get("delivery_scope", {}).get("joint_task")
     if isinstance(joint, dict) and joint.get("version") == 2:
@@ -188,6 +198,8 @@ def require_dispatch_scope(db, grant, adapter, *, workspace_path, task_sha256, t
         from .proposal import check_binding
         check_binding(content)
     kind = _team_kind(scope) if scope else None
+    if (evidence or "").startswith(INHERITED):
+        _inherited_origin(db, content, via, evidence)
     if kind == "team":
         raise LedgerError(10, "團隊授權不能直接派工，請先建立輪次卡或整合卡")
     if kind:
@@ -277,7 +289,7 @@ def _integration_origin(db, scope, repo, now, *, run_id=None):
         if (joint["integrated"] is not True or grant["card_id"] != joint["joint_card_id"]
                 or joint["integrated_task_sha256"] != task_sha or grant["repo_root"] != repo
                 or (run_id and scope["snapshot"]["run_id"] != run_id)
-                or joint.get("imports") != original.get("imports")
+                or any(joint.get(k) != original.get(k) for k in ("imports", "integration"))
                 or any(joint[k] != original[k] for k in ("task_id", "baseline", "shared"))
                 or any(joint[k]["write_scope"] != original[k]["write_scope"] for k in ("controller", "worker"))
                 or scope["write_scope"] != dict.fromkeys(writes, "modify")
@@ -287,6 +299,22 @@ def _integration_origin(db, scope, repo, now, *, run_id=None):
     except (KeyError, TypeError, ValueError) as exc:
         raise LedgerError(10, "Integration scope differs from the joint approval") from exc
     return grant
+
+
+def _inherited_origin(db, content, via, evidence):
+    """One integration, exactly as listed on the original card, under the original approval's own strength."""
+    joint = ((content or {}).get("delivery_scope") or {}).get("joint_task") or {}
+    original = db.execute("SELECT g.*, c.content_json FROM grants g JOIN cards c USING(card_id) WHERE grant_id=?",
+                          (joint.get("joint_grant_id"),)).fetchone()
+    listed = (json.loads(original["content_json"])["delivery_scope"]["joint_task"].get("integration")
+              if original else None)
+    if (not listed or listed != joint.get("integration") or joint.get("integrated") is not True
+            or evidence != INHERITED + original["grant_id"]
+            or not via == original["approved_via"] == "manual_cli"
+            or original["approval_evidence"] != "interactive_terminal_confirmation"
+            or not content["max_dispatches"] == listed["max_runs"] == 1
+            or content["timeout_seconds"] != listed["timeout_seconds"]):
+        raise LedgerError(10, "整合授權與原共同開發卡不符，沒有執行整合。請重新出卡")
 
 
 def _require_joint_verification(db, run, evidence, now):
@@ -511,8 +539,11 @@ class GrantLedger:
                 _team_kind(data) == "team" or (joint.get("version") == 1 and not joint.get("integrated"))):
             if joint.get("version") == 1 and joint.get("integration_acceptance_plan"):
                 from .acceptance_paths import check
+                from .delegate_workspace import _read
                 check(joint["integration_acceptance_plan"],
-                      [*joint["controller"]["write_scope"], *joint["worker"]["write_scope"]], joint["shared"])
+                      [*joint["controller"]["write_scope"], *joint["worker"]["write_scope"]], joint["shared"],
+                      lambda path: _read(Path(repo), path))
+            check_card_task(data)
             if joint["task_id"] != task_key:
                 raise LedgerError(2, "任務代號與卡片不符")
             for row in db.execute("SELECT content_json FROM cards WHERE task_key=? COLLATE NOCASE", (task_key,)):
@@ -575,6 +606,7 @@ class GrantLedger:
                 and compare_digest(digest(card["content_json"]), content_sha256)):
             raise LedgerError(10, "Card hash does not match")
         content = json.loads(card["content_json"])
+        check_card_task(content)
         joint = content.get("delivery_scope", {}).get("joint_task", {})
         if joint and "imports" in joint:
             from .import_context import resolve
@@ -634,6 +666,13 @@ class GrantLedger:
             evidence = DESKTOP_APPROVAL_EVIDENCE
         return self._record_approval(card_id, content_sha256, via, evidence)
 
+    def inherit_integration(self, card_id, content_sha256):
+        """Grant the integration that a terminal-approved joint card already lists. No new consent is recorded."""
+        card = self.get_card(card_id)
+        joint = json.loads(card["content_json"])["delivery_scope"]["joint_task"] if card else {}
+        return self._record_approval(card_id, content_sha256, "manual_cli",
+                                     INHERITED + str(joint.get("joint_grant_id")))
+
     def _check_window_scope(self, card):
         content = json.loads(card["content_json"])
         state = self.database.parent
@@ -677,6 +716,8 @@ class GrantLedger:
             grant_id = uuid4().hex
             expire_grants(db, approved)
             original = _integration_origin(db, content.get("delivery_scope", {}), content["repo_root"], approved)
+            if (evidence or "").startswith(INHERITED):
+                _inherited_origin(db, content, via, evidence)
             if original:
                 expires = min(expires, original["expires_at"])
             db.execute(

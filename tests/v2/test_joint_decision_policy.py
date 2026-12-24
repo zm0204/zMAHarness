@@ -20,7 +20,7 @@ class JointDecisionPolicyTests(unittest.TestCase):
 
     def manual_report(self, original="manual_cli"):
         c = self.c
-        c.worker(c.prepare(), via=original)
+        c.worker(c.earlier(), via=original)
         c.command("joint", "integrate", "--task-id", "review", mode="manual_cli", expect=10)
         state = joint._load(self.f.storage, "review")
         c.command("grant", "approve", state["integration_card_id"], "--sha", state["integration_card_sha256"],

@@ -452,7 +452,7 @@ class ParallelTests(TeamCase):
 
     def test_legacy_approval_keeps_digest_and_serial_execution(self):
         original = team_plan._team_card
-        with patch.object(team_plan, "_team_card", lambda *a, **kw: original(*a, legacy=True)):
+        with patch.object(team_plan, "_team_card", lambda *a, **kw: original(*a, **kw | dict(legacy=True))):
             self.start()
         self.assertIn("依序派工", self.prepared["card_text"])
         self.assertNotIn("可以同時執行", self.prepared["card_text"])

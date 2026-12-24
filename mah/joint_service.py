@@ -29,7 +29,7 @@ from . import candidate_review, collaboration, delegate_workspace as dw, import_
 from . import import_echo, joint_report, safe_apply
 from .adapters.registry import PROPOSAL_PROFILE, WRITE_PROFILES
 from .atomic_io import atomic_write
-from .delegate_card import delegate_card_text, delegate_card_view
+from .delegate_card import SHARED_QUOTA_NOTICE, delegate_card_text, delegate_card_view
 from .delegate_prepare import check_t5_cooldown, check_write_version, write_adapter
 from .db import connect_read_only
 from .delivery_artifact import DeliveryLimits, check_state_path, _modes, _authorization as artifact_authorization
@@ -123,9 +123,17 @@ def prepare(manager, storage, repo, *, task_id, task, controller_files, worker_f
         task_archive.block(task_archive.lookup(db, task_id))
     controller_files, worker_files, shared = list(controller_files), list(worker_files), list(shared)
     check_state_path(manager.database.parent, [*controller_files, *worker_files, *shared], joint=task_id)
+    owners = {}
+    for owner, files in (("主控", controller_files), ("Worker", worker_files), ("共用唯讀", shared)):
+        for path in files:
+            key = path.replace("\\", "/")
+            owners.setdefault(key.casefold() if os.name == "nt" else key, (key, []))[1].append(owner)
+    for path, names in owners.values():
+        _require(len(names) == 1, f"檔案 {path} 重複列出（{'、'.join(names)}），每個檔案只能分給一方")
     from .acceptance_paths import check
     plan = normalize_plan(acceptance_plan)
-    warnings = check(plan, controller_files + worker_files, shared)
+    notices = check(plan, controller_files + worker_files, shared,
+                    lambda path: dw._read(Path(repo).resolve(), path)).get("notices", [])
     if timeout_seconds is None:
         timeout_seconds = 180 if worker_adapter in WRITE_PROFILES else 60
     limit = TEMPLATE_TIMEOUTS[DELEGATE_TEMPLATE]
@@ -141,6 +149,7 @@ def prepare(manager, storage, repo, *, task_id, task, controller_files, worker_f
         _require(len(task) + extra <= limit, "任務與參考資料合計超過任務輸入上限，請縮短任務或減少引用", 16)
         target["imports"] = imports
     if worker_adapter in WRITE_PROFILES:
+        notices = [SHARED_QUOTA_NOTICE, *notices]
         _require(config is not None and worker_model is not None and worker_effort is not None,
                  f"{worker_adapter} 需要本機設定、--worker-model 及 --worker-effort", 2)
         _require(valid_id(IDENTIFIER, task_id) and type(ttl_minutes) is int
@@ -167,12 +176,13 @@ def prepare(manager, storage, repo, *, task_id, task, controller_files, worker_f
     )
     proposal = collaboration.propose_joint_task(
         manager, pair, task=task, ttl_minutes=ttl_minutes, timeout_seconds=timeout_seconds,
-        integration_plan=plan, **target,
+        integration_plan=plan, notices=notices,
+        integration=dict(max_runs=1, timeout_seconds=INTEGRATION_TIMEOUT_SECONDS), **target,
     )
     state = {"version": 1, "task_id": task_id, "card_id": proposal.card_id, "card_sha256": proposal.card_sha256}
     _save(storage, task_id, state)
     content = json.loads(manager.ledger.get_card(proposal.card_id)["content_json"])
-    return (state | warnings | {"controller_workspace": str(pair.controller.workspace)}
+    return (state | {"controller_workspace": str(pair.controller.workspace)}
             | delegate_card_view(content, manager.database))
 
 
@@ -311,12 +321,28 @@ def _status(manager, storage, task_id, include_checkpoint):
     if out["next"] in ("accept", "report", "await_user_decision") and not _can_continue(
             _record(manager, state), now, verified=out["integration"]["verified"]):
         out["next"] = "blocked"
-    if out["next"] == "stop_and_inspect" and out["integration"] and joint.baseline_state != "fresh":
+    if out["next"] == "stop_and_inspect" and joint.baseline_state == "stale":
+        from .joint_messages import changed_files, describe_change
+
+        files = changed_files(manager, storage, task_id)
+        if files is not None:
+            out["changed_project_files"] = files
+        ready = joint.worker_state == "ready"
+        out["next_instruction"] = (
+            describe_change(files) + "，已經停止。" + ("Worker 的成果沒有問題。" if ready else "")
+            + ("作者可以拒絕整合成果並保留現有編輯。" if out["integration"] else "")
+            + f"還原專案檔案後可再執行 mah joint status --task-id {task_id} ，否則請用新的任務代號重新出卡。")
+    elif out["next"] == "stop_and_inspect" and out["integration"] and joint.baseline_state != "fresh":
         out["next_instruction"] = "請核對專案來源。作者可拒絕整合成果，保留專案現有編輯。"
     if out["next"] == "expired_unapplied":
         out["next_instruction"] = "首次寫回前驗收已過期。未寫回，任務已結束。如要繼續，請重新出卡。"
     if out["next"] == "writeback_stopped" and not out["applied"]:
         out["next_instruction"] = "舊決定缺少共同開發確認紀錄，請重新出卡。"
+    if out["next"] == "await_user_decision":
+        try:
+            out.update(_blocked_step(task_id, _report(manager, state)["receipt"]))
+        except (OSError, KeyError, TypeError, ValueError):
+            pass  # apply and reject still require the stored report and name the actual fault.
     if out["next"] == "accept" and out["integration"]["acceptance_expired"]:
         out["next_instruction"] = (f"獨立驗收已過期。執行 mah joint accept --task-id {task_id} 重驗封存候選，"
                                    f"再執行 mah joint report --task-id {task_id}。不需重新派工、整合或核准卡片。")
@@ -601,7 +627,7 @@ def _integration_proposal(record, joint, sealed, snapshot):
         "integrated_review_sha256": sealed.receipt_sha256,
         "integrated_task_sha256": sealed.task_sha256,
         "integrated_review_path": str(sealed.path),
-        **({"imports": joint["imports"]} if "imports" in joint else {}),
+        **{key: joint[key] for key in ("imports", "integration") if key in joint},
         "joint_card_id": record.card_id,
         "joint_card_sha256": record.card_sha256,
         "joint_grant_id": record.grant_id,
@@ -659,8 +685,13 @@ def integrate(manager, storage, task_id, *, approval_mode="codex_prompt"):
              == {p: c["after_sha256"] for p, c in review["candidate"]["changes"].items()},
              "Integration edits differ from the sealed review", 10)
     grant = _grant_for(manager, card_id)
-    manual = approval_mode != "codex_prompt" or worker_grant["approved_via"] != "codex_prompt"
-    if grant is None:
+    terminal = worker_grant["approved_via"] != "codex_prompt"
+    # A card that lists its one local integration covers it. Earlier cards still need their own approval.
+    listed = "integration" in scope["joint_task"]
+    manual = not listed and (approval_mode != "codex_prompt" or terminal)
+    if grant is None and listed and terminal:
+        grant_id = manager.ledger.inherit_integration(card_id, card_sha)
+    elif grant is None:
         _require(not manual, f"Approve integration card {card_id} in an interactive terminal: "
                  f"mah grant approve {card_id} --sha {card_sha} --via manual_cli", 10)
         grant_id = manager.ledger.approve(card_id, card_sha, via="codex_prompt")
@@ -732,6 +763,23 @@ def _test_results(tests):
             for t in tests]
 
 
+def acceptance_failure(tests):
+    """Name each failed test. Used by the accept command and by every later command on the ended task."""
+    words = {"timed_out": "逾時", "error": "無法執行", "not_run": "沒有執行"}
+    failed = [f"{t['test_id']} {words.get(t['status']) or '結束碼 ' + str(t['exit_code'])}"
+              + (f"，改動了 {'、'.join(t['changed_files'])}" if t.get("changed_files") else "")
+              for t in tests or () if t["status"] != "passed"]
+    return ("獨立驗收沒有通過" + (f"（{'；'.join(failed)}）" if failed else "")
+            + "，任務已結束")
+
+
+def _require_acceptance_open(service, state, view, code):
+    """A failed acceptance ends the task. Say so instead of reporting a missing verification."""
+    if view and any(e["kind"] in ("discarded", "invalidated") and e["payload"]["reason"] == "verification_failed"
+                    for e in service.history(view["delivery_id"])):
+        raise LedgerError(code, acceptance_failure(state.get("acceptance_tests")))
+
+
 def _verified_results(service, run_id, view):
     history = service.history(view["delivery_id"])
     verified = next(e["payload"] for e in reversed(history) if e["kind"] == "verified")
@@ -777,6 +825,7 @@ def accept(manager, storage, task_id):
     record = _record(manager, state)
     run, scope = _integrated_scope(service, state, record, task_id)
     view = service.result(run_id)["delivery"]
+    _require_acceptance_open(service, state, view, 30)
     _require(view and view["accepted"] == "pending" and view["gate"] == "ready",
              "Delivery is not pending and gate-ready", 30)
     _require(_can_continue(record, timestamp(_now(manager)), verified=view["verified"]),
@@ -868,6 +917,7 @@ def _current_evidence(service, state, record, task_id, *, source=True):
     _require(run_id, "Run accept first", 10)
     _, scope = _integrated_scope(service, state, record, task_id)
     view = service.result(run_id)["delivery"]
+    _require_acceptance_open(service, state, view, 10)
     _require(view and view["verified"] and view["gate"] == "ready" and view["accepted"] == "pending",
              "Integrated delivery is not pending and verified", 10)
     _require(_can_continue(record, timestamp(_now(service.manager)), verified=True),
@@ -998,7 +1048,17 @@ def report_output(manager, state, document):
     return dict(report_sha256=document["report_sha256"], blockers=document["receipt"]["blockers"],
                 text=document["text"], patch_path=str(sealed.path / "artifact.patch"),
                 changes=[{k: item[k] for k in ("path", "added_lines", "deleted_lines")}
-                         for item in receipt["changes"]])
+                         for item in receipt["changes"]],
+                **_blocked_step(state["task_id"], document["receipt"]))
+
+
+def _blocked_step(task_id, receipt):
+    """What the Controller must do before the author can adopt this report. Empty when nothing blocks."""
+    if not receipt["blockers"]:
+        return {}
+    return dict(next_instruction=(
+        "目前不能採納：" + "、".join(receipt["blockers"]) + "。解決後在摘要檔把該則異議的 status 改成 resolved，"
+        f"用 resolution 寫明怎麼解決，再執行 mah joint report --task-id {task_id} --summary-file <摘要檔> 。作者仍可拒絕"))
 
 
 def _decision_file(storage, task_id, payload):
@@ -1054,6 +1114,8 @@ def apply(manager, storage, task_id, *, decision_ref, reason, approved_via="code
     _require(pin and pin["report_sha256"] == state["report_sha256"] == report_sha256,
              "請用 --report-sha256 指定使用者已確認的最新報告", 10)
     report_doc = _report(manager, state)
+    blocked = _blocked_step(task_id, report_doc["receipt"])
+    _require(not blocked, blocked.get("next_instruction"), 10)
     record = _record(manager, state)
     consent = _confirm_manual(service, state, approved_via, confirm, "apply", task_id, record, report_doc)
     view, _, evidence = _current_evidence(service, state, record, task_id, source=False)
