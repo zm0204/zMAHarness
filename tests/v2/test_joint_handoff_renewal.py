@@ -43,7 +43,9 @@ class JointHandoffRenewalTests(unittest.TestCase):
         before = self.charges()
         old = ("--report-sha256", self.first["report_sha256"])
         self.assertEqual(self.call("report", *self.owner)["report_sha256"], old[1])
-        self.call("apply", *self.owner, *self.decision, expect=10)
+        with self.assertRaises(SystemExit) as missing_sha:
+            self.call("apply", *self.owner, *self.decision)
+        self.assertEqual(missing_sha.exception.code, 2)
         self.f.now += timedelta(minutes=30)
         for command in ("takeover", "status"):
             result = self.call(command, *self.owner)
@@ -61,7 +63,11 @@ class JointHandoffRenewalTests(unittest.TestCase):
         sent = self.call("handoff", *self.owner, "--to", "charlie", "--operation-id", "move-2")
         successor = ("--controller", "charlie", "--lease", sent["lease"])
         latest = ("--report-sha256", second["report_sha256"])
-        self.assertEqual(self.call("report", *successor), second)
+        reread = self.call("report", *successor)
+        for key in ("report_sha256", "text", "patch_path", "changes", "blockers", "next"):
+            self.assertEqual(reread[key], second[key])
+        self.assertIn("--controller charlie", reread["next_step"])
+        self.assertIn(sent["lease"], reread["next_step"])
         self.call("apply", *self.owner, *self.decision, *latest, expect=10)
         self.call("apply", *successor, *self.decision, *old, expect=10)
         self.f.assert_source_untouched()
@@ -93,7 +99,9 @@ class JointHandoffRenewalTests(unittest.TestCase):
             self.assertNotEqual(new["report_sha256"], old[1])
             self.assertEqual(self.call("takeover", *self.owner)["next"], "await_user_decision")
             self.call("apply", *self.owner, *self.decision, *old, expect=10)
-            self.call("apply", *self.owner, *self.decision, expect=10)
+            with self.assertRaises(SystemExit) as missing_sha:
+                self.call("apply", *self.owner, *self.decision)
+            self.assertEqual(missing_sha.exception.code, 2)
             self.f.assert_source_untouched()
             self.call("apply", *self.owner, *self.decision, "--report-sha256", new["report_sha256"])
         self.assertEqual(self.charges(), before)

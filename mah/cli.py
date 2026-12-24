@@ -56,7 +56,7 @@ def _team_commands(groups):
                          help="只供主控與整合驗收讀取的既有檔案，Worker 看不到，不得兼作自測，可重複。可見檔案連續三行相同會提示行號。"
                               "可以提到可見檔案和規格用詞，獨有的內容不能寫進任務、指示、發言或匯入資料")
     prepare.add_argument("--workers-file", type=Path, required=True,
-                         help="兩筆 Worker JSON，各含 participant、write_scope，可指定 depends、max_rounds、"
+                         help="兩筆 Worker JSON，participant 固定填 worker-1 與 worker-2（不可自訂），另含 write_scope，可指定 depends、max_rounds、"
                               "adapter、model、effort、timeout_seconds。dev_tests 每項可用 start_round 指定起始輪次。預設為離線替身，"
                               "claude-print 自己讀寫檔案，codex-exec 是提案式，修改由 mah 套用。每輪完整提示上限 256 KiB，超限不啟動")
     prepare.add_argument("--ttl-minutes", type=int, default=120, help="授權有效分鐘數，預設 120")
@@ -95,7 +95,8 @@ def _team_commands(groups):
                         help="選填開發自測 JSON，按 controller、worker-1、worker-2 列出 [{test_id, status}]")
     for name, label in (("apply", "作者明確「採納並套用」後寫回"), ("reject", "記錄作者拒絕，不寫回")):
         decision = action(name, label)
-        decision.add_argument("--report-sha256", help="作者看過的最新完整報告 SHA-256" +
+        decision.add_argument("--report-sha256", required=(name == "apply"),
+                              help="作者看過的最新完整報告 SHA-256" +
                               ("，必填" if name == "apply" else "，目前驗收沒有適用報告時省略"))
         decision.add_argument("--decision-ref", required=True, help="本次作者決定的唯一代號，例如 final:reply-1")
         decision.add_argument("--reason", required=True, help="記錄作者給的決定理由")
@@ -170,12 +171,13 @@ def parser():
     joint_report = joint.add_parser("report", description="顯示驗收時間與 UTC 時差、匯入引用提醒及 CLI 回報模型", help="產生交給使用者決定的報告")
     joint_report.add_argument("--task-id", required=True, help="出卡時的共同開發任務代號")
     joint_report.add_argument("--summary-file", type=Path, help="選填，報告摘要 JSON")
-    for action, text in (("apply", "使用者明確「採納並套用」後寫回"), ("reject", "使用者拒絕，不寫回")):
+    for action, text in (("apply", "作者明確「採納並套用」後寫回"), ("reject", "作者拒絕，不寫回")):
         decide = joint.add_parser(action, help=text, allow_abbrev=False)
         decide.add_argument("--task-id", required=True, help="出卡時的共同開發任務代號")
-        decide.add_argument("--decision-ref", required=True, help="指向這次使用者決定的識別碼，例如 final:20261220-1")
-        decide.add_argument("--reason", required=True, help="記錄使用者給的決定理由")
-        decide.add_argument("--report-sha256", help="使用者看過的最新報告完整 SHA-256" +
+        decide.add_argument("--decision-ref", required=True, help="指向這次作者決定的識別碼，例如 final:20261220-1")
+        decide.add_argument("--reason", required=True, help="記錄作者給的決定理由")
+        decide.add_argument("--report-sha256", required=(action == "apply"),
+                            help="作者看過的最新報告完整 SHA-256" +
                             ("（必填）" if action == "apply" else "（目前驗收有報告時必填）"))
     from .joint_handoff import add_commands
     add_commands(joint)
