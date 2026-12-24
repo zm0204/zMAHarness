@@ -3,7 +3,6 @@
 An AI edits a copy with ordinary tools, so nothing in it is trusted. Reading never follows a link, and a
 secret is reported by file name only. The snapshot checks run again on everything that is written back.
 """
-from collections import Counter
 from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
@@ -352,22 +351,6 @@ def compare(root, old, new):
                     known.add(mine)
                     conflicts.append(dict(path=mine, change="同名", other=path))
     return take, conflicts
-
-
-def _lines(raw):
-    """Count the lines with their endings, so that a changed line ending counts as a change as well."""
-    if not raw:
-        return Counter()
-    raw += b"" if raw.endswith((b"\n", b"\r")) else b"\r\n" if b"\r\n" in raw else b"\n"
-    return Counter(line for line in raw.splitlines(keepends=True) if line.strip())
-
-
-def not_kept(start, project, mine):
-    """The author's own edits that a merged file does not contain: added lines missing, removed lines back."""
-    start, project, mine = map(_lines, (start, project, mine))
-    lost = [(line, "你加上的") for line, count in project.items() if mine[line] < count - start[line]]
-    lost += [(line, "你刪掉的，又回來了") for line in start if not project[line] and mine[line]]
-    return [(line.decode("utf-8", "replace").strip(), why) for line, why in lost]
 
 
 def advance(root, take, blobs, modes):

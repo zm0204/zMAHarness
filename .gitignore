@@ -461,8 +461,10 @@
 !/mah/relay.py
 !/mah/relay_copy.py
 !/mah/relay_ledger.py
+!/mah/relay_merge.py
 !/tests/v2/relay_fixture.py
 !/tests/v2/test_relay.py
 !/tests/v2/test_relay_docs.py
 !/tests/v2/test_relay_interrupt.py
+!/tests/v2/test_relay_merge.py
 !/tests/v2/test_relay_rebase.py

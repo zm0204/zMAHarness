@@ -19,7 +19,7 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 from . import (acceptance_paths, collaboration, delegate_workspace as dw, delivery_artifact as artifact, joint_service,
-               relay_copy as copies, relay_ledger as journal, safe_apply, scope_files)
+               relay_copy as copies, relay_ledger as journal, relay_merge as merge, safe_apply, scope_files)
 from .atomic_io import atomic_write
 from .db import connect_read_only
 from .delivery_ledger import TERMINAL_EVIDENCE, joint_expiry, previous_decision
@@ -35,6 +35,7 @@ TASK_BYTES = 64 * 1024
 WRITER_SECONDS = 60
 SHOWN = 20
 NOT_KEPT = 200
+GIVEN_UP = 3
 FINISHED = ("applied", "rejected")
 WRITING = ("accepted", "recover")
 LABELS = {
@@ -922,10 +923,10 @@ def _conflict(manager, view, old, new, blobs, clone, row):
         if copies.in_scope(path, start["files"], start["folders"]):
             out["do"] = "把 project_file 現在的內容也放進副本的這個檔案，兩邊的修改都要留著"
             before = dw._read(_base(manager, view), path) if path in old["files"] else None
-            lost = copies.not_kept(before, blobs[path], (clone / path).read_bytes())
+            lost = merge.not_kept(before, blobs[path], (clone / path).read_bytes())
             mode = copies._mode((clone / path).lstat(), new["modes"][path])
             if path in old["files"] and old["modes"][path] != new["modes"][path] != mode:
-                lost.append(("（執行權限）", "你改過，合併後不一樣"))
+                lost.append(merge.edit("（執行權限）", "你改過，合併後不一樣"))
         else:
             out["do"], blocked = "這個檔案不在可以改的範圍，把副本裡的內容改成和 project_file 一樣", True
     elif path in left or copies.exact(repo, path):
@@ -934,16 +935,35 @@ def _conflict(manager, view, old, new, blobs, clone, row):
         blocked = True
     else:
         out.update(project="刪掉了這個檔案", do="把副本裡的這個檔案也刪掉。覺得應該留著時先問作者")
-        lost = [("（整個檔案）", "你刪掉了，副本裡還留著")]
+        lost = [merge.edit("（整個檔案）", "你刪掉了，副本裡還留著")]
     if path in old["files"]:
         out["start_file"] = str(_base(manager, view) / path)
     return out, blocked, lost
 
 
+def _one_line(text):
+    """Masked, and without characters that could break out of its line in the report."""
+    clean = _mask(_HOME.sub("~", text), 200)[0]
+    return "".join(c if c.isprintable() else " " for c in clean)
+
+
+def _place(row):
+    """Where the author finds a line. The text alone is not enough when it occurs more than once."""
+    def near(text):
+        return "檔案的開頭或結尾" if text is None else f"「{_short(_one_line(text), 60)}」"
+
+    if row["number"] is None:
+        return ""
+    text = f"{'換起點時專案' if row['side'] == 'project' else '原本起點'}的第 {row['number']} 行"
+    if row["near"] != (None, None):
+        text += f"，在{near(row['near'][0])}和{near(row['near'][1])}之間"
+    return text + (f"，現在在副本的第 {row['copy']} 行" if row["copy"] else "")
+
+
 def _settle(manager, view, lease, old, new, blobs, clone, conflicts, merged, agreed):
     """Stop until every file that both sides changed is merged. Return the author's edits that were given up."""
     if not conflicts:
-        return {}
+        return []
     # The confirmation names the project content it was made for, so a later edit of the author cannot slip by.
     seen = dw._digest(dict(files=new["files"], modes=new["modes"]))
     command = f"mah relay rebase{_flags(view.task_id, lease)} --merged {seen}"
@@ -964,17 +984,28 @@ def _settle(manager, view, lease, old, new, blobs, clone, conflicts, merged, agr
     _require(not blocked, f"{_names(blocked)} 還沒有處理好，沒有改變任何東西。照 conflicts 的 do 改好再執行 merged_command",
              code=20, **details)
     pinned = dw._digest(sorted(lost.items()))
+    shown = [dict(path=path, line=_one_line(row["line"]), what=row["what"], where=_place(row))
+             for path, gone in sorted(lost.items()) for row in gone]
     if lost and agreed != pinned:
-        total = sum(map(len, lost.values()))
-        shown = [dict(path=path, line=_mask(_HOME.sub("~", line), 200)[0], what=what)
-                 for path, gone in sorted(lost.items()) for line, what in gone]
         raise RelayError(
-            f"合併後少了作者改過的內容，{_names(sorted(lost))} 共 {total} 處，列在 not_kept。沒有改變任何東西。"
+            f"合併後少了作者改過的內容，或無法確認還在，{_names(sorted(lost))} 共 {len(shown)} 處，列在 not_kept。沒有改變任何東西。"
             "漏掉的就補進副本，再執行 merged_command。兩邊互相衝突、只能留一個時，把 not_kept 給作者看，"
             "作者同意不保留，才執行 agreed_command，並把 --reason 換成作者的原話",
             code=20, not_kept=shown[:NOT_KEPT], not_kept_omitted=max(0, len(shown) - NOT_KEPT),
             agreed_command=f"{command} --author-agreed {pinned} --reason 作者同意不保留", **details)
-    return {path: len(gone) for path, gone in lost.items()}
+    return shown
+
+
+def _keep_given_up(folder, view, number, reason, given_up):
+    """The complete list for the author, together with the lists of earlier starting points."""
+    earlier = next((folder / item["given_up_file"] for item in reversed(view.rebases) if item.get("given_up_file")), None)
+    lines = [f"第 {number} 個起點　AI 回報你同意不保留，填的理由　{reason}", ""]
+    for row in given_up:
+        lines += [row["path"], f"　{row['what']}　{row['where']}".rstrip("　"), f"　{row['line']}", ""]
+    text = "\n".join(lines) + ("\n" + earlier.read_text(encoding="utf-8") if earlier and earlier.is_file() else "")
+    name = f"not-kept-{number}.txt"
+    atomic_write(folder / name, text.encode("utf-8"))
+    return name
 
 
 def rebase(manager, task_id, lease, *, reason, merged=None, agreed=None):
@@ -1002,19 +1033,22 @@ def rebase(manager, task_id, lease, *, reason, merged=None, agreed=None):
             lost = [path for path in left if path in old["files"]]
             _require(not lost, f"{_names(lost)} 讀不到或是連結，不能帶到新的副本。先處理好再執行一次，這次沒有改變任何東西", code=20)
             take, conflicts = copies.compare(copy, old, new)
-            dropped = _settle(manager, view, lease, old, new, blobs, copy, conflicts, merged, agreed)
+            given_up = _settle(manager, view, lease, old, new, blobs, copy, conflicts, merged, agreed)
             copies.advance(copy, take, blobs, new["modes"])
             base.mkdir()
             copies.write(base, blobs, new["modes"])
             record = dw.canonical(new)
             atomic_write(folder / _record_name(number), record)
             _require(not _project_changes(view, new), "專案剛好又有變動，這次沒有改變任何東西。請再執行一次", code=20)
+            reason = _mask(_HOME.sub("~", reason.strip()), 500)[0]
+            saved = _keep_given_up(folder, view, number, reason, given_up) if given_up else None
             if submission:
                 _retire(manager, submission)
             journal.append(manager.ledger, view.task_id, lease, "rebased", dict(
-                number=number, turn=view.turn, controller=view.controller, copy=copy.name, reason=reason.strip(),
+                number=number, turn=view.turn, controller=view.controller, copy=copy.name, reason=reason,
                 baseline_sha256=sha256(record).hexdigest(), previous=dict(copy=view.copy, sha256=before),
-                merged=sorted(row["path"] for row in conflicts), dropped=dropped))
+                merged=sorted(row["path"] for row in conflicts), given_up_count=len(given_up),
+                given_up=given_up[:GIVEN_UP], given_up_file=saved))
         except (LedgerError, OSError):
             copies.remove(copy)
             copies.remove(base)
@@ -1062,10 +1096,18 @@ def _rebase_lines(manager, view, baseline, rows):
     both = sorted({path for item in view.rebases for path in item["merged"]} & changed)
     if both:
         lines.append(f"兩邊都改過　{_names(both, 5)}，AI 已合併。上面的行數是和專案現在的內容比，請看修補檔")
-    dropped = {path: sum(item["dropped"].get(path, 0) for item in view.rebases)
-               for item in view.rebases for path in item["dropped"]}
-    if dropped:
-        lines.append(f"沒有保留　照你的回覆，{_names(sorted(dropped), 5)} 有 {sum(dropped.values())} 處你改過的內容沒有留下")
+    given = [item for item in reversed(view.rebases) if item.get("given_up_count")]
+    if given:
+        total = sum(item["given_up_count"] for item in given)
+        reasons = "、".join(f"「{_short(item['reason'], 60)}」" for item in given[:2]) + ("等" if len(given) > 2 else "")
+        lines.append(f"沒有保留或無法確認　你改過的 {total} 處內容。AI 回報你同意，填的理由是{reasons}，程式無法確認。沒同意過就不要採納")
+        rows = [row for item in given for row in item["given_up"]][:GIVEN_UP]
+        for row in rows:
+            place = row["where"].partition("，")[0]
+            lines.append(f"　{scope_files._shown(row['path'])}　{row['what']}　{row['line'] if len(row['line']) <= 60 else row['line'][:60] + '…'}"
+                         + (f"（{place}）" if place else ""))
+        more = f"另有 {total - len(rows)} 處，" if total > len(rows) else ""
+        lines.append(f"　{more}全部在 {_folder(manager, view.task_id) / given[0]['given_up_file']}")
     label, tests = _acceptance_changes(manager, view, baseline)
     if tests:
         lines.append(f"{label}　開始後有變動，驗收用的是新版本　{_names(tests, 5)}")
@@ -1183,12 +1225,13 @@ def _report_text(view, submission, rows, patch, existing, warnings):
     added, deleted = sum(r["added_lines"] for r in rows), sum(r["deleted_lines"] for r in rows)
     lines = [f"【接力報告】{view.task_id}", f"目標　{_short(start['goal'], 160)}",
              f"變更　{len(rows)} 個檔案，+{added} −{deleted}"]
-    for row in rows[:10]:
+    shown = 5 if any(item.get("given_up_count") for item in view.rebases) else 10  # Keep it on one screen.
+    for row in rows[:shown]:
         mark = {"only": "，只有換行格式改變", "likely": "，整份都變了，可能是換行格式改變"}.get(row.get("line_endings"), "")
         lines.append(f"　{'新增' if row['action'] == 'create' else '修改'} {scope_files._shown(row['path'])}"
                      f"　+{row['added_lines']} −{row['deleted_lines']}{mark}")
-    if len(rows) > 10:
-        lines.append(f"　另有 {len(rows) - 10} 個檔案，見修補檔")
+    if len(rows) > shown:
+        lines.append(f"　另有 {len(rows) - shown} 個檔案，見修補檔")
     if _raised(start):
         lines.append("變更上限　" + _raised(start))
     tests = "、".join(t["test_id"] for t in submission["tests"])

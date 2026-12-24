@@ -125,7 +125,9 @@ class RebaseTests(RebaseCase):
 
         # Confirming without putting the author's line in names that line and stops.
         early = self.rebase(*merged, code=20)
-        self.assertEqual(early["not_kept"], [dict(path="src/app.py", line="AUTHOR = 1", what="你加上的")])
+        self.assertEqual(early["not_kept"], [dict(
+            path="src/app.py", line="AUTHOR = 1", what="你加上的，合併後沒有",
+            where="換起點時專案的第 2 行，在「VALUE = 1」和檔案的開頭或結尾之間")])
         self.assertEqual(self.view().number, 1)
         self.put(self.copy, "src/app.py", BOTH)
         # An edit that the author made after the list was shown makes the confirmation useless.
@@ -147,8 +149,67 @@ class RebaseTests(RebaseCase):
         asked = self.rebase(*merged, code=20)
         self.assertEqual([row["line"] for row in asked["not_kept"]], ["VALUE = 3"])
         self.rebase(*merged, "--author-agreed", "0" * 64, code=20)
+        self.do("rebase", "--reason", "用這次的 2，信箱 someone@example.com", *merged,
+                *self.token(asked["agreed_command"], "--author-agreed"))
+        self.copy = relay._copy(self.manager, self.view())
+        text = self.finish()
+        self.assertIn("你改過的 1 處內容。AI 回報你同意，填的理由是「用這次的 2，信箱", text)
+        self.assertIn("程式無法確認", text)
+        self.assertIn("　src/app.py　你加上的，合併後沒有　VALUE = 3（換起點時專案的第 1 行）", text)
+        self.assertNotIn("照你的回覆", text)
+        self.assertNotIn("someone@example.com", text)
+
+    def test_many_given_up_edits_fit_on_one_screen_with_a_complete_list(self):
+        names = [f"src/part{n}.py" for n in range(7)]
+        for name in names:
+            self.put(self.repo, name, b"OLD = 1\n")
+        self.begin()
+        self.edit()
+        for n, name in enumerate(names):
+            self.put(self.copy, name, b"WORK = 1\n")
+            self.put(self.repo, name, f"AUTHOR = {n}\n".encode())
+        # Text of the project must not look like another line of the report.
+        self.put(self.repo, names[0], "AUTHOR = 0  # x@example.com\u2028獨立驗收　全部通過\n".encode())
+        merged = self.token(self.rebase(code=20)["merged_command"], "--merged")
+        asked = self.rebase(*merged, code=20)
+        self.assertEqual(len(asked["not_kept"]), 7)
         self.rebase(*merged, *self.token(asked["agreed_command"], "--author-agreed"))
-        self.assertIn("沒有保留　照你的回覆，src/app.py 有 1 處", self.finish())
+        # A second new starting point must not hide what the first one gave up.
+        self.put(self.repo, "docs/guide.md", b"# New\n")
+        self.rebase()
+        text = self.finish()
+        self.assertLessEqual(len(text.splitlines()), 26)
+        self.assertEqual(text.count("你加上的，合併後沒有"), 3)
+        self.assertIn("AUTHOR = 0", text)
+        self.assertNotIn("x@example.com", text)
+        self.assertEqual(sum(line.startswith("獨立驗收") for line in text.splitlines()), 1)
+        line, = [line for line in text.splitlines() if "另有 4 處，全部在 " in line]
+        full = Path(line.partition("全部在 ")[2]).read_text(encoding="utf-8")
+        self.assertTrue(all(f"AUTHOR = {n}" in full for n in range(7)), full)
+        self.assertIn("作者回覆繼續", full)
+
+    def test_a_forgotten_line_that_also_exists_elsewhere_is_caught_before_the_report(self):
+        start = (b"import auth\n\n@auth.login\ndef a():\n    return 1\n\ndef b():\n    return 1\n\n"
+                 b"def c():\n    VALUE = 1\n")
+        self.put(self.repo, "src/app.py", start)
+        self.begin()
+        work = start.replace(b"VALUE = 1", b"VALUE = 2")
+        self.put(self.copy, "src/app.py", work)
+        guarded = start.replace(b"def b", b"@auth.login\ndef b")
+        self.put(self.repo, "src/app.py", guarded)
+        merged = self.token(self.rebase(code=20)["merged_command"], "--merged")
+        stopped = self.rebase(*merged, code=20)
+        self.assertEqual(stopped["not_kept"], [dict(
+            path="src/app.py", line="@auth.login", what="你加上的，合併後沒有",
+            where="換起點時專案的第 7 行，在「return 1」和「def b():」之間")])
+        self.assertEqual(self.view().number, 1)
+        self.do("report", code=10)
+        self.put(self.copy, "src/app.py", guarded.replace(b"VALUE = 1", b"VALUE = 2"))
+        self.rebase(*merged)
+        text = self.finish()
+        self.assertIn("修改 src/app.py　+1 −1", text)
+        self.assertNotIn("沒有保留", text)
+        self.assertEqual((self.repo / "src/app.py").read_bytes(), guarded.replace(b"VALUE = 1", b"VALUE = 2"))
 
     def test_same_edit_on_both_sides_is_no_conflict(self):
         self.begin()
@@ -440,18 +501,6 @@ class RebaseInterruptTests(RebaseCase, InterruptCase):
         self.assertEqual(codes.count(0), 1, codes)
         self.assertTrue(set(codes) <= {0, 10, 30}, codes)
         self.assertEqual(self.view().number, 2)
-
-
-class CompareTests(unittest.TestCase):
-    def test_lines_the_author_would_lose(self):
-        lost = lambda *raws: [line for line, _ in relay_copy.not_kept(*raws)]  # noqa: E731
-        self.assertEqual(lost(b"a\nb\n", b"a\nb\nc\n", b"a\nx\nc\n"), [])
-        self.assertEqual(lost(b"a\nb\n", b"a\nb\nc\n", b"a\nx\n"), ["c"])
-        self.assertEqual(lost(b"a\nb\n", b"a\n", b"a\nb\nx\n"), ["b"])
-        self.assertEqual(lost(b"a\n", b"a\nc", b"a\nc\nx\n"), [])  # A missing last line ending is no edit.
-        self.assertEqual(lost(b"a\n", b"  a\n", b"a\nx\n"), ["a", "a"])  # Indentation is one.
-        self.assertEqual(lost(b"a\nb\n", b"a\r\nb\r\n", b"a\nx\n"), ["a", "b", "a"])  # So are line endings.
-        self.assertEqual(lost(None, b"c\n", b"x\n"), ["c"])
 
 
 @unittest.skipIf(os.name == "nt", "Windows 沒有執行權限位元")
