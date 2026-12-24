@@ -37,6 +37,7 @@ REASONS = {
     "failed": "團隊已有失敗或狀態不明的 Run，請查閱執行與驗收紀錄，不可重試",
     "integration_reserved": "已保留整合 Run，請查看該次整合結果",
     "busy": "另有 Run 執行中，請等候結束",
+    "awaiting_collection": "Worker 已結束，等待收件，請先依下一步收件",
     "pending": "仍有輪次尚未驗收，請先完成驗收",
     "exhausted": "輪數已用完，請確認能否整合或重新提案",
     "dependency_pending": "上游有未驗收的交付，請先完成上游驗收",
@@ -581,7 +582,7 @@ def _project(db, parent, now, *, verifying=None, completed_integration=False):
     failed, integration = [], None
     blocked = False
     inactive_runs = inactive_team_reservations(db, now)
-    reserved = set()
+    reserved, ended = set(), {}
     rows = db.execute("""
         SELECT r.*, d.delivery_id, d.receipt_sha256, c.content_json, c.content_sha256, g.approval_evidence
         FROM grants g JOIN cards c USING(card_id) JOIN runs r USING(grant_id)
@@ -601,6 +602,8 @@ def _project(db, parent, now, *, verifying=None, completed_integration=False):
             continue
         if row["state"] in ("RESERVED", "PREPARED"):
             reserved.add(joint.get("participant", "integration"))
+        if row["state"] == "COLLECTING":
+            ended[row["run_id"]] = joint.get("participant")
         failure = _failed(db, row)
         if failure:
             failed.append(row["run_id"])
@@ -639,6 +642,11 @@ def _project(db, parent, now, *, verifying=None, completed_integration=False):
     if blocked and stop == "expired":
         stop = "failed"
     block = stop or ("integration_reserved" if integration else None)
+    def waiting(role=None):
+        # An exited Worker still holds its slot until it is collected. Only the wording differs.
+        return "awaiting_collection" if role in ended.values() or (
+            ended and not execution_busy(db, ignore={*inactive_runs, *ended})) else "busy"
+
     # With two Workers and no controller edges, every ancestor is a direct dependency.
     for spec in team["workers"]:
         role, deps = spec["participant"], spec["depends"]
@@ -654,7 +662,7 @@ def _project(db, parent, now, *, verifying=None, completed_integration=False):
                 state.update(stale=False, confirmation=confirmation)
         reason = block
         if not reason and not verifying and execution_busy(db, parent=parent, role=role, ignore=inactive_runs):
-            reason = "busy"
+            reason = waiting(role)
         if not reason:
             if state["pending"]:
                 reason = "pending"
@@ -674,7 +682,7 @@ def _project(db, parent, now, *, verifying=None, completed_integration=False):
     stale = [p for p in WORKERS if workers[p]["stale"]]
     reason = block
     if not reason and not verifying and execution_busy(db, ignore=inactive_runs):
-        reason = "busy"
+        reason = waiting()
     if not reason:
         if any(s["pending"] for s in workers.values()):
             reason = "pending"

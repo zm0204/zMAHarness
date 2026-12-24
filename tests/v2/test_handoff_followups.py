@@ -8,10 +8,10 @@ import subprocess
 import sys
 from unittest.mock import patch
 
-from mah import cli, collaboration, joint_handoff, team_handoff
+from mah import cli, collaboration, joint_handoff, team_handoff, team_plan
 from mah.config import load_config
-from mah.db import connect_read_only
-from mah.ledger import GrantLedger, dump
+from mah.db import connect_read_only, transaction
+from mah.ledger import GrantLedger, dump, timestamp
 from mah.run_manager import RunManager
 import test_claude_write
 import test_joint_claude
@@ -235,3 +235,42 @@ class FencedTests(HandoffCase):
         result = self.call("integrate", code=10)
         self.assertEqual(result["next_step"], "mah team takeover --task-id sample --controller-id second")
         self.assertEqual(self.call("takeover")["controller"], "second")
+
+
+class ProgressTests(HandoffCase):
+    def ended(self, worker, path):
+        """The Worker has exited and nobody has collected it yet."""
+        with (patch("mah.team_service._collect", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt)):
+            self.dispatch(1, worker, {path: "done"})
+
+    def test_ended_worker_waits_for_collection_instead_of_looking_busy(self):
+        self.start()
+        self.ended(TWO, "two.txt")
+        self.follow(self.transfer())
+        state = self.call("status")
+        self.assertEqual(state["runs"][-1]["state"], "COLLECTING")
+        self.assertEqual(state["workers"][TWO]["reason"], "awaiting_collection")
+        self.assertIn("等待收件", state["workers"][TWO]["message"])
+        self.assertEqual(state["integration_reason"], "awaiting_collection")
+        self.assertNotIn("執行中", json.dumps(self.raw_result, ensure_ascii=False))
+        self.assertIn("accept-worker", state["next_step"])
+        self.assertTrue(state["workers"][ONE]["can_dispatch"])
+        self.assertFalse(state["workers"][TWO]["can_dispatch"])
+        self.assertIn("等待收件", self.dispatch(2, TWO, {}, code=10)["error"])
+        self.assertEqual(self.call("takeover")["workers"][TWO]["reason"], "awaiting_collection")
+
+    def test_running_peer_is_still_busy(self):
+        self.start()
+        self.ended(ONE, "one.txt")
+        self.ended(TWO, "two.txt")
+        state = self.call("status")
+        self.assertEqual({w["reason"] for w in state["workers"].values()}, {"awaiting_collection"})
+        run = state["runs"][0]["run_id"]
+        with transaction(self.ledger.database) as db:
+            db.execute("UPDATE runs SET state='RUNNING' WHERE run_id=?", (run,))
+        with closing(connect_read_only(self.ledger.database)) as db:
+            parent = team_plan._parent(db, state["grant_id"])
+            view = team_plan._project(db, parent, timestamp(self.ledger.clock()))
+        self.assertEqual(view["workers"][ONE]["reason"], "busy")
+        self.assertEqual(view["workers"][TWO]["reason"], "awaiting_collection")
+        self.assertEqual(view["integration_reason"], "busy")
