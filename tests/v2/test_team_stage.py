@@ -221,7 +221,7 @@ class TeamStageTests(unittest.TestCase):
             self.rejected()
         path.write_bytes(saved)
         self.edit_controller(b"x\n" * 1996)
-        with self.assertRaisesRegex(LedgerError, "line limit"):
+        with self.assertRaisesRegex(LedgerError, r"上限 2000 行。\S+ \+1996 −\d"):
             self.seal()
         self.assertFalse((self.storage / "task-1").exists())
 

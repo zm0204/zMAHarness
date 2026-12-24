@@ -349,6 +349,41 @@ def parser():
     return root
 
 
+# Every option that names a file for mah to read.
+_INPUT_FILES = ("task_file", "plan_file", "workers_file", "instructions_file", "edits_file", "posts_file", "body_file",
+                "self_tests_file", "summary_file", "scope_file", "requirements_file", "evidence_file", "decision_file", "file")
+
+
+def _input_error(exc, args):
+    """Say which option named the unreadable file, with the path as it was given. Other failures stay as they are."""
+    causes = []
+    while exc is not None and len(causes) < 5:
+        causes.append(exc)
+        exc = exc.__cause__
+    name = next((cause.filename for cause in causes if isinstance(cause, OSError) and cause.filename), None)
+    if not isinstance(name, (str, os.PathLike)):
+        return causes[0]
+    for option in _INPUT_FILES:
+        path = getattr(args, option, None)
+        if isinstance(path, Path) and os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(name)):
+            flag, problem = "--" + option.replace("_", "-"), next(c for c in causes if isinstance(c, OSError))
+            if path.is_dir():
+                return LedgerError(2, f"{flag} 要指定檔案，{path} 是資料夾")
+            if isinstance(problem, (FileNotFoundError, NotADirectoryError)):
+                return LedgerError(2, f"找不到 {flag} 指定的檔案 {path}")
+            if isinstance(problem, PermissionError):
+                return LedgerError(2, f"沒有權限讀取 {flag} 指定的檔案 {path}，或檔案正被其他程式使用")
+            return LedgerError(2, f"讀不到 {flag} 指定的檔案 {path}")
+    return causes[0]
+
+
+def _utf8(raw, flag, path):
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeError as exc:
+        raise LedgerError(2, f"{flag} 指定的檔案不是 UTF-8 文字 {path}") from exc
+
+
 def unique_object(pairs):
     value = {}
     for key, item in pairs:
@@ -705,7 +740,7 @@ def dispatch_run(manager, config, args):
     adapter = create_adapter(args.adapter, manager, config)
     requirements = None
     if args.requirements_file is not None:
-        requirements = json.loads(args.requirements_file.read_text(encoding="utf-8-sig"),
+        requirements = json.loads(_utf8(args.requirements_file.read_bytes(), "--requirements-file", args.requirements_file),
                                   object_pairs_hook=unique_object)
     task = args.task_file.read_bytes()
     # Historical smoke commands still require a bundle; ordinary bundles need no switch.
@@ -791,7 +826,7 @@ JOINT_RUN_ACTIONS = {"dispatch", "accept-worker", "integrate", "accept", "apply"
 def _json_file(path, kind):
     try:
         return json.loads(Path(path).read_bytes().decode("utf-8"))
-    except (OSError, UnicodeError, ValueError) as exc:
+    except (UnicodeError, ValueError) as exc:
         raise LedgerError(2, f"無法讀取{kind} JSON：{path}") from exc
 
 
@@ -896,7 +931,8 @@ def team_command(manager, config, args):
         if args.edits_file and not isinstance(edits, dict):
             raise LedgerError(2, "--edits-file 應為授權檔名到完整新文字的 JSON 物件，未改檔請用 {}")
         return service.dispatch(manager, **common, worker=args.worker, number=args.round,
-                                instructions=(args.instructions_file.read_bytes().decode("utf-8-sig")
+                                instructions=(_utf8(args.instructions_file.read_bytes(), "--instructions-file",
+                                                    args.instructions_file)
                                               if args.instructions_file else args.instructions), config=config,
                                 posts=args.posts_file.read_bytes() if args.posts_file else None,
                                 edits=edits)
@@ -1439,6 +1475,7 @@ def main(argv=None):
             output(grant_view(ledger.get_grant(args.grant_id), args.config, database=ledger.database))
         return 0
     except LedgerError as exc:
+        exc = _input_error(exc, args)
         if args.group == "team":
             _team_error(args, exc, manager)
             return exc.code
@@ -1453,6 +1490,7 @@ def main(argv=None):
         print(f"錯誤：{message}", file=sys.stderr)
         return exc.code
     except (OSError, ValueError, KeyError, TypeError, OverflowError, sqlite3.Error) as exc:
+        exc = _input_error(exc, args)
         if args.group == "team":
             _team_error(args, exc, manager)
             return 2

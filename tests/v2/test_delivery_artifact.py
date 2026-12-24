@@ -437,7 +437,15 @@ class DeliveryArtifactTests(unittest.TestCase):
                 changes = da.verify_delivery(self.collect())['changes']
                 self.assertEqual(sum(c['added_lines'] + c['deleted_lines'] for c in changes), 2)
             else:
-                self.rejected('delivery line limit')
+                self.rejected('現在 1 個檔案共 2 行（新增加刪除），上限 1 行。a.txt \\+1 −1。請減少變更')
+
+    def test_line_limit_names_files_and_a_mere_change_of_line_endings(self):
+        lines = b''.join(b'line %d\n' % n for n in range(1001))
+        (self.repo / 'context.txt').write_bytes(lines)
+        self.prepare(writes=[{'path': p, 'action': 'modify'} for p in ('a.txt', 'context.txt')])
+        self.execute({'a.txt': b'after\n', 'context.txt': lines.replace(b'\n', b'\r\n')})
+        self.rejected('現在 2 個檔案共 2004 行（新增加刪除），上限 2000 行。'
+                      'context.txt \\+1001 −1001（只有換行格式改變）；a.txt \\+1 −1。先把換行格式改回原本的樣子')
 
     def test_d6_after_file_bytes_equal_and_one_over(self):
         for ceiling in (6, 5):

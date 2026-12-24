@@ -203,8 +203,9 @@ class CandidateReviewTests(unittest.TestCase):
         # Controller adds 1,998 and deletes one. Worker adds and deletes one.
         for root in (self.controller.workspace, self.staged):
             self.toy.put("context.txt", b"line\n" * 1998, root)
-        with self.assertRaisesRegex(LedgerError, "delivery line limit or incomplete diff"):
+        with self.assertRaisesRegex(LedgerError, r"超過行數上限，現在 \d+ 個檔案共 200\d 行.*上限 2000 行。context\.txt \+1998 −1；") as caught:
             self.seal()
+        self.assertNotIn("換行格式", str(caught.exception))
         self.assertFalse((self.archives / "task-1").exists())
 
     def test_every_archived_file_is_bound_and_extra_entries_rejected(self):

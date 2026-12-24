@@ -388,10 +388,6 @@ def taken(repo, path):
     return True
 
 
-def _eol(raw):
-    return raw.replace(b"\r\n", b"\n")
-
-
 def measure(base_root, base, base_modes, scan_result, *, limits=None):
     """Lines per changed file, counted by the same private Git comparison that seals the delivery."""
     changed = scan_result.changed
@@ -416,12 +412,9 @@ def measure(base_root, base, base_modes, scan_result, *, limits=None):
         row = dict(path=path, action="modify" if path in base else "create",
                    added_lines=changes[path]["added_lines"], deleted_lines=changes[path]["deleted_lines"])
         if path in base:
-            original, raw = dw._read(base_root, path), scan_result.blobs[path]
-            if original != raw and _eol(original) == _eol(raw):
-                row["line_endings"] = "only"
-            elif row["added_lines"] and row["deleted_lines"] >= base[path]["lines"] > 1 and (
-                    base[path]["lines"] >= 10 or (b"\r\n" in original) != (b"\r\n" in raw)):
-                row["line_endings"] = "likely"
+            mark = artifact.line_endings(dw._read(base_root, path), scan_result.blobs[path], row["deleted_lines"])
+            if mark == "only" or mark and row["added_lines"]:
+                row["line_endings"] = mark
         rows.append(row)
     return rows, patch
 

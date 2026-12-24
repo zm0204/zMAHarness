@@ -116,6 +116,30 @@ def _fail(reason):
     dw._fail("Delivery: " + reason)
 
 
+class LineLimit(dw.LedgerError):
+    """Too many changed lines. The message names the files, since the total alone does not say what to do."""
+
+
+def line_endings(original, raw, deleted):
+    """"only" when nothing but the line endings changed, "likely" when every old line was replaced, else None."""
+    if original != raw and original.replace(b"\r\n", b"\n") == raw.replace(b"\r\n", b"\n"):
+        return "only"
+    lines = dw._entry(original)["lines"]
+    if deleted >= lines > 1 and (lines >= 10 or (b"\r\n" in original) != (b"\r\n" in raw)):
+        return "likely"
+    return None
+
+
+def describe_lines(rows, shown=20):
+    """The largest changes first, with what looks like a mere change of line endings, and what to do about that."""
+    marks = dict(only="（只有換行格式改變）", likely="（整份都變了，可能是換行格式改變）")
+    ordered = sorted(rows, key=lambda row: -(row.get("added_lines", 0) + row.get("deleted_lines", 0)))
+    text = "；".join(f"{row['path'] if row['path'].isprintable() else ascii(row['path'])} +{row.get('added_lines', '?')} "
+                    f"−{row.get('deleted_lines', '?')}{marks.get(row.get('line_endings'), '')}" for row in ordered[:shown])
+    return text + (f"；另有 {len(rows) - shown} 個檔案" if len(rows) > shown else ""), (
+        "。先把換行格式改回原本的樣子（CRLF 或 LF）" if any(row.get("line_endings") for row in rows) else "")
+
+
 def _hash(raw):
     return sha256(raw).hexdigest()
 
@@ -362,9 +386,27 @@ def _diff(store, base_tree, candidate_tree, changes, limits):
         seen.add(path)
         changes[path].update(added_lines=int(added), deleted_lines=int(deleted))
         lines += int(added) + int(deleted)
-    if seen != changes.keys() or not patch or lines > limits.max_changed_lines:
+    if seen != changes.keys() or not patch:
         _fail("delivery line limit or incomplete diff")
+    if lines > limits.max_changed_lines:
+        raise _line_limit(store, base_tree, candidate_tree, changes, lines, limits.max_changed_lines)
     return patch
+
+
+def _line_limit(store, base_tree, candidate_tree, changes, lines, limit):
+    def blob(tree, path):
+        try:
+            return store.run("cat-file", "blob", f"{tree}:{path}")
+        except dw.LedgerError:
+            return None  # Created or deleted.
+    rows = []
+    for path, change in changes.items():
+        before, after = blob(base_tree, path), blob(candidate_tree, path)
+        rows.append(dict(path=path, added_lines=change["added_lines"], deleted_lines=change["deleted_lines"], line_endings=(
+            line_endings(before, after, change["deleted_lines"]) if before is not None and after is not None else None)))
+    text, advice = describe_lines(rows)
+    return LineLimit(20, f"變更超過行數上限，現在 {len(rows)} 個檔案共 {lines} 行（新增加刪除），上限 {limit} 行。{text}"
+                         f"{advice or '。請減少變更'}")
 
 
 def _materialize(store, tree, root):

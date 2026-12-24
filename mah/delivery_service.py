@@ -446,6 +446,8 @@ class DeliveryService:
                 reason = '交付收集失敗，診斷證據已保留'
                 if isinstance(exc, LedgerError) and str(exc).startswith('Delivery: ' + artifact.PATCH_TOO_LARGE):
                     reason = artifact.PATCH_TOO_LARGE + '，' + reason
+                elif isinstance(exc, artifact.LineLimit):
+                    reason = f'{exc}。{reason}'
                 raise LedgerError(30, reason) from exc
             owner_path.unlink(missing_ok=True)
             if sealed is None:

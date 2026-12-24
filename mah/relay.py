@@ -476,19 +476,13 @@ def _size_problem(view, rows, result):
     if (len(rows) <= start["max_files"] and lines <= start["max_lines"] and not large
             and total <= fixed.max_after_total_bytes):
         return None
-    ordered = sorted(rows, key=lambda row: -(row.get("added_lines", 0) + row.get("deleted_lines", 0)))
+    files, endings = artifact.describe_lines(rows, SHOWN)
     text = (f"變更超過上限，現在 {len(rows)} 個檔案、{lines} 行，這次的上限是 {start['max_files']} 個檔案、"
             f"{start['max_lines']} 行。")
-    text += "".join(f"{scope_files._shown(row['path'])} +{row.get('added_lines', '?')} −{row.get('deleted_lines', '?')}"
-                    + ("（只有換行格式改變）" if row.get("line_endings") == "only" else
-                       "（整份都變了，可能是換行格式改變）" if row.get("line_endings") == "likely" else "") + "；"
-                    for row in ordered[:SHOWN]).rstrip("；")
-    text += f"；另有 {len(rows) - SHOWN} 個檔案" if len(rows) > SHOWN else ""
+    text += files
     if total > fixed.max_after_total_bytes:
         text += f"。改動後的檔案合計 {total} 位元組，固定上限 {fixed.max_after_total_bytes}"
-    if any(row.get("line_endings") for row in rows):
-        text += "。先把換行格式改回原本的樣子（CRLF 或 LF）"
-    return text + "。請減少變更，或請作者另開新的接力並調高 --max-files、--max-lines"
+    return text + endings + "。請減少變更，或請作者另開新的接力並調高 --max-files、--max-lines"
 
 
 def _submission(manager, view):
