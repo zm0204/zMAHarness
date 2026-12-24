@@ -3,6 +3,7 @@ import ast
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -10,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 import test_joint_review
+import test_scope_and_suggest
 from mah import cli, joint_messages, joint_service as joint, safe_apply
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -223,6 +225,81 @@ class MessageTests(unittest.TestCase):
         self.assertEqual(missing, set())
         for text in ("Something new failed", "Backup binding mismatch"):
             self.assertRegex(joint_messages.explain(text), "核對沒有通過.*" + text)
+
+
+class FolderTests(unittest.TestCase):
+    """What the command line adds around mah.scope_files and mah.team_suggest."""
+
+    def setUp(self):
+        self.c = c = test_scope_and_suggest.ScopeTests()
+        self.addCleanup(c.doCleanups)
+        c.setUp()
+
+    def refuse_then_retry(self, prepare):
+        for path, code in (("lib/note.txt", 20), ("lib/data.bin", 2)):
+            with self.subTest(path=path):
+                error = prepare("--shared-file", path, code=code)["error"]
+                self.assertIn(path, error)
+                for secret in ("example-only-value", "xff", "codec"):
+                    self.assertNotIn(secret, error)
+        # A refusal reserves nothing: the same task ID works with a file that can be shared.
+        self.assertEqual(prepare("--shared-file", "lib/a.txt")["left_out"], [])
+
+    def test_team_refusal_never_shows_the_content(self):
+        self.refuse_then_retry(self.c.team)
+
+    def test_joint_refusal_never_shows_the_content(self):
+        self.refuse_then_retry(self.c.joint)
+
+    def test_a_writable_file_is_named_too(self):
+        error = self.c.team(controller="lib/note.txt", code=20)["error"]
+        self.assertIn("lib/note.txt", error)
+        self.assertIn("密碼", error)
+
+    def test_unsafe_paths_are_named_and_other_errors_keep_their_wording(self):
+        self.assertIn("lib/a#b.txt", self.c.team("--shared-file", "lib/a#b.txt", code=20)["error"])
+        self.assertNotIn("不能列入", self.c.team("--shared-file", "lib/absent.txt", code=20)["error"])
+
+    def test_hidden_folder_wins_when_folders_overlap(self):
+        for order in (("--shared-dir", "lib", "--acceptance-only-dir", "lib/deep"),
+                      ("--acceptance-only-dir", "lib/deep", "--shared-dir", "lib")):
+            with self.subTest(order=order):
+                card = self.c.team(*order)["card_text"].splitlines()
+                shared = next(line for line in card if line.startswith("【兩位 Worker 共同唯讀】"))
+                hidden = next(line for line in card if "看不到" in line and "lib/deep/b.txt" in line)
+                self.assertIn("lib/a.txt", shared)
+                self.assertNotIn("lib/deep/b.txt", shared)
+                self.assertNotIn("lib/a.txt", hidden)
+
+    def test_folders_freeze_the_same_card_as_listed_files(self):
+        first = self.c.team("--shared-dir", "lib")
+        # A file that Git does not track yet never joins, and listing the files is the same proposal.
+        (self.c.repo / "lib/later.txt").write_bytes(b"later\n")
+        for extra in (("--shared-dir", "lib", "--shared-dir", "lib/deep"),
+                      ("--shared-file", "lib/a.txt", "--shared-file", "lib/deep/b.txt")):
+            self.assertEqual(self.c.team(*extra)["card_sha256"], first["card_sha256"])
+
+    def test_a_card_can_be_prepared_without_a_home_directory(self):
+        # Independent acceptance only passes these two variables on.
+        kept = {name: os.environ[name] for name in ("SystemRoot", "PATH") if name in os.environ}
+        with patch.dict(os.environ, kept, clear=True):
+            self.assertEqual({row["path"] for row in self.c.team("--shared-dir", "lib")["left_out"]},
+                             {"lib/skipped.log", "lib/note.txt", "lib/.env", "lib/data.bin"})
+
+    def test_joint_folder_errors_name_the_folder(self):
+        for folder in ("nowhere", "main.txt"):
+            with self.subTest(folder=folder):
+                self.assertIn(folder, self.c.joint("--shared-dir", folder, code=2)["error"])
+
+    def test_suggest_leaves_no_ledger_and_checks_its_arguments(self):
+        numbers = ("--parts", 3, "--solo-minutes", 40, "--parallel-minutes", 15)
+        result = self.c.cli("team", "suggest", "--controller", "claude", *numbers)
+        self.assertEqual((result["action"], result["gain_minutes"]), ("propose", 15))
+        self.assertIn("team prepare --help", result["next_step"])
+        self.assertFalse((self.c.root / "state").exists())
+        self.assertIn("error", self.c.cli("team", "suggest", "--controller", "claude", code=2))
+        self.assertIn("error", self.c.cli("team", "suggest", "--controller", "claude", *numbers,
+                                          "--verify-minutes", -1, code=2))
 
 
 if __name__ == "__main__":

@@ -3,7 +3,9 @@
 Advice only: it reads the model catalog, the local settings and quota evidence that is already stored. It never
 starts a program, uses the network, writes a file, issues a card or approves anything.
 """
-from .adapters.registry import WRITE_PROFILES
+import os
+
+from .adapters.registry import PROPOSAL_PROFILE, WRITE_PROFILES
 from .catalog import effective_efforts, load_catalog, local_catalog_path
 from .config import adapter_enabled
 from .ledger import EFFORT_LEVELS, LedgerError, utc_now
@@ -11,6 +13,7 @@ from .quota import worker_snapshots
 from .team_route import Work, _family, _key, _resolve
 
 MAX_WORKERS = 2
+ON_WINDOWS = os.name == "nt"  # Proposal Workers start a native Windows program.
 _DEFAULT_EFFORT = "medium"
 _USABLE = ("ok", "tight", "unknown")
 _QUOTA_NOTICES = {"tight": "額度吃緊", "unknown": "沒有可用的額度紀錄，不代表還有額度，派工前請先確認"}
@@ -66,6 +69,9 @@ def _candidates(config, catalog, entries, *, token, effort, controller, now):
             continue
         if not adapter_enabled(config, route.adapter):
             reasons.append(f"{route.adapter} 沒有在本機設定啟用")
+            continue
+        if WRITE_PROFILES[route.adapter] == PROPOSAL_PROFILE and not ON_WINDOWS:
+            reasons.append(f"{route.adapter} 只能在 Windows 使用")
             continue
         if model.status == "refused" or route.id_template is None:
             reasons.append(f"{who}不開放派工")

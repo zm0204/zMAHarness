@@ -24,9 +24,10 @@ class SuggestCase(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
         self.configure()
-        blocker = patch("subprocess.Popen", side_effect=AssertionError("suggest must not start a program"))
-        blocker.start()
-        self.addCleanup(blocker.stop)
+        for change in (patch("subprocess.Popen", side_effect=AssertionError("suggest must not start a program")),
+                       patch("mah.team_suggest.ON_WINDOWS", True)):
+            change.start()
+            self.addCleanup(change.stop)
 
     def configure(self, enabled=("claude-print", "codex-exec"), extra=""):
         path = self.root / "harness.toml"

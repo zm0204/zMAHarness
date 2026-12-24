@@ -477,14 +477,27 @@ def _trees(repo):
             "git_object_format": object_format}, head_files, index, (Path(local.strip()), configured)
 
 
+def _user_config():
+    """Where Git looks for the user's own ignore rules, or None when it has no home directory either."""
+    if os.environ.get("XDG_CONFIG_HOME"):
+        return Path(os.environ["XDG_CONFIG_HOME"])
+    try:
+        return Path.home() / ".config"
+    except RuntimeError:  # Acceptance tests run without user variables.
+        return Path(os.environ["HOME"]) / ".config" if os.environ.get("HOME") else None
+
+
 def _ignore_fingerprint(repo, selected, rules):
     # Rules only, not a scan of ignored/unselected contents or the Git directory.
     paths = {repo / ".gitignore"}
     for name in selected:
         paths.update(repo / parent / ".gitignore" for parent in Path(name).parents if str(parent) != ".")
     local, configured = rules
-    global_ignore = Path(configured) if configured else Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "git/ignore"
-    paths.update((local, global_ignore if global_ignore.is_absolute() else repo / global_ignore))
+    user = None if configured else _user_config()
+    global_ignore = Path(configured) if configured else user and user / "git/ignore"
+    paths.add(local)
+    if global_ignore:
+        paths.add(global_ignore if global_ignore.is_absolute() else repo / global_ignore)
     result = {}
     for path in sorted(paths):
         # A missing ancestor is a missing rule; existing ancestors must be safe.

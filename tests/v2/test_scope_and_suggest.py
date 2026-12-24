@@ -46,8 +46,11 @@ class Case(unittest.TestCase):
 
 
 class SuggestTests(Case):
+    windows = True
+
     def suggest(self, *extra, controller="claude", parts=3, solo=40, parallel=15, code=0):
-        with patch("subprocess.Popen", side_effect=AssertionError("suggest must not start a program")):
+        with (patch("subprocess.Popen", side_effect=AssertionError("suggest must not start a program")),
+              patch("mah.team_suggest.ON_WINDOWS", self.windows)):
             return self.cli("team", "suggest", "--controller", controller, "--parts", parts, "--solo-minutes", solo,
                             "--parallel-minutes", parallel, "--overhead-minutes", 5, "--verify-minutes", 5,
                             *extra, code=code)
@@ -71,6 +74,14 @@ class SuggestTests(Case):
                     self.assertTrue(worker["model"] and worker["effort"] and worker["display"] and worker["pool"])
                     self.assertEqual(worker["quota"], "unknown")
                     self.assertTrue(worker["notices"])
+
+    def test_windows_only_worker_is_not_suggested_elsewhere(self):
+        self.windows = False
+        self.assertEqual({w["adapter"] for w in self.suggest()["workers"]}, {"claude-print"})
+        self.configure(["codex-exec"])
+        result = self.suggest()
+        self.assertEqual((result["action"], result["workers"]), ("controller", []))
+        self.assertTrue(any("Windows" in reason for reason in result["reasons"]), result)
 
     def test_only_enabled_writers_and_no_more_than_the_parts_need(self):
         self.assertEqual(len(self.suggest(parts=2)["workers"]), 1)
