@@ -608,13 +608,18 @@ class ClaudeWriteTests(unittest.TestCase):
         self.assertEqual(self.cli("collect", self.run_id)[0], 20)
         self.assertEqual(self.cli("delivery", "export", self.run_id, "--output", self.root / "out.patch")[0], 20)
         self.assertFalse((self.root / "out.patch").exists())
-        for days, action in ((30, "keep"), (0, "delete")):
-            code, stdout, stderr = self.cli("cleanup", "--older-than-days", days)
+        code, stdout, stderr = self.cli("cleanup", "--older-than-days", 30)
+        self.assertEqual(code, 0, stderr)
+        entry, = json.loads(stdout)["runs"]
+        self.assertEqual((entry["action"], entry["reason"]), ("keep", "not_expired"), entry)
+        code0, _, stderr0 = self.cli("cleanup", "--older-than-days", 0)
+        self.assertEqual(code0, 2)
+        self.assertIn("retain_run_dirs_days", stderr0)
+        with patch("mah.cleanup.utc_now", return_value=datetime.now(UTC) + timedelta(days=2)):
+            code, stdout, stderr = self.cli("cleanup", "--older-than-days", 1)
             self.assertEqual(code, 0, stderr)
             entry, = json.loads(stdout)["runs"]
-            self.assertEqual(entry["action"], action, entry)
-            if days:
-                self.assertEqual(entry["reason"], "not_expired")
+            self.assertEqual(entry["action"], "delete", entry)
 
     def legacy_timeout(self):
         self.prepare(scenario="timeout", timeout=1)
@@ -904,7 +909,8 @@ Worker 只能讀寫這些檔案，不能執行指令或連網；測試由主控�
                     cache(percent, **changes)
                     code, _, error = self.cli(*create, t4_enabled=True)
                     self.assertEqual(code, 2)
-                    self.assertIn("重新執行 mah delegate prepare", error)
+                    self.assertIn("python -B -m mah", error)
+                    self.assertIn("delegate prepare", error)
                     self.assertIsNone(self.ledger.get_card(card["card_id"]))
             later = now + timedelta(hours=2)
             cache(100, fetched=later, reset=later + timedelta(hours=1))
@@ -1009,7 +1015,8 @@ Worker 只能讀寫這些檔案，不能執行指令或連網；測試由主控�
                 self.cache_t4_worker_quota(now, state)
                 code, _, error = self.cli("card", "create", "--file", card, t4_enabled=True)
                 self.assertEqual(code, 2)
-                self.assertIn("重新執行 mah delegate prepare", error)
+                self.assertIn("python -B -m mah", error)
+                self.assertIn("delegate prepare", error)
                 self.assertIn(f"Worker（Claude）{reason}", error)
                 self.assertIsNone(self.ledger.get_card(card_id))
         self.cache_t4_worker_quota(now, "unknown")

@@ -100,7 +100,8 @@ class JointDecisionPolicyTests(unittest.TestCase):
                             verification_receipt_sha256=verification if action == "accept" else None)
                 path = joint._decision_file(self.f.storage, "review", data)
                 _, error = self.refused(action, c.run_id, "--decision-file", path, mode="manual_cli")
-                self.assertIn("mah joint", error)
+                self.assertIn("python -B -m mah", error)
+                self.assertIn("joint status", error)
         with self.assertRaisesRegex(LedgerError, "mah joint"):
             c.service._append(view["delivery_id"], "decision", dict(
                 decision="reject", reason="offline", approved_via="manual_cli", decision_ref="final:direct",
@@ -154,7 +155,8 @@ class JointDecisionPolicyTests(unittest.TestCase):
                         verification_receipt_sha256="d" * 64)
         path = joint._decision_file(self.f.storage, "review", decision)
         _, error = self.refused("accept", c.run_id, "--decision-file", path)
-        self.assertIn("mah joint", error)
+        self.assertIn("python -B -m mah", error)
+        self.assertIn("joint status", error)
         c.decide("reject", mode="manual_cli", terminal="confirm")
         decision = c.history()[-2]["payload"]
         self.assertNotIn("report_sha256", decision)

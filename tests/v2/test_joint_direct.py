@@ -22,8 +22,8 @@ class DirectCommandTests(unittest.TestCase):
         with redirect_stderr(err), redirect_stdout(io.StringIO()):
             code = cli.main(["--config", str(self.case.config), *map(str, args)])
         self.assertEqual(code, 10, err.getvalue())
-        self.assertIn("mah joint", err.getvalue())
-        self.assertIn("mah joint status", err.getvalue())
+        self.assertIn("python -B -m mah", err.getvalue())
+        self.assertIn("joint status", err.getvalue())
 
     def test_expired_first_acceptance_cannot_use_generic_verification(self):
         case = self.case

@@ -289,7 +289,7 @@ def normalize_joint(result, args=None, database=None):
             result.setdefault("next", "done")
             result["next_step"] = f"mah joint status{flags}"
             result.setdefault("message", "寫回完成。請作者檢查工作目錄，尚未自動提交")
-        elif phase in ("planned", "writing", "rolling_back"):
+        elif phase in ("preparing", "applying", "recovery_required"):
             result.setdefault("next", "recover_apply")
             result["next_step"] = f"mah joint recover{flags}"
             result.setdefault("message", "寫回尚未完成，請執行復原")

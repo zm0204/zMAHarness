@@ -61,8 +61,9 @@ class RoundDeliveryTests(unittest.TestCase):
             self.assertEqual(team.service.collect(run)["state"], "DELIVERED")
             history = team.service.history(run)
             message = self.resolve(run, 20)
-            self.assertIn("mah team reject", message)
-            self.assertIn("mah grant close " + team.grant, message)
+            self.assertIn("python -B -m mah", message)
+            self.assertIn("team reject", message)
+            self.assertIn("grant close " + team.grant, message)
             with self.assertRaisesRegex(LedgerError, "mah team reject"):
                 team.service._append(run, "discarded", dict(reason="cleanup", observation_sha256=digest("cleanup")))
             self.assertEqual(team.ledger.get_run(run)["state"], "DELIVERED")
