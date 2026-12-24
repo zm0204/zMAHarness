@@ -10,7 +10,7 @@ import sys
 
 from .context_bundle import _read_worktree_bytes
 from .external_import import ImportReview, ReviewError
-from .external_paths import config_location, load_config, local_path
+from .external_paths import PathRefused, config_location, load_config, local_path
 from .external_source import ImportGap, Scope, Source, _MAX_INPUT_BYTES, _select_sources
 from .external_store import review_command, save_proposal
 from .ledger import LedgerError, digest, utc_now
@@ -68,9 +68,10 @@ def _check_options(argv):
         seen.add(key)
 
 
-def _unsafe_export():
+def _unsafe_export(reason=""):
+    # Never echo the path. Only one file can have been given.
     return ImportGap("unsafe_path", ("single_local_json_file",), 0,
-                     "請把指定對話另存到一般資料夾，再指定單一的本機 JSON 檔案。")
+                     reason + "請把指定對話另存到一般資料夾，再指定單一的本機 JSON 檔案。")
 
 
 def _read_export(value):
@@ -83,8 +84,9 @@ def _read_export(value):
         if exc.code == 16:
             return ImportGap("input_too_large", ("smaller_slice",), 0)
         return _unsafe_export()
-    except ReviewError:
-        return _unsafe_export()
+    except PathRefused as exc:
+        # A reason that quotes a directory or file name stays out of the reply.
+        return _unsafe_export("" if "「" in exc.reason else f"--file 不能使用，{exc.reason}。")
     except PermissionError:
         return ImportGap("permission_denied", ("authorized_excerpt",), 0)
     except OSError:

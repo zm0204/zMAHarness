@@ -1,4 +1,4 @@
-"""Local-only path checks for import. Never resolve an unvalidated name."""
+"""Local-only path checks for import. Never follow an unvalidated name. Say which path failed and why."""
 import os
 from pathlib import Path
 import re
@@ -21,7 +21,13 @@ _PRIVATE = {
 _CREDENTIAL = re.compile(r"oauth|auth(?!or)|authori[sz]ation|token|secret|credential|password|passwd|cookie|"
                          r"session|login|sign[._ -]?in|(?:api|private|access|signing|client)[._ -]?key|"
                          r"keychain|keystore|^key\.json$|service[._ -]?account|(?:^|[._ -])id_(?:rsa|dsa|ecdsa|ed25519)\b")
-_UNSAFE = "拒絕非本機、私人、連結、非一般檔案或非明確指定的路徑"
+_LABELS = {"config": "設定檔路徑", "state": "設定檔 paths.state_dir 指定的路徑", "export": "匯入檔案路徑"}
+
+
+class PathRefused(ReviewError):
+    def __init__(self, value, kind, reason):
+        super().__init__(f"拒絕{_LABELS[kind]}「{value}」，{reason}")
+        self.reason = reason
 
 
 def _private_export(parts):
@@ -39,32 +45,41 @@ def _private_export(parts):
 
 
 def _checked_name(value, kind):
+    def require(condition, reason):
+        if not condition:
+            raise PathRefused(value, kind, reason)
+
     spelling = str(value).replace("\\", "/")
     path = Path(value)
-    if (not spelling or spelling.startswith("//") or any(c in spelling for c in "*?[]{}~")
-            or (kind == "export" and spelling.endswith(("/", "/.")))
-            or ".." in spelling.split("/") or (path.anchor and not path.is_absolute())
-            or (os.name != "nt" and "\\" in str(value))):
-        raise ReviewError(_UNSAFE)
-    path = path.absolute()
+    require(spelling, "路徑是空的")
+    require(not spelling.startswith("//"), "這是網路位置，請改用本機磁碟")
+    require(not any(c in spelling for c in "*?[]{}~"), "不接受萬用字元、括號或 ~，請寫出完整名稱")
+    require(kind != "export" or not spelling.endswith(("/", "/.")), "請指定檔案，不是資料夾")
+    # Other commands resolve the configuration path first. Do so without touching the disk.
+    require(kind == "config" or ".." not in spelling.split("/"), "不接受含 .. 的路徑，請寫完整路徑")
+    require(not path.anchor or path.is_absolute(), "磁碟代號後缺少完整路徑")
+    require(os.name == "nt" or "\\" not in str(value), "不接受反斜線")
+    path = Path(os.path.normpath(path.absolute())) if kind == "config" else path.absolute()
     if os.name == "nt":
         import ctypes
 
-        if (not re.fullmatch("[a-zA-Z]:", path.drive)
-                or ctypes.windll.kernel32.GetDriveTypeW(path.anchor) not in (2, 3, 6)):
-            raise ReviewError(_UNSAFE)
+        require(re.fullmatch("[a-zA-Z]:", path.drive)
+                and ctypes.windll.kernel32.GetDriveTypeW(path.anchor) in (2, 3, 6), "這是網路位置或無法辨識的磁碟，請改用本機磁碟")
     relative = "/".join(path.parts[1:])
     try:
         _relative_path(relative)
     except LedgerError:
-        raise ReviewError(_UNSAFE) from None
+        require(False, "含保留名稱、.git 或不安全的字元")
     parts = relative.casefold().split("/")
-    if (any(part in _PRIVATE or part.startswith((".claude", ".codex", ".gemini", ".ssh", ".env"))
-            or _CREDENTIAL.search(part) for part in parts)
-            or _snapshot_excluded("/".join(parts[:-1]) if kind == "config" else relative)
-            or (kind == "config" and path.suffix.casefold() != ".toml")
-            or (kind == "export" and (path.suffix.casefold() != ".json" or _private_export(parts)))):
-        raise ReviewError(_UNSAFE)
+    private = next((name for name, part in zip(path.parts[1:], parts)
+                    if part in _PRIVATE or part.startswith((".claude", ".codex", ".gemini", ".ssh", ".env"))
+                    or _CREDENTIAL.search(part)), None)
+    require(private is None, f"含私人資料夾或憑證名稱「{private}」，請改放一般資料夾")
+    require(not _snapshot_excluded("/".join(parts[:-1]) if kind == "config" else relative),
+            "位於私人或工具設定資料夾，請改放一般資料夾")
+    require(kind != "config" or path.suffix.casefold() == ".toml", "設定檔的副檔名須為 .toml")
+    require(kind != "export" or path.suffix.casefold() == ".json", "副檔名須為 .json")
+    require(kind != "export" or not _private_export(parts), "位於應用程式的私人資料夾，請另存到一般資料夾")
     return path
 
 
@@ -84,8 +99,10 @@ def _check_parents(path, kind):
             if kind == "export":
                 raise
             break
-        if _is_link(info) or not stat.S_ISDIR(info.st_mode):
-            raise ReviewError(_UNSAFE)
+        if _is_link(info):
+            raise PathRefused(path, kind, f"「{parent}」是連結，請改用實際位置")
+        if not stat.S_ISDIR(info.st_mode):
+            raise PathRefused(path, kind, f"「{parent}」不是資料夾")
         if kind == "state":
             try:
                 (parent / ".git").lstat()
@@ -95,19 +112,40 @@ def _check_parents(path, kind):
     return path
 
 
+def _refuse_crossed_links(value):
+    """A link that '..' leaves again could select a different file. Inspect the shortest path first."""
+    current, crossed = [], set()
+    for part in Path(value).absolute().parts:
+        if part != "..":
+            current.append(part)
+        elif len(current) > 1:
+            crossed.add(Path(*current))
+            current.pop()
+    for path in sorted(crossed, key=lambda p: len(p.parts)):
+        for directory in (*reversed(path.parents), path):
+            try:
+                info = directory.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                break
+            if _is_link(info):
+                raise PathRefused(value, "config", f"「{directory}」是連結，請改用實際位置")
+
+
 def config_location(explicit):
     """Validate the configuration location before touching even the export."""
     if explicit is not None:
         return _checked_name(explicit, "config"), False
     override = os.environ.get(HOME_VARIABLE)
     if override is not None and (not Path(override).is_absolute() or override != override.strip()):
-        raise ReviewError(_UNSAFE)
+        raise PathRefused(override, "config", f"{HOME_VARIABLE} 須為本機絕對路徑")
     home, source = zmaharness_home()
     return _checked_name(home / CONFIG_NAME, "config"), source != HOME_VARIABLE
 
 
 def _config_path(explicit):
     path, fallback = config_location(explicit)
+    if explicit is not None:
+        _refuse_crossed_links(explicit)
     current = _check_parents(path, "config")
     if fallback:
         try:
@@ -130,10 +168,10 @@ def load_config(explicit):
         settings = tomllib.loads(raw.decode("utf-8"))
     except FileNotFoundError:
         if explicit is not None:
-            raise ReviewError("找不到指定的 TOML 設定檔") from None
+            raise ReviewError(f"找不到指定的 TOML 設定檔「{path}」") from None
         settings = {}
     except (UnicodeError, ValueError, LedgerError):
-        raise ReviewError("無法安全讀取本機 TOML 設定檔") from None
+        raise ReviewError(f"無法安全讀取設定檔「{path}」，請確認它是一般的 UTF-8 TOML 檔案，不是連結") from None
     paths, approval = settings.get("paths", {}), settings.get("approval", {})
     if (not isinstance(paths, dict) or not isinstance(approval, dict)
             or paths.keys() - DEFAULTS["paths"].keys() or approval.keys() - DEFAULTS["approval"].keys()):
@@ -145,7 +183,7 @@ def load_config(explicit):
         raise ReviewError("匯入設定格式錯誤")
     state = Path(value)
     if state.anchor and not state.is_absolute():
-        raise ReviewError(_UNSAFE)
+        raise PathRefused(value, "state", "磁碟代號後缺少完整路徑")
     state = local_path(path.parent / state, kind="state")
     if (any(part.casefold().startswith(("onedrive", "dropbox", "google drive", "googledrive", "icloud"))
             for part in state.parts)
