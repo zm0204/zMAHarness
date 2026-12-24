@@ -8,6 +8,7 @@ from dataclasses import asdict
 from hashlib import sha256
 import json
 import os
+from pathlib import Path
 import sqlite3
 from time import monotonic, sleep
 
@@ -176,6 +177,12 @@ def _present(head, controller, lease):
 def _result(head):
     return dict(task_id=head.task_id, controller=head.controller_id,
                 epoch=head.handoff_epoch, lease=_lease(head))
+
+
+def handed_to(controller_id, command):
+    """The one line that the next controller can paste, wherever its conversation starts."""
+    return dict(next_step=command, message=f"已交接給 {controller_id}。請把 next_step 整行交給下一位主控，在 "
+                f"{Path(__file__).resolve().parents[1]} 執行。這個對話請停止編輯和操作。")
 
 
 def transfer(manager, storage, task_id, *, controller, to, operation_id, lease=None, confirmation=None):
@@ -422,8 +429,9 @@ def _command(manager, storage, args, invoke):
             task_archive.block(archived)
     confirmation = getattr(args, "confirm_controller_sha256", None)
     if action == "handoff":
-        return transfer(manager, storage, tid, controller=args.controller, to=args.to,
+        sent = transfer(manager, storage, tid, controller=args.controller, to=args.to,
                         operation_id=args.operation_id, lease=args.lease, confirmation=confirmation)
+        return sent | handed_to(args.to, f"mah joint takeover --task-id {tid} --controller {args.to}")
     if action == "takeover":
         return takeover(manager, storage, tid, controller=args.controller, lease=args.lease,
                         intent=args.intent, display=True)

@@ -6,11 +6,13 @@ that lock, and it may publish execution evidence, not advance the team.
 """
 from contextlib import ExitStack, closing, contextmanager
 from copy import copy
+import json
+import sqlite3
 from time import monotonic, sleep
 from types import SimpleNamespace
 
 from . import delivery_ledger, handoff_packet as packet, joint_checkpoint, joint_handoff as journal
-from . import joint_service, safe_apply, team_delivery, team_dev_tests, team_plan, team_service as service
+from . import joint_service, safe_apply, task_archive, team_delivery, team_dev_tests, team_plan, team_service as service
 from .controller_handoff import ControllerLease, check_team_progress, project_handoffs
 from .db import connect_read_only, transaction
 from .delivery_service import DeliveryService
@@ -474,7 +476,7 @@ def _observe(manager, db, parent, *, transferring):
 
 def _result(head):
     flags = service._flags(head.task_id, head.controller_id, head)
-    return journal._result(head) | dict(next_step="mah team takeover" + flags)
+    return journal._result(head) | journal.handed_to(head.controller_id, "mah team takeover" + flags)
 
 
 def transfer(manager, task_id, controller_id, *, to, operation_id, lease=None, confirmation=None):
@@ -500,6 +502,38 @@ def transfer(manager, task_id, controller_id, *, to, operation_id, lease=None, c
         packet.require(candidate.handoff_epoch == head.handoff_epoch + 1, "Superseded operation")
         journal._append(db, task_id, saved, candidate, raw, anchor)
         return _result(candidate)
+
+
+def list_tasks(manager):
+    """Read-only discovery for a controller that knows the project but not the task name."""
+    now, tasks = timestamp(manager.ledger.clock()), []
+    with service._snapshot(manager.database) as db:
+        for card in db.execute("SELECT * FROM cards ORDER BY created_at, rowid").fetchall():
+            team = (json.loads(card["content_json"]).get("delivery_scope") or {}).get("joint_task") or {}
+            if team.get("version") == 2 and team.get("kind") == "team":
+                tasks.append(_listed(manager, db, card, now))
+    return dict(tasks=tasks, next_step="核對專案、任務代號和主控後，執行該列的 next_step" if tasks
+                else "這份帳本沒有團隊任務，請核對設定檔")
+
+
+def _listed(manager, db, card, now):
+    task_id = card["task_key"]
+    row = dict(task_id=task_id, project=card["repo_root"], controller=None, epoch=None, stage="reconcile",
+               expires_at=None, next_step="請核對帳本與交接紀錄，勿重新出卡或派工")
+    try:
+        with _checked():
+            head = _history(db, task_id)[0]
+        origin = db.execute("SELECT controller_id FROM team_controllers WHERE task_id=?", (task_id,)).fetchone()
+        row.update(controller=head.controller_id if head else origin[0], epoch=head.handoff_epoch if head else 0)
+        parent = service._find(manager, task_id, row["controller"], read=True, db=db)
+        archived = task_archive.lookup(db, task_id)
+        current = archived or service._status(manager, db, parent, row["controller"], now)
+        action = "takeover" if head and not archived else "status"
+        row.update(stage=current.get("stage") or "awaiting_approval", expires_at=current.get("expires_at"),
+                   next_step=f"mah team {action} --task-id {task_id} --controller-id {row['controller']}")
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+        pass  # One damaged task must not hide the others.
+    return row
 
 
 def takeover(manager, task_id, controller_id, *, lease=None):

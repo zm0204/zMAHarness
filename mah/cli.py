@@ -45,6 +45,8 @@ def _team_commands(groups):
         cmd.add_argument("--lease", help="交接後推進任務時，提供 team takeover 的當前租約")
         return cmd
 
+    listing = "唯讀列出本機帳本的團隊任務，含任務代號、專案、目前主控、階段和期限"
+    team.add_parser("list", help=listing, description=listing)
     prepare = action("prepare", "建立團隊卡，分列共同唯讀、各自修改與另可唯讀的檔案，不核准也不派工")
     prepare.add_argument("--import-ref", action="append", help="作者核准的參考資料，不是指令。review_id:context_sha256，最多三份")
     prepare.add_argument("--repo", type=Path, required=True, help="目標 Git 專案根目錄")
@@ -83,7 +85,7 @@ def _team_commands(groups):
     decide.add_argument("--decision-ref", required=True, help="作者對這則歧義的決定代號")
     decide.add_argument("--body-file", type=Path, required=True, help="必填 kind=user_decision、summary、parent，approval_ref 可省略")
     integrate = action("integrate", "封存三方候選、預跑驗收計畫並離線整合")
-    handoff = action("handoff", "將原團隊卡和進度交給下一位主控")
+    handoff = action("handoff", "將原團隊卡和進度交給下一位主控，並給一行可照貼的接手指令")
     handoff.add_argument("--to", required=True)
     handoff.add_argument("--operation-id", required=True)
     action("takeover", "核對交接紀錄，取得當前租約和下一步")
@@ -746,6 +748,9 @@ def _confirm_decision(task_id, repo, body):
 def team_command(manager, config, args):
     from . import team_service as service
 
+    if args.action == "list":
+        from .team_handoff import list_tasks
+        return list_tasks(manager)
     common = dict(task_id=args.task_id, controller_id=args.controller_id, lease=args.lease)
     if args.action in ("handoff", "takeover"):
         from . import team_handoff
@@ -809,12 +814,17 @@ def _command_hint(text, config_path):
     return re.sub(r"mah (?=(?:team|joint|grant|audit|card|isolation|dispatch)\b)", lambda _: prefix, text)
 
 
+def _shared_config(config, args):
+    """The next controller can start in any directory, so name the resolved file."""
+    return config.path if args.action == "handoff" and config.path.is_file() else args.config
+
+
 def _team_output(result, config_path):
     """Add local labels and format commands without altering the signed payloads."""
     from .time_display import display_time
 
     if isinstance(result, dict):
-        for row in (result, result.get("integration") or {}):
+        for row in (result, result.get("integration") or {}, *result.get("tasks", [])):
             for key in ("expires_at", "grant_expires_at", "acceptance_expires_at", "verified_at"):
                 if isinstance(row.get(key), str):
                     row[key + "_local"] = display_time(row[key])
@@ -826,7 +836,7 @@ def _team_output(result, config_path):
 
         format_hints(result, ("next_step", "message", "show_card", "next_instruction", "error"))
         format_hints(result.get("decision_steps", {}), ("apply", "reject"))
-        for item in [*result.get("closeout", []), *result.get("pending_containers", [])]:
+        for item in [*result.get("closeout", []), *result.get("pending_containers", []), *result.get("tasks", [])]:
             format_hints(item, ("next_step",))
         for worker in result.get("workers", {}).values():
             format_hints(worker, ("message",))
@@ -992,7 +1002,7 @@ def main(argv=None):
                 check_t5_cooldown(config, now=utc_now())
         if args.group == "team" and args.action in ("handoff", "takeover") and not config.database.is_file():
             raise LedgerError(2, "找不到帳本，請先核對本機設定和原團隊卡")
-        if args.group == "team" and args.action not in ("status", "takeover"):
+        if args.group == "team" and args.action not in ("list", "status", "takeover"):
             from .team_handoff import check_before_inputs
 
             check_before_inputs(config.database, args.task_id, args.controller_id, args.lease,
@@ -1019,7 +1029,7 @@ def main(argv=None):
             else:
                 print(format_audit(report))
             return 0
-        if args.group in ("joint", "team") and args.action == "status":
+        if args.group in ("joint", "team") and (args.action == "status" or (args.group, args.action) == ("team", "list")):
             from .cleanup import read_only_manager
 
             reader = read_only_manager(config)
@@ -1037,10 +1047,10 @@ def main(argv=None):
             result = team_command(manager, config, args)
             if args.action == "integrate" and result.get("adapter") == "fake":
                 result["adapter"] = "mah 本機整合"
-            _team_output(result, args.config)
+            _team_output(result, _shared_config(config, args))
             return 30 if "error" in result else 0
         if args.group == "joint":
-            _team_output(joint_command(manager, config, args), args.config)
+            _team_output(joint_command(manager, config, args), _shared_config(config, args))
             return 0
         run = ledger.get_run(args.run_id) if getattr(args, 'run_id', None) else None
         needs_run = args.group in {'collect', 'verify', 'accept', 'reject', 'reject-result', 'resolve'}
