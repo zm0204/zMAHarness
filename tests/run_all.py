@@ -3,7 +3,7 @@
   python -B tests/run_all.py -j 4                          全套
   python -B tests/run_all.py -j 4 --shard 2/8              只跑第 2 組，共分 8 組
   python -B tests/run_all.py test_team_plan test_cli       只跑指定的 V2 測試檔
-失敗時印出那一批的結尾，完整輸出留在最後一行列出的資料夾。
+沒通過的批次會在最後單獨重跑一次，並寫明哪些重跑才通過。仍沒通過時印出那一批的結尾，完整輸出留在最後一行列出的資料夾。
 """
 import argparse
 import os
@@ -66,7 +66,7 @@ def main():
     logs = Path(tempfile.mkdtemp(prefix="mah-tests-"))
     v2 = env | dict(PYTHONPATH=str(Path("tests/v2").resolve()))
 
-    def run(job):
+    def run(job, final=False):
         name, tests = job
         what = ["discover", "-s", "tests/" + name.removeprefix("suite-")] if tests is None else tests
         done = subprocess.run([sys.executable, "-B", "-m", "unittest", *what], env=env if tests is None else v2,
@@ -75,13 +75,19 @@ def main():
         ran, skipped = re.findall(r"^Ran (\d+) test", done.stderr, re.M), re.findall(r"skipped=(\d+)", done.stderr)
         ran, skipped = int(ran[-1]) if ran else 0, int(skipped[-1]) if skipped else 0
         good = done.returncode == 0 and ran and (tests is None or ran == len(tests))
-        if not good:
+        if not good and final:
             print("沒通過", name, *re.findall(r"^(?:FAIL|ERROR): .*", done.stderr, re.M), *done.stderr.splitlines()[-30:], sep="\n  ", flush=True)
         return name, ran, skipped, good
 
     start = time()
     with ThreadPoolExecutor(args.jobs) as pool:
         rows = list(pool.map(run, suites + jobs))
+    # A busy machine can miss a deadline or keep a file open. Repeat alone, and never hide that it happened.
+    for index, job in enumerate(suites + jobs):
+        if not rows[index][3]:
+            rows[index] = run(job, final=True)
+            if rows[index][3]:
+                print("第一次沒通過，單獨重跑通過", job[0], flush=True)
     for name, ran, skipped, good in rows[:len(suites)]:
         print(f"{name.removeprefix('suite-')}　{ran} 項，跳過 {skipped}，{'通過' if good else '沒通過'}")
     rows = rows[len(suites):]

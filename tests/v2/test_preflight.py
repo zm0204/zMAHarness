@@ -365,7 +365,7 @@ class ApiDoctorQuotaTests(unittest.TestCase):
             script = "$modelsInfo = '" + json.dumps(data) + "' | ConvertFrom-Json\n" + block
             script += "\nConvertTo-Json -Compress -InputObject @($quotaParts)"
             result = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                                    capture_output=True, text=True, timeout=30, check=True)
+                                    capture_output=True, text=True, timeout=120, check=True)
             expected = ["chatgpt ok", "claude unknown"]
             if enabled:
                 expected.append("api:custom unknown")

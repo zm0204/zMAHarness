@@ -24,6 +24,11 @@ class TeamHandoffRunningTests(TeamCase):
     def transfer(self, code=0):
         return self.call("handoff", "--to", "second", "--operation-id", "move-1", code=code)
 
+    @staticmethod
+    def without_clock(status):
+        """The elapsed seconds of a running Worker keep changing. Everything else must not."""
+        return status | dict(runs=[{k: v for k, v in run.items() if k != "progress"} for run in status["runs"]])
+
     def test_running_transfer_observes_then_collects_once(self):
         self.publish(BRIEF, "brief")
         self.round(1, "worker-1", {"one.txt": "sorted"},
@@ -39,7 +44,7 @@ class TeamHandoffRunningTests(TeamCase):
                 sent = self.transfer()
                 self.common = ["--task-id", "sample", "--controller-id", "second", "--lease", sent["lease"]]
                 self.assertEqual(self.call("takeover")["next"], "observe")
-                before = self.call("status")
+                before = self.without_clock(self.call("status"))
                 run = before["runs"][-1]
                 self.assertEqual(run["state"], "RUNNING")
                 self.dispatch(1, "worker-2", {}, code=10)
@@ -48,7 +53,7 @@ class TeamHandoffRunningTests(TeamCase):
                 self.call("post", "--request-id", "spec", "--body-file", self.json_file(BRIEF), code=10)
                 decision = dict(kind="user_decision", parent="sample:3", summary="Stable")
                 self.call("decide", "--decision-ref", "tie", "--body-file", self.json_file(decision), code=10)
-                self.assertEqual(self.call("status"), before)
+                self.assertEqual(self.without_clock(self.call("status")), before)
                 resume.touch()
             sleep(delay)
 

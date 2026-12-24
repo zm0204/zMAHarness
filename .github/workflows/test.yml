@@ -22,7 +22,11 @@ jobs:
         with:
           python-version: '3.13'
       - name: Offline tests
-        run: python -B tests/run_all.py -j 4 --shard ${{ matrix.shard }}/8
+        env:
+          # The default folder is a short name on another drive. Several tests compare full paths.
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: python -B tests/run_all.py -j 3 --shard ${{ matrix.shard }}/8
 
   windows-symlink:
     name: Windows symlink regression
