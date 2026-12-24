@@ -21,7 +21,9 @@ _PRIVATE = {
 _CREDENTIAL = re.compile(r"oauth|auth(?!or)|authori[sz]ation|token|secret|credential|password|passwd|cookie|"
                          r"session|login|sign[._ -]?in|(?:api|private|access|signing|client)[._ -]?key|"
                          r"keychain|keystore|^key\.json$|service[._ -]?account|(?:^|[._ -])id_(?:rsa|dsa|ecdsa|ed25519)\b")
-_LABELS = {"config": "設定檔路徑", "state": "設定檔 paths.state_dir 指定的路徑", "export": "匯入檔案路徑"}
+_LABELS = {"config": "設定檔路徑", "state": "設定檔 paths.state_dir 指定的路徑", "export": "匯入檔案路徑",
+           "text": "匯入文字檔路徑"}
+_FILES = {"export": ".json", "text": ".txt"}  # Single input files, never settings or state.
 
 
 class PathRefused(ReviewError):
@@ -54,7 +56,7 @@ def _checked_name(value, kind):
     require(spelling, "路徑是空的")
     require(not spelling.startswith("//"), "這是網路位置，請改用本機磁碟")
     require(not any(c in spelling for c in "*?[]{}~"), "不接受萬用字元、括號或 ~，請寫出完整名稱")
-    require(kind != "export" or not spelling.endswith(("/", "/.")), "請指定檔案，不是資料夾")
+    require(kind not in _FILES or not spelling.endswith(("/", "/.")), "請指定檔案，不是資料夾")
     # Other commands resolve the configuration path first. Do so without touching the disk.
     require(kind == "config" or ".." not in spelling.split("/"), "不接受含 .. 的路徑，請寫完整路徑")
     require(not path.anchor or path.is_absolute(), "磁碟代號後缺少完整路徑")
@@ -78,8 +80,8 @@ def _checked_name(value, kind):
     require(not _snapshot_excluded("/".join(parts[:-1]) if kind == "config" else relative),
             "位於私人或工具設定資料夾，請改放一般資料夾")
     require(kind != "config" or path.suffix.casefold() == ".toml", "設定檔的副檔名須為 .toml")
-    require(kind != "export" or path.suffix.casefold() == ".json", "副檔名須為 .json")
-    require(kind != "export" or not _private_export(parts), "位於應用程式的私人資料夾，請另存到一般資料夾")
+    require(kind not in _FILES or path.suffix.casefold() == _FILES[kind], f"副檔名須為 {_FILES.get(kind)}")
+    require(kind not in _FILES or not _private_export(parts), "位於應用程式的私人資料夾，請另存到一般資料夾")
     return path
 
 
@@ -96,7 +98,7 @@ def _check_parents(path, kind):
         try:
             info = parent.lstat()
         except FileNotFoundError:
-            if kind == "export":
+            if kind in _FILES:
                 raise
             break
         if _is_link(info):
