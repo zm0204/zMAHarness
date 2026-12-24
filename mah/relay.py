@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -1087,9 +1088,11 @@ def rebase(manager, task_id, lease, *, reason, merged=None, agreed=None):
                     copy=view.copy, sha256=before, left=len(left)),
                 merged=sorted(row["path"] for row in conflicts), given_up_count=len(given_up),
                 given_up=given_up[:GIVEN_UP], given_up_file=saved))
-        except (LedgerError, OSError):
+        except (LedgerError, OSError, ValueError, subprocess.SubprocessError):
             copies.remove(copy)
             copies.remove(base)
+            for name in (_record_name(number), f"not-kept-{number}.txt"):
+                (folder / name).unlink(missing_ok=True)
             raise
         view = journal.load(manager.database, task_id)
         try:  # As with a takeover, a later problem must not hide the new place to work in.
@@ -1538,6 +1541,13 @@ def _plan_file(path):
 
 def command(manager, args, *, mode="codex_prompt", confirm=None):
     """Return (result, exit code)."""
+    try:
+        return _command(manager, args, mode, confirm)
+    except subprocess.TimeoutExpired as exc:
+        raise RelayError("Git 太久沒有回應，已停下。確認沒有其他程式卡住這個專案後，再執行一次同一個指令", code=30) from exc
+
+
+def _command(manager, args, mode, confirm):
     name = args.action
     if name == "list":
         return listing(manager, everything=args.everything), 0

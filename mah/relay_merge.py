@@ -84,8 +84,11 @@ class _Git:
             GIT_ATTR_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", GIT_CEILING_DIRECTORIES=str(root.parent))
 
     def run(self, *args):
-        done = subprocess.run([dw.TRUSTED_GIT, "--no-pager", *args], cwd=self.root, env=self.env,
-                              stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        try:
+            done = subprocess.run([dw.TRUSTED_GIT, "--no-pager", *args], cwd=self.root, env=self.env,
+                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        except subprocess.TimeoutExpired as exc:
+            raise LedgerError(30, "Git 比對超過 60 秒沒有完成，已停下，這次沒有改變任何東西。請再執行一次") from exc
         return done.returncode, done.stdout
 
 

@@ -437,6 +437,33 @@ class RebaseInterruptTests(RebaseCase, InterruptCase):
         self.assertEqual(sorted(p.name for p in self.copy.parent.iterdir()), ["base-2", "turn-1", "turn-2"])
         self.assertIn("新的起點", self.finish())
 
+    def test_git_that_does_not_answer_stops_clearly_and_leaves_nothing(self):
+        from subprocess import TimeoutExpired
+
+        self.begin()
+        self.edit()
+        self.put(self.repo, "src/app.py", b"VALUE = 1\nAUTHOR = 1\n")
+        self.put(self.copy, "src/app.py", b"VALUE = 2\nAUTHOR = 1\n")
+        stopped = self.do("rebase", *GO, code=20)
+        words = stopped["merged_command"].split()
+        merged = (*GO, "--merged", words[words.index("--merged") + 1])
+        folder = self.state / "relay" / "pair-demo"
+        before = self.snapshot(), self.snapshot(folder), sorted(folder.rglob("*")), len(self.view().rebases)
+        late = TimeoutExpired("git", 60)
+        for target, extra in (("mah.relay_merge.subprocess.run", GO), ("mah.relay._project_changes", merged),
+                              ("mah.relay_copy.dw._trees", merged), ("mah.relay.dw._source", merged)):
+            with self.subTest(target=target):
+                with patch(target, side_effect=late):
+                    refused = self.do("rebase", *extra, code=30)
+                self.assertIn("Git", refused["error"])
+                self.assertIn("再執行一次", refused["error"])
+                for word in ("TimeoutExpired", "timed out", "Command"):
+                    self.assertNotIn(word, refused["error"])
+                self.assertEqual((self.snapshot(), self.snapshot(folder), sorted(folder.rglob("*")),
+                                  len(self.view().rebases)), before)
+        self.copy = Path(self.do("rebase", *merged)["workspace"])
+        self.assertIn("兩邊都改過", self.finish())
+
     def test_a_kill_right_after_the_switch_leaves_a_complete_new_start(self):
         self.begin()
         self.edit()
