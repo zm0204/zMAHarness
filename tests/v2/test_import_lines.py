@@ -1,6 +1,7 @@
 """Every imported line is selectable, quarantined or skipped for a stated reason."""
 from hashlib import sha256
 import json
+from pathlib import Path
 import unittest
 
 from mah.external_import import Budget, ImportProposal, ImportReview, Scope, Source
@@ -177,7 +178,15 @@ class UnselectedTests(ImportContextCase):
         self.assertNotIn("沒勾的內容", json.dumps(card, ensure_ascii=False))
         self.approve(card)
         self.publish(dict(kind="requirement", summary="Check", detail="Check", approval_ref="approved"), "spec")
+        self.controller = Path(card["controller_workspace"])
         self.round(1, "worker-1", {"one.txt": "one"})
+        self.round(1, "worker-2", {"two.txt": "two"})
+        (self.controller / "main.txt").write_bytes(b"main\n")
+        self.call("integrate")
+        self.call("accept")
+        report = self.call("report")
+        self.assertIn("historical_decision × 2", report["text"])
+        self.assertNotIn("沒勾的內容", report["text"])
         self.assertIn("日期格式用 2026-12-24", self.inputs[0])
         self.assertNotIn("沒勾的內容", "".join(self.inputs))
         self.assert_private("沒勾的內容")
