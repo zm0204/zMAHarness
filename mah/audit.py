@@ -290,9 +290,13 @@ def audit_run(database, run_id):
     if writeback and integrity["source"] in ("changed", "unchanged"):
         integrity["source"] = "applied" if _matches_writeback(directory.parent, writeback) else "changed"
     from .import_context import display
+    cleaned = bool(delivery and (grant or {}).get("local_record")) and not directory.exists()
+    if cleaned:
+        integrity = dict.fromkeys(integrity)
     report = dict(run=run, card=dict(card) if card else None, grant=dict(grant) if grant else None, delivery=delivery,
                   timeline=_timeline(card, grant, run_events, events), integrity=integrity,
-                  capture_counts=_capture_counts(directory))
+                  capture_counts=_capture_counts(directory),
+                  **(dict(cleanup="cleaned", message="工作副本和封存已依保留期限清理，帳本紀錄和報告仍保留") if cleaned else {}))
     if writeback and integrity["source"] == "changed":
         report["source_note"] = "專案另有變動或無法核對本次寫回成果。"
     from .proposal import audit_copy

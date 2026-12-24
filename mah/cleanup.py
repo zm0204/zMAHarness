@@ -5,7 +5,8 @@ directories under the state directory and Disposable Worktrees at worktree_root/
 is verified. Ledger rows are kept as the audit record, so `mah status <run_id>` still answers afterwards.
 
 Team and joint development are assessed as whole tasks by task_cleanup. Their report and pending
-inventory are committed before unlinking. Ordinary Run cleanup requires all of the following checks:
+inventory are committed before unlinking. Relay tasks are assessed as whole tasks by relay_cleanup.
+Ordinary Run cleanup requires all of the following checks:
 - run_not_finished: the Run is not in a terminal state;
 - acceptance_pending: a SUCCEEDED Run whose result was never accepted or rejected (never cleaned);
 - not_expired: finished_at is not older than the threshold;
@@ -52,6 +53,8 @@ REASON_LABELS = {
     "run_not_finished": "派工尚未結束，仍在執行或等待收尾",
     "acceptance_pending": "派工已完成，但尚未驗收或記錄決定",
     "writeback_pending": "專案寫回尚未完成，或正在等待復原",
+    "relay_open": "接力還在進行，目前和先前的副本都保留",
+    "relay_unwritten": "副本裡有沒寫回專案的內容，請先看 unwritten，確定不要了才執行 discard_command",
     "writeback_settled": "作者決定用專案當時的樣子結束寫回，寫回前的備份只有這一份，不會自動刪除",
     "delivery_pending": "交付檢查尚未完成，或正等待驗收與決定",
     "not_expired": "尚未超過保留天數",
@@ -279,16 +282,17 @@ def _writer_lock_busy(database):
 
 
 class Cleanup:
-    def __init__(self, manager, config, *, older_than_days=None, apply=False):
+    def __init__(self, manager, config, *, older_than_days=None, apply=False, discard_relay=()):
         retain = _check_options(config, older_than_days, apply)
         # Without a Ledger (state never created) only orphan worktrees can be listed.
         self.manager = manager
         self.apply = apply
         self.days = retain if older_than_days is None else older_than_days
-        self.disabled = retain == 0
+        self.retain, self.disabled = retain, retain == 0
         self.now = manager.ledger.clock() if manager is not None else utc_now()
         self.cutoff = timestamp(self.now - timedelta(days=self.days))
         self.worktree_root = config.values["paths"]["worktree_root"].resolve()
+        self.discard_relay = frozenset(discard_relay)
         self.repos = {}
         self.removing = {}  # repo key -> worktrees this cleanup deletes (or would delete when listing)
         self.awaiting = (set(), set())  # bound workspace paths; repos of unscoped open cards or live Grants
@@ -478,12 +482,13 @@ class Cleanup:
         return entries
 
     def run(self):
-        from . import isolated_staging, task_cleanup
-        runs, tasks, protected, staging = [], [], set(), []
+        from . import isolated_staging, relay_cleanup, task_cleanup
+        runs, tasks, protected, staging, relays = [], [], set(), [], []
         if self.manager is not None:
             with closing(connect_read_only(self.manager.database)) as db:
                 runs = db.execute("SELECT * FROM runs ORDER BY created_at, run_id").fetchall()
                 tasks, protected = task_cleanup.discover(db, runs, self.manager.database.parent)
+                protected |= relay_cleanup.runs_of(db).keys()  # A relay Run goes with its task or not at all.
                 self.load_awaiting(db)
                 from . import delegate_workspace as dw
                 from .delivery_ledger import _events, project
@@ -541,13 +546,19 @@ class Cleanup:
                             if unexpired:
                                 self.writeback_pending.add(run['run_id'])
             staging = isolated_staging.sweep(self.manager.root / ".isolated-staging", apply=self.apply)
+            relays = relay_cleanup.process(self.manager, cutoff=self.cutoff, apply=self.apply, confirmed=self.discard_relay)
+            relays = [*relays, *relay_cleanup.leftovers(self.manager.database.parent / "relay", apply=self.apply,
+                                                        cutoff=self.now - timedelta(days=self.days))]
+            for entry in relays:
+                if "discard_command" in entry and self.days != self.retain:
+                    entry["discard_command"] += f" --older-than-days {self.days}"
         grouped = list(task_cleanup.process(self.manager, tasks, now=self.now, days=self.days, apply=self.apply))
         entries = [entry for run in runs if run["run_id"] not in protected
                    and (entry := self.run_entry(run)) is not None]
         orphans = self.orphan_entries({run["run_id"] for run in runs})
         report = {
             "apply": self.apply, "disabled": self.disabled, "older_than_days": self.days, "cutoff": self.cutoff,
-            "tasks": grouped, "isolated_staging": staging,
+            "tasks": grouped, "relays": relays, "isolated_staging": staging,
             "runs": entries, "orphan_worktrees": orphans, "prune": self.prune_entries(),
         }
         action = "deleted" if self.apply else "delete"
@@ -563,9 +574,13 @@ class Cleanup:
             "runs": sum(entry["action"] == action and entry.get("run_directory") is not None for entry in entries),
             "worktrees": sum(worktree_removed(entry) for entry in entries)
             + sum(entry["action"] == action for entry in orphans),
-            "bytes": sum(entry.get("bytes", 0) for entry in entries + grouped + staging if entry["action"] == action),
-            "kept": sum(entry["action"] == "keep" for entry in entries + orphans + grouped + staging),
+            "bytes": sum(entry.get("bytes", 0) for entry in entries + grouped + relays + staging if entry["action"] == action),
+            "kept": sum(entry["action"] == "keep" for entry in entries + orphans + grouped + relays + staging),
         }
+        if relays:
+            done = [entry for entry in relays if entry["action"] == action and "task_id" in entry]
+            report["summary"]["relays"] = len(done)
+            report["summary"]["runs"] += sum(len(entry["run_ids"]) for entry in done)
         if grouped:
             report["summary"]["tasks"] = sum(t["action"] == action for t in grouped)
             report["summary"]["runs"] += sum(len(t["run_ids"]) for t in grouped if t["action"] == action)
@@ -576,15 +591,15 @@ class Cleanup:
                 entries.append(dict(run_id=run["run_id"], state=run["state"], action="keep",
                                     acceptance_status=run["acceptance_status"], finished_at=run["finished_at"],
                                     reason="run_not_finished"))
-        for bucket in ("tasks", "runs", "orphan_worktrees", "isolated_staging", "prune"):
+        for bucket in ("tasks", "relays", "runs", "orphan_worktrees", "isolated_staging", "prune"):
             for item in report[bucket]:
                 if isinstance(item.get("reason"), str):
                     item["reason_text"] = reason_text(item["reason"])
         return report
 
 
-def cleanup(manager, config, *, older_than_days=None, apply=False):
-    return Cleanup(manager, config, older_than_days=older_than_days, apply=apply).run()
+def cleanup(manager, config, *, older_than_days=None, apply=False, discard_relay=()):
+    return Cleanup(manager, config, older_than_days=older_than_days, apply=apply, discard_relay=discard_relay).run()
 
 
 def read_only_manager(config):

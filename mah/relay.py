@@ -617,9 +617,15 @@ def progress(manager, view, lease=None):
     )
     if view.rebases:
         out["starting_point"] = f"第 {view.number} 個，{display_time(view.rebases[-1]['ts'])} 換到專案當時的內容"
-    if phase == "applied":
+    cleaned = phase in FINISHED and not os.path.isdir(_copy(manager, view))
+    if phase in FINISHED:
+        kept = _kept_report(manager, view)
+        out.update(dict(report_path=str(kept)) if kept else {})
+    if phase == "applied" or cleaned:
         out["changes"] = _clip(view.submitted["changes"])
         out["message"], out["next_step"] = _advice(view, lease, submission, None, None, None)
+        if cleaned:
+            out["message"] += "。工作副本已經清理，紀錄和報告還在"
         return out
     if phase == "settled":
         ended = submission["applied"][settling.PHASE]
@@ -676,6 +682,16 @@ def progress(manager, view, lease=None):
     if phase not in FINISHED:
         out["takeover_command"] = takeover_command(view)
     return out
+
+
+def _kept_report(manager, view):
+    """The report the author decided on. Cleanup moves it from the Run to the task folder."""
+    if not view.reported:
+        return None
+    name = view.reported["report_sha256"] + ".json"
+    places = (_folder(manager, view.task_id) / "reports" / name,
+              manager._directory(view.reported["run_id"]) / "relay" / name)
+    return next((path for path in places if path.is_file()), None)
 
 
 def _unsettled(manager, view, lease, submission, out):
@@ -748,6 +764,7 @@ def takeover(manager, task_id, *, from_turn, controller=None):
         # Neither name was ever recorded for a holder, so both can only be left by an interrupted takeover.
         copies.remove(staging)
         copies.remove(target)
+        before = copies.fingerprint(_copy(manager, view))
         left = copies.clone(_copy(manager, view), staging, dw._directory(view.start["repo"]),
                             view.start["files"], view.start["folders"])
         staging.rename(target)
@@ -755,7 +772,8 @@ def takeover(manager, task_id, *, from_turn, controller=None):
         try:
             journal.take(manager.ledger, view, dict(turn=turn, controller=name, copy=target.name,
                                                     lease_sha256=journal.lease_digest(lease),
-                                                    previous=view.controller))
+                                                    previous=view.controller, carried=dict(
+                                                        copy=view.copy, sha256=before, left=len(left))))
         except LedgerError:
             copies.remove(target)
             raise
@@ -1071,7 +1089,8 @@ def rebase(manager, task_id, lease, *, reason, merged=None, agreed=None):
                 _retire(manager, submission)
             journal.append(manager.ledger, view.task_id, lease, "rebased", dict(
                 number=number, turn=view.turn, controller=view.controller, copy=copy.name, reason=reason,
-                baseline_sha256=sha256(record).hexdigest(), previous=dict(copy=view.copy, sha256=before),
+                baseline_sha256=sha256(record).hexdigest(), previous=dict(
+                    copy=view.copy, sha256=before, left=len(left)),
                 merged=sorted(row["path"] for row in conflicts), given_up_count=len(given_up),
                 given_up=given_up[:GIVEN_UP], given_up_file=saved))
         except (LedgerError, OSError):

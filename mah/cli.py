@@ -323,6 +323,8 @@ def parser():
     cleanup.add_argument("--older-than-days", type=int,
                          help="至少為 1 的正整數；預設為設定檔的 privacy.retain_run_dirs_days（設定檔填 0 才代表停用清理）")
     cleanup.add_argument("--apply", action="store_true", help="實際刪除；未指定時只列出，不寫入任何東西")
+    cleanup.add_argument("--discard-relay", action="append", default=[], metavar="SHA256",
+                         help="看過 unwritten 列出的內容並確定不要了，才照 discard_command 填。可重複")
     audit = groups.add_parser("audit", help="唯讀查詢派工時間軸與證據完整性", description="核對派工證據、整合 Run 的驗收與決定、寫回後的來源與 Claude 實作模型回報，查看已遮蔽的提案筆數與副本位置")
     audit.add_argument("run_id")
     audit.add_argument("--json", action="store_true", help="輸出結構化稽核資料")
@@ -1249,8 +1251,12 @@ def main(argv=None):
                 raise LedgerError(2, "--older-than-days 只接受 1 以上的正整數；若要停用清理，請在設定檔將 privacy.retain_run_dirs_days 設為 0")
             from .cleanup import cleanup, read_only_manager
 
-            output(cleanup(read_only_manager(config), config, older_than_days=args.older_than_days,
-                           apply=args.apply))
+            report = cleanup(read_only_manager(config), config, older_than_days=args.older_than_days,
+                             apply=args.apply, discard_relay=args.discard_relay)
+            for row in report["relays"]:
+                if "discard_command" in row:
+                    row["discard_command"] = _command_hint(row["discard_command"], args.config)
+            output(report)
             return 0
         if args.group == "models":
             output(api.models(config, refresh=args.refresh, include_all=args.include_all))
