@@ -572,9 +572,14 @@ def _next(state, runs, discussion, team, flags, *, leased):
                 continue
             return step("mah team status" + flags, message=f"請先查看 {role} 的自測結果。{advice}")
     if state["can_integrate"]:
-        note = {"message": "整合前請先檢閱程式，自測不算驗收。"} if any(
-            t["status"] != "deferred" for w in state["workers"].values() for t in w.get("dev_tests", ())) else {}
-        return step("mah team integrate" + flags, **note)
+        note = "整合前請先檢閱程式，自測不算驗收。" if any(
+            t["status"] != "deferred" for w in state["workers"].values() for t in w.get("dev_tests", ())) else ""
+        # Rounds are optional, so only the card can tell whether a planned part is still missing.
+        unused = "、".join(f"{role} 還有 {worker['remaining']} 輪" for role, worker in state["workers"].items()
+                          if worker["remaining"] > 0)
+        if unused:
+            note += unused + "沒用，卡上有分段工作請先確認。"
+        return step("mah team integrate" + flags, **({"message": note} if note else {}))
     for spec in team["workers"]:
         role = spec["participant"]
         worker = state["workers"][role]

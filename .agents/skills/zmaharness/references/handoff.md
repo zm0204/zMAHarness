@@ -127,7 +127,7 @@ Worker 執行中也能交接。原主控還在等的派工指令會在 Worker �
 | Worker 執行中或任務鎖忙碌 | 團隊指令會自動等最多 30 秒。等不到就查進度，再重送同一個指令。若結束時鎖被占用，依指示對原 Run 執行 `accept-worker`，不可重派。 |
 | Worker 的 `reason` 為 `awaiting_collection` | 顯示「Worker 已結束，等待收件」。依 `next_step` 對原 Run 收件，不用再等。`busy` 才是還在執行。 |
 | `unprocessed`、`needs_review`、`open_disputes` | 收件並處理留言。須檢查時加 `--close-reason`。技術異議由主控裁決，需求歧義先問作者。 |
-| 開發中 | 依 `workers`、`stale` 和剩餘輪數派工、收件。完成主控分工並解決異議後才整合。已啟動的整合只接續原 Run。 |
+| 開發中 | 依 `workers`、`stale` 和剩餘輪數派工、收件。可以整合時若 `message` 列出還有輪次沒用，先核對卡上有沒有分段工作要做。沒有就照常整合。完成主控分工並解決異議後才整合。已啟動的整合只接續原 Run。 |
 | `review_controller_changes` | 先核對主控檔案差異，再確認整合或再次交接。 |
 | `controller_edit` | 先在主控副本完成 `unchanged_controller_files` 列出的分工，再查進度。 |
 | `clock_error` | 校正系統時間後再查進度。 |

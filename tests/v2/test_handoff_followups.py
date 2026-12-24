@@ -274,3 +274,45 @@ class ProgressTests(HandoffCase):
         self.assertEqual(view["workers"][ONE]["reason"], "busy")
         self.assertEqual(view["workers"][TWO]["reason"], "awaiting_collection")
         self.assertEqual(view["integration_reason"], "busy")
+
+
+class RemainingRoundTests(HandoffCase):
+    NOTE = "worker-1 還有 1 輪沒用，卡上有分段工作請先確認。"
+
+    def test_integration_advice_mentions_unused_rounds_without_blocking(self):
+        self.workers[1]["max_rounds"] = 1
+        self.start()
+        self.round(1, ONE, {"one.txt": "first half"})
+        self.follow(self.transfer())
+        self.assertNotIn("沒用", self.call("status").get("message", ""))
+        received = self.round(1, TWO, {"two.txt": "two"})
+        self.assertNotIn("沒用", received.get("message", ""))  # The controller still has to edit its files.
+        (self.controller / "main.txt").write_bytes(b"main\n")
+        for view in (self.call("status"), self.call("takeover")):
+            self.assertEqual(view["next"], "review_controller_changes")
+            self.assertIn(self.NOTE, view["message"])
+            self.assertNotIn("worker-2 還有", view["message"])
+            self.assertTrue(view["next_step"].startswith("mah team integrate "))
+        self.assertTrue(self.call("status")["can_integrate"])
+        digest = self.call("takeover")["controller_review_sha256"]
+        self.assertEqual(self.call("integrate", "--confirm-controller-sha256", digest)["gate"], "ready")
+
+    def test_unchanged_controller_after_transfer_still_gets_the_reminder(self):
+        self.start()
+        self.round(1, ONE, {"one.txt": "one"})
+        self.round(1, TWO, {"two.txt": "two"})
+        (self.controller / "main.txt").write_bytes(b"main\n")
+        self.assertIn("worker-1 還有 1 輪、worker-2 還有 1 輪沒用", self.call("status")["message"])
+        self.follow(self.transfer())
+        view = self.call("takeover")
+        self.assertEqual(view["next"], "integrate")
+        self.assertIn("worker-1 還有 1 輪、worker-2 還有 1 輪沒用", view["message"])
+
+    def test_no_reminder_when_every_round_is_used(self):
+        for worker in self.workers:
+            worker["max_rounds"] = 1
+        self.start()
+        self.round(1, ONE, {"one.txt": "one"})
+        self.round(1, TWO, {"two.txt": "two"})
+        (self.controller / "main.txt").write_bytes(b"main\n")
+        self.assertNotIn("沒用", self.call("status").get("message", ""))

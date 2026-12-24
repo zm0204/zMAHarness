@@ -494,7 +494,7 @@ def _observe(manager, db, parent, *, transferring):
         if current["stage"] == "stopped":
             guidance["stop_reason"] = state["stop_reason"]
         if (current["next"] in ("review_controller_changes", "reject", "observe", "controller_edit")
-                or current["next"] == "accept_worker" and "message" in current
+                or current["next"] in ("accept_worker", "integrate") and "message" in current
                 or current["stage"] in ("stopped", "clock_error", "awaiting_decision")):
             guidance["message"] = current["message"]
     title = _summary(team["task"].strip().partition("\n")[0].strip())
