@@ -273,7 +273,8 @@ def parser():
             command.add_argument('--decision-file', type=Path, required=True)
     cleanup = groups.add_parser("cleanup", allow_abbrev=False,
                                 description="預覽主控副本的變動路徑（最多 20 筆）及保留原因。副本變動仍可清理。", help="列出（預設）或刪除過期的 Run 目錄與 Disposable Worktree")
-    cleanup.add_argument("--older-than-days", type=int, help="預設為 privacy.retain_run_dirs_days")
+    cleanup.add_argument("--older-than-days", type=int,
+                         help="至少為 1 的正整數；預設為設定檔的 privacy.retain_run_dirs_days（設定檔填 0 才代表停用清理）")
     cleanup.add_argument("--apply", action="store_true", help="實際刪除；未指定時只列出，不寫入任何東西")
     audit = groups.add_parser("audit", help="唯讀查詢派工時間軸與證據完整性", description="核對派工證據、整合 Run 的驗收與決定、寫回後的來源與 Claude 實作模型回報，查看已遮蔽的提案筆數與副本位置")
     audit.add_argument("run_id")
@@ -1029,6 +1030,8 @@ def main(argv=None):
             require_unsandboxed_dispatch(config.database.parent)
         if args.group == "cleanup":
             # No scan and no new state: a dry run writes nothing, and an unfinished Run is simply kept.
+            if args.older_than_days is not None and args.older_than_days < 1:
+                raise LedgerError(2, "--older-than-days 只接受 1 以上的正整數；若要停用清理，請在設定檔將 privacy.retain_run_dirs_days 設為 0")
             from .cleanup import cleanup, read_only_manager
 
             output(cleanup(read_only_manager(config), config, older_than_days=args.older_than_days,

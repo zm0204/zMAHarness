@@ -34,6 +34,7 @@ import json
 import os
 from os.path import normcase
 from pathlib import Path
+import re
 import shutil
 import stat
 from types import SimpleNamespace
@@ -46,6 +47,80 @@ from .run_manager import RunManager, _read
 UNACCEPTED_CLEANABLE = {"FAILED", "FAILED_PRE_SUBMIT", "CANCELLED", "ABANDONED"}
 WORKTREE_KINDS = {"worktree", "disposable_worktree"}
 DISABLED = "privacy.retain_run_dirs_days = 0 停用清理：只能列出，不能 --apply"
+
+REASON_LABELS = {
+    "run_not_finished": "派工尚未結束，仍在執行或等待收尾",
+    "acceptance_pending": "派工已完成，但尚未驗收或記錄決定",
+    "writeback_pending": "專案寫回尚未完成，或正在等待復原",
+    "delivery_pending": "交付檢查尚未完成，或正等待驗收與決定",
+    "not_expired": "尚未超過保留天數",
+    "link_refused": "目錄本身是符號連結或接合點，基於安全不予刪除",
+    "contains_link": "目錄內含符號連結、接合點或無法檢查的路徑，基於安全不予刪除",
+    "outside_state": "目錄位於狀態資料夾之外，不予處理",
+    "worktree_present": "關聯的暫時工作樹尚未通過驗證或移除失敗，連同紀錄一併保留",
+    "worktree_contains_link": "工作樹內含符號連結、接合點或無法檢查的路徑，基於安全不予刪除",
+    "worktree_dirty": "工作樹仍有未提交或未追蹤的變更，保留以免遺失內容",
+    "awaiting_dispatch": "仍有未核准的卡片或有效授權指向此工作樹，保留供派工使用",
+    "snapshot_unverified": "無法確認此工作樹為本工具建立的快照，保留不刪",
+    "delete_failed": "刪除過程中失敗（例如檔案正被占用），已保留待查",
+    "worktree_list_failed": "無法查詢專案的工作樹清單，未執行 prune",
+    "prunable_outside_worktree_root": "專案中有非本工具建立的可修剪工作樹，未執行 prune",
+    "approval_pending_or_end_unknown": "卡片尚未核准，或任務結束時間尚未確定",
+    "awaiting_acceptance_or_decision": "整合已完成，正等待獨立驗收或作者最終決定",
+    "task_in_progress": "任務仍在進行中或授權尚未過期",
+    "container_removal_unconfirmed": "尚未確認隔離自測容器已移除，暫不清理",
+    "check_pending": "安全閘門檢查尚未完成",
+    "active_or_locked": "暫存目錄正被隔離自測使用或已鎖定",
+    "unknown_staging": "暫存目錄結構不明，保留不刪",
+    "staging_replaced": "暫存目錄內容在檢查期間變動，保留不刪",
+    "nested_repository": "目錄內含巢狀 Git 儲存庫，基於安全不予刪除",
+    "task_changed": "任務狀態在清理前發生變動，已略過本次清理",
+    "tree_changed": "目錄內容與原清理清單不符，保留待查",
+    "missing_delivery": "已完成派工缺少交付紀錄，保留待查",
+    "discussion_incomplete": "討論紀錄不完整，保留待查",
+    "self_test_changed": "自測結果紀錄摘要不符，保留待查",
+    "run_history_mismatch": "派工事件紀錄與狀態不一致，保留待查",
+    "delivery_history_mismatch": "交付事件紀錄不完整，保留待查",
+    "card_mismatch": "卡片紀錄與雜湊不符，保留待查",
+    "grant_mismatch": "授權紀錄與卡片狀態不符，保留待查",
+    "invalid_task": "任務紀錄格式異常，保留待查",
+    "unknown_origin": "無法確認任務來源格式，保留待查",
+    "foreign_card": "任務關聯到其他卡片，保留待查",
+    "foreign_grant": "任務關聯到其他授權，保留待查",
+    "missing_derived_card": "缺少衍生派工卡紀錄，保留待查",
+    "refund_mismatch": "派工退回紀錄不完整，保留待查",
+    "missing_successor": "取代此任務的後續卡片不存在，保留待查",
+    "writeback_conflict": "寫回紀錄與決定狀態不一致，保留待查",
+    "invalid_imports": "匯入參考中繼資料不完整，保留待查",
+    "handoff_mismatch": "交接紀錄與原卡雜湊不符，保留待查",
+    "unexpected_writeback": "未預期的寫回紀錄，保留待查",
+    "multiple_integrations": "存在多筆整合紀錄，保留待查",
+    "decision_conflict": "最終決定紀錄衝突，保留待查",
+    "decision_missing": "缺少對應的最終決定紀錄，保留待查",
+    "invalid_time": "紀錄時間格式無效，保留待查",
+    "missing_card": "找不到對應卡片紀錄，保留待查",
+    "shared_run": "Run 代號與其他紀錄衝突，保留待查",
+    "unconfirmed_backup": "寫回備份目錄尚未確認移除，保留待查",
+    "shared_snapshot": "快照目錄與其他任務共用，保留待查",
+    "foreign_confirmation": "確認紀錄不屬於本任務，保留待查",
+    "foreign_service": "服務狀態檔不屬於本任務，保留待查",
+    "missing_preflight_logs": "缺少預跑紀錄檔，保留待查",
+    "missing_copy": "缺少預期的副本目錄，保留待查",
+    "missing_report_pin": "缺少最後發布報告的摘要紀錄，保留待查",
+}
+
+
+def reason_text(code):
+    """Human-readable Traditional Chinese explanation for a cleanup keep/refusal code."""
+    if not isinstance(code, str) or not code:
+        return ""
+    if code in REASON_LABELS:
+        return REASON_LABELS[code]
+    if re.search(r"[\u4e00-\u9fff]", code):
+        return code
+    if code.startswith("unknown_copy:"):
+        return "狀態目錄含有未知的檔案或子目錄，保留待查"
+    return f"保留待查（{code}）"
 
 
 def _is_link(path):
@@ -499,6 +574,10 @@ class Cleanup:
                 entries.append(dict(run_id=run["run_id"], state=run["state"], action="keep",
                                     acceptance_status=run["acceptance_status"], finished_at=run["finished_at"],
                                     reason="run_not_finished"))
+        for bucket in ("tasks", "runs", "orphan_worktrees", "isolated_staging", "prune"):
+            for item in report[bucket]:
+                if isinstance(item.get("reason"), str):
+                    item["reason_text"] = reason_text(item["reason"])
         return report
 
 
