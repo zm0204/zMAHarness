@@ -37,7 +37,7 @@ Worker 的說明、備註、風險、留言和失敗診斷若原樣回引完整�
 
 ## 步驟
 
-1. 寫任務檔，以及整合後要跑的獨立驗收計畫 JSON。直接執行的專案測試檔請用 `--shared-file` 列為共用唯讀，不能由主控或 Worker 修改，由它去呼叫開發中的程式。使用 pytest 或 unittest 自動探索時，請核對出卡提醒及實際測試檔的唯讀範圍。
+1. 寫任務檔，以及整合後要跑的獨立驗收計畫 JSON。直接執行的專案測試檔請用 `--shared-file` 列為共用唯讀，不能由主控或 Worker 修改，由它去呼叫開發中的程式。使用 `pytest` 或 `unittest` 自動探索時，出卡會列出實際會被選到的檔案。只要有一個是主控或 Worker 可以改的，就拒絕出卡並指出檔名，`conftest.py` 和 pytest 設定檔也算。可改用 `-s tests` 或 `pytest tests` 指定只含唯讀測試的資料夾。其他工具（例如 `npm test`）無法判斷時仍可出卡，但卡片會多一行【驗收測試來源】，請提醒使用者先確認。
 
    ```json
    [{"test_id": "unit", "argv": ["python", "-m", "pytest", "-q"], "cwd_relative": "."}]

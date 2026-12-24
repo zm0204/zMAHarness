@@ -344,7 +344,7 @@ def parallel_rounds(team):
 
 
 def _team_card(card_id, repo, task_id, ttl, task, controller, shared, workers, baseline, plan, limits,
-               max_task_bytes, *, legacy=False, imports=None, acceptance_only=()):
+               max_task_bytes, *, legacy=False, imports=None, acceptance_only=(), notices=()):
     _require(valid_id(IDENTIFIER, card_id) and valid_id(IDENTIFIER, task_id), "請使用有效的卡片與任務代號", 2)
     _require(type(ttl) is int and 1 <= ttl <= limits.ttl_minutes, "請依本機設定調整團隊卡有效分鐘數", 16)
     _require(type(max_task_bytes) is int and 0 < max_task_bytes <= collaboration._MAX_TASK_BYTES,
@@ -372,6 +372,10 @@ def _team_card(card_id, repo, task_id, ttl, task, controller, shared, workers, b
         team["parallel_rounds"] = True
     if acceptance_only:
         team["acceptance_only"] = _paths(acceptance_only)
+    if notices:
+        _require(isinstance(notices, list) and all(isinstance(n, str) and n.isprintable() and n for n in notices),
+                 "團隊卡的提醒文字格式錯誤，請重新出卡")
+        team["notices"] = notices
     paths = _all_paths(team)
     _require(len(dw._paths(paths)) == len(paths), "寫入或共用範圍重疊，請將每個檔案只指派一次", 2)
     for worker in workers:
@@ -406,7 +410,7 @@ def validate_team(content, limits):
                               team["task"].encode(), team["controller"], team["shared"], team["workers"],
                               team["baseline"], plan, limits, team["max_task_bytes"],
                               legacy="parallel_rounds" not in team, imports=team.get("imports"),
-                              acceptance_only=team.get("acceptance_only", ()))
+                              acceptance_only=team.get("acceptance_only", ()), notices=team.get("notices", ()))
         _require(dump(expected) == dump(content), "團隊卡與核准範圍不符，請重新出卡")
     except LedgerError:
         raise
@@ -446,7 +450,8 @@ def propose_team(ledger, *, controller, task_id, task, workers, integration_acce
     from .acceptance_paths import check
     team = card["delivery_scope"]["joint_task"]
     paths = _all_paths(team)
-    warnings = check(team["integration_acceptance_plan"], set(paths) - set(read_only(team)), read_only(team))
+    team |= check(team["integration_acceptance_plan"], set(paths) - set(read_only(team)), read_only(team),
+                  lambda path: dw._read(controller.repo, path))
     _require(receipt["write_scope"] == dict.fromkeys(info["write_scope"], "modify")
              and receipt["read_scope"] == sorted(set(paths) - set(info["write_scope"])),
              "主控只能修改負責的既有檔案，請將其餘任務檔案列為唯讀")
@@ -470,7 +475,7 @@ def propose_team(ledger, *, controller, task_id, task, workers, integration_acce
         if enabled:
             team_dev_tests.initialize(db)
         card_sha = ledger._insert_card(db, card, timestamp(ledger.clock()), override=override_suggestion_limit)
-    return dict(card_id=card_id, card_sha256=card_sha) | warnings
+    return dict(card_id=card_id, card_sha256=card_sha)
 
 
 def _parent(db, grant_id):

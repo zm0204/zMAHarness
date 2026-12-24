@@ -519,8 +519,10 @@ class GrantLedger:
                 _team_kind(data) == "team" or (joint.get("version") == 1 and not joint.get("integrated"))):
             if joint.get("version") == 1 and joint.get("integration_acceptance_plan"):
                 from .acceptance_paths import check
+                from .delegate_workspace import _read
                 check(joint["integration_acceptance_plan"],
-                      [*joint["controller"]["write_scope"], *joint["worker"]["write_scope"]], joint["shared"])
+                      [*joint["controller"]["write_scope"], *joint["worker"]["write_scope"]], joint["shared"],
+                      lambda path: _read(Path(repo), path))
             check_card_task(data)
             if joint["task_id"] != task_key:
                 raise LedgerError(2, "任務代號與卡片不符")

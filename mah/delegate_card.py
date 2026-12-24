@@ -109,6 +109,7 @@ def _team_card_text(card, joint, limits, analysis):
         "【仍由你決定】釐清有歧義的需求、變更範圍、最後是否採納並套用。未經你同意不會寫回專案",
         f"【整合】由 mah 在本機執行一次，最長 {integration} 秒，不送任何模型",
         _acceptance_line(joint["integration_acceptance_plan"]),
+        *joint.get("notices", ()),
     ])
 
 
@@ -143,6 +144,7 @@ def _joint_card_text(card, scope, target, limits, analysis):
     return "\n".join(lines + [
         "【整合】由 mah 本機確定性整合，不送任何模型",
         _acceptance_line(plan),
+        *joint.get("notices", ()),
         "【最後決定】驗收後出一份報告，由你一次決定「採納並套用」或拒絕。沒有你的決定不會寫回",
     ])
 

@@ -125,7 +125,8 @@ def prepare(manager, storage, repo, *, task_id, task, controller_files, worker_f
     check_state_path(manager.database.parent, [*controller_files, *worker_files, *shared], joint=task_id)
     from .acceptance_paths import check
     plan = normalize_plan(acceptance_plan)
-    warnings = check(plan, controller_files + worker_files, shared)
+    notices = check(plan, controller_files + worker_files, shared,
+                    lambda path: dw._read(Path(repo).resolve(), path)).get("notices", [])
     if timeout_seconds is None:
         timeout_seconds = 180 if worker_adapter in WRITE_PROFILES else 60
     limit = TEMPLATE_TIMEOUTS[DELEGATE_TEMPLATE]
@@ -167,12 +168,12 @@ def prepare(manager, storage, repo, *, task_id, task, controller_files, worker_f
     )
     proposal = collaboration.propose_joint_task(
         manager, pair, task=task, ttl_minutes=ttl_minutes, timeout_seconds=timeout_seconds,
-        integration_plan=plan, **target,
+        integration_plan=plan, notices=notices, **target,
     )
     state = {"version": 1, "task_id": task_id, "card_id": proposal.card_id, "card_sha256": proposal.card_sha256}
     _save(storage, task_id, state)
     content = json.loads(manager.ledger.get_card(proposal.card_id)["content_json"])
-    return (state | warnings | {"controller_workspace": str(pair.controller.workspace)}
+    return (state | {"controller_workspace": str(pair.controller.workspace)}
             | delegate_card_view(content, manager.database))
 
 

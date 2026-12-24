@@ -667,7 +667,7 @@ def _check_worker_profile(adapter, scope):
 
 def propose_joint_task(manager, pair, *, task, model="offline-double", effort="low",
                        timeout_seconds=60, ttl_minutes=60, card_id=None, adapter="fake",
-                       acceptance_plan=(), integration_plan=None, cli_version=None, imports=None):
+                       acceptance_plan=(), integration_plan=None, cli_version=None, imports=None, notices=()):
     """Persist a joint task proposal in GrantLedger. Does not approve or dispatch anything."""
     profile = {"profile": WRITE_PROFILES.get(adapter, _JOINT_PROFILE)}
     if cli_version is not None:
@@ -730,6 +730,9 @@ def propose_joint_task(manager, pair, *, task, model="offline-double", effort="l
             },
         },
     }
+    if notices:
+        # Frozen with the card, so every later view and approval shows the author the same words.
+        delivery_scope["joint_task"]["notices"] = list(notices)
     if imports:
         delivery_scope["joint_task"]["imports"] = imports
     if integration_plan is not None:
