@@ -1,4 +1,7 @@
 *
+!/tests/v2/test_import_inputs.py
+!/tests/v2/test_handoff_followups.py
+!/tests/v2/test_import_lines.py
 !/mah/worker_result.py
 !/tests/v2/test_worker_result.py
 !/tests/v2/test_worker_result_flows.py

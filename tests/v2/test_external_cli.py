@@ -101,14 +101,14 @@ class ExternalCliTests(unittest.TestCase):
     def test_redactions_are_counted_without_persisting_raw_input(self):
         text = ("Goal: public note\nAPI key: fake-key-example\nBearer fake-bearer-example\n"
                 "-----BEGIN PRIVATE KEY-----\nfake-key-body\n-----END PRIVATE KEY-----\n"
-                "fake@example.com\n/home/fake-user/example\nprivate prose")
+                "fake@example.com\n/home/fake-user/example")
         report = self.cli(*PASTE, data=text.encode())
         redactions = report["preview"]["redactions"]
         self.assertEqual(redactions["masked_lines"], 7)
         self.assertEqual(redactions["lines_by_kind"],
                          dict(api_key=1, bearer=1, private_key=3, email=1, local_path=1))
         self.cli(*self.approval(report))
-        for value in ("fake-", "example.com", "private prose", "PRIVATE KEY"):
+        for value in ("fake-", "example.com", "PRIVATE KEY"):
             self.assertNotIn(value, str(report))
             self.assertNotIn(value.encode(), self.db.read_bytes())
 

@@ -6,21 +6,31 @@ that lock, and it may publish execution evidence, not advance the team.
 """
 from contextlib import ExitStack, closing, contextmanager
 from copy import copy
+import json
+import sqlite3
 from time import monotonic, sleep
 from types import SimpleNamespace
 
 from . import delivery_ledger, handoff_packet as packet, joint_checkpoint, joint_handoff as journal
-from . import joint_service, safe_apply, team_delivery, team_dev_tests, team_plan, team_service as service
+from . import joint_service, safe_apply, task_archive, team_delivery, team_dev_tests, team_plan, team_service as service
 from .controller_handoff import ControllerLease, check_team_progress, project_handoffs
 from .db import connect_read_only, transaction
 from .delivery_service import DeliveryService
 from .ledger import LedgerError, digest, dump, timestamp
 
 
+class ReplacedController(LedgerError):
+    def __init__(self, message, controller_id):
+        super().__init__(10, message)
+        self.controller_id = controller_id
+
+
 @contextmanager
 def _checked():
     try:
         yield
+    except journal.Replaced as exc:
+        raise ReplacedController(str(exc), exc.controller_id) from exc
     except packet.HandoffError as exc:
         raise LedgerError(10, f"交接紀錄或租約不符，請核對帳本，由現任主控執行 mah team takeover 取得租約（{exc}）") from exc
     except LedgerError:
@@ -58,7 +68,7 @@ def _replay(head, last, controller_id, lease, to, operation_id, confirmation):
         return False
     previous = ControllerLease(head.task_id, last["from_controller"], head.handoff_epoch - 1,
                                last["previous_packet_sha256"])
-    journal._present(previous, controller_id, lease)
+    journal._present(previous, controller_id, lease, current=head)
     packet.require(to == head.controller_id and confirmation == last["confirmation_sha256"],
                    "Conflicting operation replay")
     return True
@@ -98,6 +108,8 @@ def recheck(db, parent, controller_id):
     """Check the same generation again inside the publication transaction."""
     with _checked():
         head, _, saved, _ = _history(db, parent["team"]["task_id"])
+        if head and controller_id != head.controller_id:
+            raise journal.Replaced(head.controller_id)
         packet.require(head == parent["head"] and (not head or saved["origin"] == parent["origin"])
                        and controller_id == (head.controller_id if head else parent["origin"]),
                        "Controller fenced")
@@ -135,6 +147,14 @@ class _ExitPending(LedgerError):
     """Another dispatch still needs to commit its exit evidence."""
 
 
+class HandedOver(LedgerError):
+    """The Worker ended after another controller took over. Its exit is already recorded."""
+
+    def __init__(self, controller_id):
+        super().__init__(31, f"任務已交接，現在由 {controller_id} 負責")
+        self.controller_id = controller_id
+
+
 class DispatchLock(ExitStack):
     """A per-launch manager view for the two existing writer adapters."""
 
@@ -168,12 +188,25 @@ class DispatchLock(ExitStack):
         # The managed adapter collects internally immediately after this call.
         self.resume()
 
+    def _check_transfer(self):
+        # A superseded lease never becomes current again, so this needs no lock.
+        with _checked(), closing(connect_read_only(self.manager.database)) as db:
+            db.execute("BEGIN")
+            head = _history(db, self.task_id)[0]
+        if head and (head.controller_id, journal._lease(head)) != (self.controller_id, self.lease):
+            raise HandedOver(head.controller_id)
+
     def resume(self):
         if self.released:
-            self.enter_context(command_lock(self.manager, self.task_id, self.doing + "的收尾檢查", advice=(
-                "Worker 已執行完，收尾檢查還沒做。請用 mah team status 查進度，依提示用 accept-worker 接續原 Run，不可重派")))
-            self.released = False
-            settled_parent(self.manager, self.task_id, self.controller_id, lease=self.lease, action="collect")
+            self._check_transfer()
+            try:
+                self.enter_context(command_lock(self.manager, self.task_id, self.doing + "的收尾檢查", advice=(
+                    "Worker 已執行完，收尾檢查還沒做。請用 mah team status 查進度，依提示用 accept-worker 接續原 Run，不可重派")))
+                self.released = False
+                settled_parent(self.manager, self.task_id, self.controller_id, lease=self.lease, action="collect")
+            except LedgerError:
+                self._check_transfer()
+                raise
 
 
 def settled_parent(manager, task_id, controller_id, *, lease, action):
@@ -461,7 +494,7 @@ def _observe(manager, db, parent, *, transferring):
         if current["stage"] == "stopped":
             guidance["stop_reason"] = state["stop_reason"]
         if (current["next"] in ("review_controller_changes", "reject", "observe", "controller_edit")
-                or current["next"] == "accept_worker" and "message" in current
+                or current["next"] in ("accept_worker", "integrate") and "message" in current
                 or current["stage"] in ("stopped", "clock_error", "awaiting_decision")):
             guidance["message"] = current["message"]
     title = _summary(team["task"].strip().partition("\n")[0].strip())
@@ -474,7 +507,7 @@ def _observe(manager, db, parent, *, transferring):
 
 def _result(head):
     flags = service._flags(head.task_id, head.controller_id, head)
-    return journal._result(head) | dict(next_step="mah team takeover" + flags)
+    return journal._result(head) | journal.handed_to(head.controller_id, "mah team takeover" + flags)
 
 
 def transfer(manager, task_id, controller_id, *, to, operation_id, lease=None, confirmation=None):
@@ -500,6 +533,38 @@ def transfer(manager, task_id, controller_id, *, to, operation_id, lease=None, c
         packet.require(candidate.handoff_epoch == head.handoff_epoch + 1, "Superseded operation")
         journal._append(db, task_id, saved, candidate, raw, anchor)
         return _result(candidate)
+
+
+def list_tasks(manager):
+    """Read-only discovery for a controller that knows the project but not the task name."""
+    now, tasks = timestamp(manager.ledger.clock()), []
+    with service._snapshot(manager.database) as db:
+        for card in db.execute("SELECT * FROM cards ORDER BY created_at, rowid").fetchall():
+            team = (json.loads(card["content_json"]).get("delivery_scope") or {}).get("joint_task") or {}
+            if team.get("version") == 2 and team.get("kind") == "team":
+                tasks.append(_listed(manager, db, card, now))
+    return dict(tasks=tasks, next_step="核對專案、任務代號和主控後，執行該列的 next_step" if tasks
+                else "這份帳本沒有團隊任務，請核對設定檔")
+
+
+def _listed(manager, db, card, now):
+    task_id = card["task_key"]
+    row = dict(task_id=task_id, project=card["repo_root"], controller=None, epoch=None, stage="reconcile",
+               expires_at=None, next_step="請核對帳本與交接紀錄，勿重新出卡或派工")
+    try:
+        with _checked():
+            head = _history(db, task_id)[0]
+        origin = db.execute("SELECT controller_id FROM team_controllers WHERE task_id=?", (task_id,)).fetchone()
+        row.update(controller=head.controller_id if head else origin[0], epoch=head.handoff_epoch if head else 0)
+        parent = service._find(manager, task_id, row["controller"], read=True, db=db)
+        archived = task_archive.lookup(db, task_id)
+        current = archived or service._status(manager, db, parent, row["controller"], now)
+        action = "takeover" if head and not archived else "status"
+        row.update(stage=current.get("stage") or "awaiting_approval", expires_at=current.get("expires_at"),
+                   next_step=f"mah team {action} --task-id {task_id} --controller-id {row['controller']}")
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+        pass  # One damaged task must not hide the others.
+    return row
 
 
 def takeover(manager, task_id, controller_id, *, lease=None):

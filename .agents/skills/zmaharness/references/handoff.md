@@ -11,7 +11,7 @@
    python -B -m mah joint handoff --task-id <任務> --controller alpha --to bravo --operation-id move-1
    ```
 
-   換手前先存檔、停用延後寫入。成功後原主控立即停止編輯和推進。若回覆遺失，只能原樣重試最後一次交接。再次換手時，用現任主控的代稱、當前租約和新的操作識別碼。
+   換手前先存檔、停用延後寫入。成功後把 `next_step` 整行交給下一位主控照貼，原主控立即停止編輯和推進。若回覆遺失，只能原樣重試最後一次交接。再次換手時，用現任主控的代稱、當前租約和新的操作識別碼。
 
    `RESERVED`、`PREPARED`、`LAUNCHING` 表示尚未確認啟動，交接會暫緩。等原派工確認啟動再重查狀態、重試交接。任務鎖忙碌時等待既有操作完成，再查 `status` 或 `takeover`。都不得重送派工。若交接包、錨點或頭部不一致，保留現場，從同一份完整備份核對與復原，不能手改世代或刪掉部分紀錄。
 
@@ -102,12 +102,22 @@ python -B -m mah team status --task-id sample --controller-id lead
 python -B -m mah team handoff --task-id sample --controller-id lead --to bravo --operation-id move-1
 ```
 
-交接成功後原主控停止編輯與操作。若回覆遺失，只能原樣重試最後一次交接。新主控用 `takeover` 取得 `lease`。每次換手後都要更新租約，即使再次使用舊代稱也一樣。忘記租約時，用現任代稱、不帶租約重查 `takeover`。
+交接成功時，`next_step` 是下一位主控可以照貼的一整行指令，含設定檔的完整路徑、任務代號、主控代號和租約。把這一行和 `message` 註明的執行位置原樣交給對方。
+
+只知道專案、不知道任務代號時，先查唯讀清單。設定檔不在預設位置時，在 `mah` 後加 `--config <設定檔>`。每列有任務代號、專案、目前主控、階段和期限，核對後執行該列的 `next_step`。某列顯示 `reconcile` 時停止那個任務，先查帳本。
+
+```text
+python -B -m mah team list
+```
+
+交接成功後原主控停止編輯與操作。之後的指令都會擋下，並說明現在由誰負責。原主控不要執行 `takeover`，照樣交給現任主控接續。若回覆遺失，只能原樣重試最後一次交接。新主控用 `takeover` 取得 `lease`。每次換手後都要更新租約，即使再次使用舊代稱也一樣。忘記租約時，用現任代稱、不帶租約重查 `takeover`。
 
 ```text
 python -B -m mah team takeover --task-id sample --controller-id bravo
 python -B -m mah team status --task-id sample --controller-id bravo --lease <租約>
 ```
+
+Worker 執行中也能交接。原主控還在等的派工指令會在 Worker 結束後說明已交接給誰、Worker 有沒有做完，附 `run_id` 和用量，結束碼為 31。這不是派工失敗，也沒有收件。現任主控查 `status` 後對同一個 Run 執行 `accept-worker`，不可重派。
 
 `packet` 是交接當時的摘要。以目前的 `status` 或 `takeover` 回傳的 `next_step` 為準，保留任務代號、現任主控和完整租約，將尖括號連同內容換成實際參數。只在本機用 `status` 查看原卡、留言與工作副本，勿把私人路徑、原始對話或憑證寫入摘要。
 
@@ -115,8 +125,9 @@ python -B -m mah team status --task-id sample --controller-id bravo --lease <租
 | --- | --- |
 | 輪次卡尚未啟動、`RESERVED`、`PREPARED`、`LAUNCHING` | 暫緩交接。等原派工確認啟動，若中斷先核對原卡和 Run。 |
 | Worker 執行中或任務鎖忙碌 | 團隊指令會自動等最多 30 秒。等不到就查進度，再重送同一個指令。若結束時鎖被占用，依指示對原 Run 執行 `accept-worker`，不可重派。 |
+| Worker 的 `reason` 為 `awaiting_collection` | 顯示「Worker 已結束，等待收件」。依 `next_step` 對原 Run 收件，不用再等。`busy` 才是還在執行。 |
 | `unprocessed`、`needs_review`、`open_disputes` | 收件並處理留言。須檢查時加 `--close-reason`。技術異議由主控裁決，需求歧義先問作者。 |
-| 開發中 | 依 `workers`、`stale` 和剩餘輪數派工、收件。完成主控分工並解決異議後才整合。已啟動的整合只接續原 Run。 |
+| 開發中 | 依 `workers`、`stale` 和剩餘輪數派工、收件。可以整合時若 `message` 列出還有輪次沒用，先核對卡上有沒有分段工作要做。沒有就照常整合。完成主控分工並解決異議後才整合。已啟動的整合只接續原 Run。 |
 | `review_controller_changes` | 先核對主控檔案差異，再確認整合或再次交接。 |
 | `controller_edit` | 先在主控副本完成 `unchanged_controller_files` 列出的分工，再查進度。 |
 | `clock_error` | 校正系統時間後再查進度。 |

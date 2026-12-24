@@ -97,7 +97,11 @@ def save_proposal(state, proposal):
 
 def _preview(proposal):
     document = proposal.preview
-    return dict(sha256=proposal.sha256, quarantined_lines=len(document["quarantine"]), preview=document)
+    stats, held = document["stats"], len(document["quarantine"])
+    # Drafts issued before the line totals existed are shown unchanged.
+    total = ({"line_summary": f"輸入 {stats['input_lines']} 行，可勾選 {len(document['items'])} 行，檢疫 {held} 行，"
+                              f"略過 {sum(stats['skipped_lines'].values())} 行"} if "input_lines" in stats else {})
+    return dict(sha256=proposal.sha256, quarantined_lines=held, preview=document) | total
 
 
 def _load(db, seed, review_id):

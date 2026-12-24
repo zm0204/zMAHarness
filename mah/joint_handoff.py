@@ -8,6 +8,7 @@ from dataclasses import asdict
 from hashlib import sha256
 import json
 import os
+from pathlib import Path
 import sqlite3
 from time import monotonic, sleep
 
@@ -166,7 +167,17 @@ def _lease(head):
     return f"{head.handoff_epoch}.{head.packet_sha256}" if head.handoff_epoch else None
 
 
-def _present(head, controller, lease):
+class Replaced(HandoffError):
+    """Another controller holds the task. The caller must not be told to take it back."""
+
+    def __init__(self, controller_id):
+        super().__init__(f"任務已交接，現在由 {controller_id} 負責，請由現任主控操作（Controller fenced）")
+        self.controller_id = controller_id
+
+
+def _present(head, controller, lease, *, current=None):
+    if controller != head.controller_id:
+        raise Replaced((current or head).controller_id)
     require(lease == _lease(head), "Controller fenced")
     presented = ControllerLease(head.task_id, controller, head.handoff_epoch, head.packet_sha256)
     validate_controller_lease(head, presented)
@@ -176,6 +187,12 @@ def _present(head, controller, lease):
 def _result(head):
     return dict(task_id=head.task_id, controller=head.controller_id,
                 epoch=head.handoff_epoch, lease=_lease(head))
+
+
+def handed_to(controller_id, command):
+    """The one line that the next controller can paste, wherever its conversation starts."""
+    return dict(next_step=command, message=f"已交接給 {controller_id}。請把 next_step 整行交給下一位主控，在 "
+                f"{Path(__file__).resolve().parents[1]} 執行。這個對話請停止編輯和操作。")
 
 
 def transfer(manager, storage, task_id, *, controller, to, operation_id, lease=None, confirmation=None):
@@ -194,7 +211,7 @@ def transfer(manager, storage, task_id, *, controller, to, operation_id, lease=N
                 # a superseded lease or rebuild the event from a later snapshot.
                 previous = ControllerLease(task_id, last["from_controller"], head.handoff_epoch - 1,
                                            last["previous_packet_sha256"])
-                _present(previous, controller, lease)
+                _present(previous, controller, lease, current=head)
                 require(to == head.controller_id, "Conflicting operation replay")
                 return _result(head)
         _present(head, controller, lease)
@@ -311,7 +328,7 @@ def _closed(db, head, saved):
 
 def _team_marker(tid):
     return dict(task_id=tid, kind="team", next="team_only", action=None, reasons=["team_task"],
-                message="這是團隊任務，請依團隊卡確認進度。單一 Worker 指令無法接手。")
+                message="這是團隊任務，請用 mah team list 查看目前主控和下一步。單一 Worker 指令無法接手。")
 
 
 def _tasks(manager):
@@ -422,8 +439,9 @@ def _command(manager, storage, args, invoke):
             task_archive.block(archived)
     confirmation = getattr(args, "confirm_controller_sha256", None)
     if action == "handoff":
-        return transfer(manager, storage, tid, controller=args.controller, to=args.to,
+        sent = transfer(manager, storage, tid, controller=args.controller, to=args.to,
                         operation_id=args.operation_id, lease=args.lease, confirmation=confirmation)
+        return sent | handed_to(args.to, f"mah joint takeover --task-id {tid} --controller {args.to}")
     if action == "takeover":
         return takeover(manager, storage, tid, controller=args.controller, lease=args.lease,
                         intent=args.intent, display=True)
@@ -672,8 +690,9 @@ def guard_direct(manager, args):
                 require(_direct_binding(db, args) == binding, "Joint command target changed")
                 if args.group in {"verify", "accept", "reject", "reject-result"}:
                     raise LedgerError(10, "共同開發 Run 的驗收與決定只能走共同流程，請先查 mah joint status")
-                if _journal(db, tid)[0]:
-                    raise LedgerError(10, "Controller fenced. Use mah joint takeover")
+                head = _journal(db, tid)[0]
+                if head:
+                    raise Replaced(head.controller_id)
             except HandoffError as exc:
                 raise LedgerError(10, str(exc)) from exc
         yield

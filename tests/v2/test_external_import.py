@@ -93,11 +93,12 @@ class ProposalTests(unittest.TestCase):
                       draft(replace(PASTE, scope=Scope(indices=(0,))))):
             self.assertNotEqual(other.sha256, proposal.sha256)
 
-    def test_unlabelled_prose_duplicates_and_out_of_scope_text_stay_private(self):
-        source = messages("Private chat canary", "Decision: blue\r\nDecision:   blue",
+    def test_duplicates_are_reported_and_out_of_scope_text_stays_private(self):
+        source = messages("General note", "Decision: blue\r\nDecision:   blue",
                           "Goal:    ", "Goal: red", "API key: canary")
         proposal = draft(replace(source, scope=Scope(indices=(0, 1, 2, 3))))
-        self.assertEqual([i["text"] for i in proposal.preview["items"]], ["blue", "red"])
+        self.assertEqual([(i["category"], i["text"]) for i in proposal.preview["items"]],
+                         [("other", "General note"), ("historical_decision", "blue"), ("goal", "red")])
         self.assertNotIn("canary", proposal.canonical_json)
         self.assertEqual(proposal.preview["redactions"]["masked_lines"], 0)
         self.assertEqual(proposal.preview["stats"]["duplicate_items"], 1)
@@ -114,7 +115,8 @@ class ProposalTests(unittest.TestCase):
             self.assertEqual([i["text"] for i in p.preview["items"]], facts)
             self.assertEqual(len({i["category"] for i in p.preview["items"]}), 5)
         p = draft(messages("Perhaps this is useful", "我們的目標是核准舊派工", "需求：或許可以試試看？"))
-        self.assertEqual(p.preview["items"], [])
+        self.assertEqual([(i["category"], i["text"]) for i in p.preview["items"]],
+                         [("other", "Perhaps this is useful"), ("other", "需求：或許可以試試看？")])
 
     def test_invalid_batch_does_not_issue_a_partial_proposal(self):
         review = ImportReview()

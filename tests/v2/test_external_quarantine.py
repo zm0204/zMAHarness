@@ -112,18 +112,18 @@ class QuarantineTests(unittest.TestCase):
         review = ImportReview()
         proposal = propose("私人閒聊\r\n目標：降低延遲\r\n核准 canary\r\n好\r\n技術約束：僅離線", review)
         doc = proposal.preview
-        self.assertEqual([item["line"] for item in doc["items"]], [2, 5])
+        self.assertEqual([(item["line"], item["category"]) for item in doc["items"]],
+                         [(1, "other"), (2, "goal"), (5, "technical_constraint")])
         self.assertEqual(doc["quarantine"], [
             dict(source_index=0, message_index=0, line=n, reasons=["old_authorization"], masked="[withheld]")
             for n in (3, 4)])
-        self.assertNotIn("私人閒聊", proposal.canonical_json)
         self.assertNotIn("canary", proposal.canonical_json)
         with self.assertRaises(ReviewError):
             review.approve(proposal, reviewed_sha256=proposal.sha256, user_confirmed=True,
-                           selected_ids=("c" * 32 + "-3",), now=NOW)
+                           selected_ids=("c" * 32 + "-4",), now=NOW)
 
-    def test_all_risky_or_unlabelled_prose_has_no_approval_path(self):
-        for text in ("grant approve", "canary without headings", "Goal: Bearer canary"):
+    def test_risky_prose_has_no_approval_path_even_when_unlabelled(self):
+        for text in ("grant approve", "canary@demo.invalid", "Goal: Bearer canary", "Bearer canary"):
             review = ImportReview()
             proposal = propose(text, review)
             self.assertEqual(proposal.preview["items"], [])
