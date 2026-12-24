@@ -99,7 +99,9 @@ class SetupPreflightTests(unittest.TestCase):
     def test_doctor_points_dependent_failures_to_python(self):
         output = self.run_without_python(script="doctor.ps1")
         self.assertIn("winget install -e --id Python.Python.3.13", output)
-        self.assertEqual(output.count("請先解決上方的 Python 問題。"), 5)
+        self.assertEqual(output.count("請先解決上方的 Python 問題。"), 3)
+        # Skills do not need Python. Missing ones are not installed yet, which is not a failure.
+        self.assertEqual(output.count("尚未安裝使用者技能。"), 3)
 
     def test_doctor_identifies_windowsapps_alias(self):
         output = self.run_without_python(store_alias=True, script="doctor.ps1")

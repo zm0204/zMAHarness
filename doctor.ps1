@@ -458,7 +458,8 @@ Write-Output '手動設定只供目前環境使用。若要在其他終端機使
 $registered = $false
 $locationPushed = $false
 try {
-    if (-not $python -or -not $env:LOCALAPPDATA) { throw '請先檢查目前環境。' }
+    if (-not $python) { throw '請先解決上方的 Python 問題。' }
+    if (-not $env:LOCALAPPDATA) { throw '請先檢查目前環境。' }
     Push-Location -LiteralPath $env:LOCALAPPDATA
     $locationPushed = $true
     $env:PYTHONPATH = $null
