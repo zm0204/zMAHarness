@@ -39,7 +39,7 @@ def _source(pin):
 
 
 def valid_metadata(imports):
-    from .external_import import Budget, _HEADINGS
+    from .external_import import OTHER, Budget, _HEADINGS
     from .ledger import SHA256, valid_id
     if (not isinstance(imports, dict) or imports.keys() != {"reviews", "bytes", "sha256"}
             or not valid_id(SHA256, imports["sha256"]) or type(imports["bytes"]) is not int
@@ -54,7 +54,7 @@ def valid_metadata(imports):
                 or not valid_id(SHA256, pin["locator_sha256"]) or not valid_id(SHA256, pin["context_sha256"])
                 or type(pin["review_id"]) is not str or not re.fullmatch("[0-9a-f]{32}", pin["review_id"])
                 or pin["review_id"] in seen or type(pin["count"]) is not int or not 1 <= pin["count"] <= Budget().items
-                or not isinstance(pin["categories"], dict) or not pin["categories"].keys() <= _HEADINGS.keys()
+                or not isinstance(pin["categories"], dict) or not pin["categories"].keys() <= {OTHER, *_HEADINGS}
                 or any(type(n) is not int or n <= 0 for n in pin["categories"].values())
                 or sum(pin["categories"].values()) != pin["count"]):
             return False

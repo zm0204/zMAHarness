@@ -20,7 +20,7 @@ processes must serialize issuance and consumption and never reuse review IDs.
 """
 from collections import Counter
 from dataclasses import asdict, dataclass, field, fields
-from datetime import timedelta
+from datetime import date, timedelta
 from hashlib import sha256
 import json
 import re
@@ -150,8 +150,15 @@ _SENSITIVE = {
 _SENSITIVE = {name: re.compile(pattern, re.I) for name, pattern in _SENSITIVE.items()}
 _PEM = re.compile(r"(?<!-)-{2,}\s*(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY\s*-{2,}", re.I)
 
+# An actual calendar date, standing alone, is not a phone number. Everything
+# joined to further digits or to a dialling prefix is still checked as one.
+_DATE = re.compile(r"(?<![0-9])((?:19|20)[0-9]{2})([-/])([0-9]{2})\2([0-9]{2})(?![().-]*[0-9])")
+_DIALLED = re.compile(r"(?:[0-9+][().-]*|\+[0-9\s().-]*|\([0-9]{1,4}\)\s*|(?<![0-9:/])0[0-9]{0,3}\s+)$")
+
 # Deliberately narrow extractive grammar. Accept explicit headings and a few
-# declarative forms, never infer agreement or fill a missing category.
+# declarative forms, never infer agreement or fill a missing category. Other
+# screened lines are listed verbatim under OTHER, never interpreted.
+OTHER = "other"
 _HEADINGS = {
     "goal": r"goals?|objective|purpose|目標|目的",
     "confirmed_requirement": r"confirmed(?: requirements?)?|已確認需求|確認需求",
@@ -169,7 +176,9 @@ _DECLARATIONS = {
 }
 _CLAIM = re.compile(r"^\s*(?:[-*]\s*)?(?:" + "|".join(
     rf"(?P<{kind}>(?:{pattern})\s*[:：]|{_DECLARATIONS[kind]})" for kind, pattern in _HEADINGS.items()
-) + r")\s*(?P<value>\S.*)", re.I)
+) + r")[\s:：]*+(?P<value>\S.*)", re.I)
+_EMPTY_CLAIM = re.compile(r"\s*(?:[-*]\s*)?(?:" + "|".join((*_HEADINGS.values(), *_DECLARATIONS.values()))
+                          + r")\s*[:：][\s:：]*", re.I)
 _SENTENCE_END = re.compile(r"(?<=[。！？])\s*|(?<=[.!?])\s+")
 
 _ROLE = re.compile(
@@ -224,6 +233,28 @@ _PUNCTUATION = str.maketrans("：，；！？（）", ":,;!?()")
 
 _MARKUP = re.compile(r"[*\x60~「」『』“”‘’]+|__|(?<!\w)_|_(?!\w)")
 
+# Reasons for lines that are neither selectable nor quarantined.
+_SKIPPED = {
+    "duplicate": "和前面的條目相同",
+    "empty_heading": "只有標題，沒有內容",
+    "too_long": "超過 160 字，請分行後重新匯入",
+    "item_limit": "條目數已達上限，請縮小範圍",
+    "summary_limit": "條目總長度已達上限，請縮小範圍",
+}
+
+
+def _without_dates(text):
+    out, end = "", 0
+    for match in _DATE.finditer(text):
+        out += text[end:match.start()]
+        try:
+            date(int(match[1]), int(match[3]), int(match[4]))
+            real = not _DIALLED.search(_MARKUP.sub("", out[-40:]))
+        except ValueError:
+            real = False
+        out, end = out + ("日期" if real else match[0]), match.end()
+    return out + text[end:]
+
 
 def _inspect(line):
     reasons = set()
@@ -257,7 +288,10 @@ def _inspect(line):
             reasons.add("role_spoof")
         if _CONSENT.match(statement):
             reasons.add("old_authorization")
-        sensitive.update(name for name, pattern in _SENSITIVE.items() if pattern.search(text))
+        sensitive.update(name for name, pattern in _SENSITIVE.items() if name != "phone" and pattern.search(text))
+    undated = _without_dates(visible)
+    if any(_SENSITIVE["phone"].search(t) for t in (undated, _without_dates(_MARKUP.sub("", undated)))):
+        sensitive.add("phone")
     return reasons, sensitive, visible
 
 
@@ -291,7 +325,10 @@ def _compact(value):
     return "".join(c for c in value.casefold() if c.isalnum())
 
 
-def _spanning_risks(lines, claims):
+def _spanning_risks(lines, claims, units=()):
+    """Units are the texts that could be selected: heading values and unlabelled lines."""
+    if units and units != claims:
+        yield from _spanning_risks([], units)
     yield from _boundary_hits([(i, _compact(s)) for i, s in lines], _RISK_WORDS)
     yield from _boundary_hits([(i, _compact(s)) for i, s in claims], _RISK_WORDS)
     markers = {"role_spoof": _ROLE, "out_of_scope": _PATH_ESCAPE}
@@ -306,7 +343,7 @@ def _screen(lines, privileged, in_key):
     """Inspect before summarizing. A forged block can govern subsequent lines."""
     findings = []
     visible_lines = []
-    claim_values = []
+    claim_values, units = [], []
     block = {"privileged_role"} if privileged else set()
     after_injection = False
     for idx, line in enumerate(lines):
@@ -325,11 +362,12 @@ def _screen(lines, privileged, in_key):
         heading = _CLAIM.match(visible)
         if heading:
             claim_values.append((idx, heading["value"]))
+        units.append((idx, heading["value"] if heading else visible))
     # A forged block may govern any line of this message.
-    block.update(name for name, _ in _spanning_risks(visible_lines, claim_values))
+    block.update(name for name, _ in _spanning_risks(visible_lines, claim_values, units))
     for reasons, _ in findings:
         reasons.update(block)
-    return findings, in_key, visible_lines, claim_values
+    return findings, in_key, visible_lines, claim_values, units
 
 
 def _digest(text):
@@ -337,14 +375,18 @@ def _digest(text):
 
 
 def _extract(batch, budget, include_index, review_id):
-    items, quarantine, index = [], [], []
-    counts, seen = Counter(), set()
+    candidates, quarantine, index, skipped = [], [], [], []
+    counts, seen, dropped = Counter(), set(), Counter()
     scanned = scanned_bytes = scanned_lines = masked = 0
-    omitted = summary_bytes = duplicates = shortened = 0
     stop = None
+
+    def skip(position, number, reason):
+        dropped[reason] += 1
+        skipped.append(dict(position, line=number, reason=reason, message=_SKIPPED[reason]))
+
     for ordinal, selection in enumerate(batch):
         in_key = False
-        scanned_rows, visible_lines, claim_values = [], [], []
+        scanned_rows, visible_lines, claim_values, units = [], [], [], []
         for message in selection.messages:
             text = message.text if message.hidden_at is None else ""
             size = len(text.encode("utf-8"))
@@ -367,14 +409,15 @@ def _extract(batch, budget, include_index, review_id):
                 continue
             if include_index:
                 index.append(dict(position, line_count=len(lines)))
-            findings, in_key, visible, claims = _screen(lines, message.privileged, in_key)
+            findings, in_key, visible, claims, texts = _screen(lines, message.privileged, in_key)
             offset = len(scanned_rows)
             visible_lines.extend((offset + i, value) for i, value in visible)
             claim_values.extend((offset + i, value) for i, value in claims)
+            units.extend((offset + i, value) for i, value in texts)
             for number, (line, (reasons, sensitive)) in enumerate(zip(lines, findings), 1):
                 scanned_rows.append((position, number, line, reasons, sensitive))
         # This buffer covers only the current source's selected, budgeted rows.
-        for name, affected in _spanning_risks(visible_lines, claim_values):
+        for name, affected in _spanning_risks(visible_lines, claim_values, units):
             for row in affected:
                 scanned_rows[row][3].add(name)
         for position, number, line, reasons, sensitive in scanned_rows:
@@ -385,34 +428,59 @@ def _extract(batch, budget, include_index, review_id):
             if reasons:
                 quarantine.append(dict(position, line=number, reasons=sorted(reasons), masked="[withheld]"))
                 continue
+            if not line.strip():
+                dropped["blank"] += 1
+                continue
+            if _EMPTY_CLAIM.fullmatch(line):
+                skip(position, number, "empty_heading")
+                continue
             match = _CLAIM.fullmatch(line)
-            if not match:
-                continue
-            category = next(name for name in _HEADINGS if match[name])
-            # Keep a single concise claim. Never clip a potential negation
-            # to meet the budget or fall back to sharing private prose.
-            claim = " ".join(match["value"].split())
-            text = _SENTENCE_END.split(claim, maxsplit=1)[0]
+            if match:
+                category = next(name for name in _HEADINGS if match[name])
+                # Keep a single concise claim. Never clip a potential negation
+                # to meet the budget or fall back to sharing private prose.
+                claim = " ".join(match["value"].split())
+                text = _SENTENCE_END.split(claim, maxsplit=1)[0]
+            else:
+                category, claim = OTHER, " ".join(line.split())
+                text = claim
             if (category, text) in seen:
-                duplicates += 1
+                skip(position, number, "duplicate")
                 continue
-            length = len(text.encode("utf-8"))
-            if len(text) > 160 or len(items) >= budget.items or summary_bytes + length > budget.summary_bytes:
-                omitted += 1
+            if len(text) > 160:
+                skip(position, number, "too_long")
                 continue
             seen.add((category, text))
-            summary_bytes += length
-            shortened += text != claim
-            items.append(dict(position, line=number, item_id=f"{review_id}-{len(items) + 1}",
-                              trust=_TRUST, category=category, text=text))
+            candidates.append(dict(position, line=number, trust=_TRUST, category=category, text=text)
+                              | (dict(shortened=True) if text != claim else {}))
         if stop:
             break
+    # Unlabelled prose never displaces a labelled line that comes later.
+    kept, summary_bytes = set(), 0
+    for n, item in sorted(enumerate(candidates), key=lambda pair: pair[1]["category"] == OTHER):
+        length = len(item["text"].encode("utf-8"))
+        full = ("item_limit" if len(kept) >= budget.items else
+                "summary_limit" if summary_bytes + length > budget.summary_bytes else None)
+        if full:
+            skip({k: item[k] for k in ("source_index", "message_index")}, item["line"], full)
+        else:
+            kept.add(n)
+            summary_bytes += length
+    items = [item | dict(item_id=f"{review_id}-{number}")
+             for number, item in enumerate((c for n, c in enumerate(candidates) if n in kept), 1)]
+    skipped.sort(key=lambda row: (row["source_index"], row["message_index"], row["line"]))
+    # Count the lines of unread messages without inspecting them.
+    total = sum(1 if m.hidden_at is not None else m.text.count("\n") + 1 for s in batch for m in s.messages)
+    if total > scanned_lines:
+        dropped["scan_limit"] = total - scanned_lines
+    omitted = sum(dropped[k] for k in ("too_long", "item_limit", "summary_limit"))
     stats = dict(scanned_messages=scanned, scanned_bytes=scanned_bytes, scanned_lines=scanned_lines,
                  omitted_messages=sum(len(s.messages) for s in batch) - scanned, scan_limit=stop,
-                 summary_bytes=summary_bytes, omitted_items=omitted, duplicate_items=duplicates,
-                 shortened_items=shortened,
+                 summary_bytes=summary_bytes, omitted_items=omitted, duplicate_items=dropped["duplicate"],
+                 shortened_items=sum("shortened" in item for item in items),
+                 input_lines=total, skipped_lines={k: n for k, n in dropped.items() if n},
                  truncated=bool(stop or omitted))
-    result = dict(items=items, quarantine=quarantine, stats=stats, budget=asdict(budget),
+    result = dict(items=items, quarantine=quarantine, skipped=skipped, stats=stats, budget=asdict(budget),
                   redactions=dict(masked_lines=masked, lines_by_kind=dict(counts), warning=_WARNING))
     if include_index:
         result["original_index"] = index

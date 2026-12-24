@@ -1,4 +1,5 @@
 *
+!/tests/v2/test_import_lines.py
 !/mah/worker_result.py
 !/tests/v2/test_worker_result.py
 !/tests/v2/test_worker_result_flows.py

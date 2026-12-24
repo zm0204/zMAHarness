@@ -44,7 +44,7 @@ class ImportContextCase(TeamCase):
 
         self.enterContext(patch.object(collaboration, "_run_contained_offline_process", side_effect=capture))
 
-    def review(self, label="note", *, pending=False, data=DATA):
+    def review(self, label="note", *, pending=False, data=DATA, skip="不分享這項"):
         with patch("sys.stdin", io.TextIOWrapper(io.BytesIO(data.encode()))):
             draft = json.loads(self.cli("import", "propose", "--provider", "manual", "--locator", label,
                                         "--whole", "--stdin"))
@@ -52,7 +52,7 @@ class ImportContextCase(TeamCase):
         key = preview["review_id"]
         if pending:
             return key + ":" + draft["sha256"]
-        selected = [i for i in preview["items"] if i["text"] != "不分享這項"]
+        selected = [i for i in preview["items"] if not i["text"].startswith(skip)]
         self.assertTrue(selected, preview)
         if data == DATA:
             self.assertIn(NOTE, [r["text"] for r in selected])
