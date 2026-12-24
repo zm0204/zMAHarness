@@ -24,6 +24,9 @@ READ_ONLY_TEMPLATES = frozenset({"review", "second-opinion", "research"})
 DESKTOP_APPROVAL_EVIDENCE = "codex_desktop_decision"
 # A manually approved joint card also covers its one local integration. The integration grant records which.
 INHERITED = "inherited:"
+# A relay task sends nothing to any model, so no approval is claimed. Its local copy step names the task instead.
+RELAY_EVIDENCE = "relay:"
+RELAY_WRITER = {"adapter": "fake", "model": "mah-relay", "effort_max": "low"}
 DISPATCH_SCOPE_FIELDS = {"timeout_seconds", "workspace_path", "task_sha256"}
 BOUND_SCOPE_FIELDS = DISPATCH_SCOPE_FIELDS | {"workspace_identity"}
 # Optional: the snapshot commit a Disposable Worktree card was approved for (spec 2e). Old cards lack it.
@@ -205,6 +208,11 @@ def require_dispatch_scope(db, grant, adapter, *, workspace_path, task_sha256, t
     if kind:
         from .team_plan import require_origin
         require_origin(db, grant)
+    elif (evidence or "").startswith(RELAY_EVIDENCE):
+        relay = ((content or {}).get("delivery_scope") or {}).get("relay_task") or {}
+        if (evidence != RELAY_EVIDENCE + str(relay.get("task_id")) or grant["max_dispatches"] != 1
+                or content["allowed_targets"] != [RELAY_WRITER]):
+            raise LedgerError(10, "接力的本機紀錄與任務不符")
     elif via == "codex_prompt":
         if evidence != DESKTOP_APPROVAL_EVIDENCE or grant["max_dispatches"] != 1:
             raise LedgerError(10, "Invalid Desktop approval source or dispatch limit")
@@ -440,6 +448,8 @@ class GrantLedger:
                     trigger_evidence=None, controller=None, proposal_task=None):
         if isinstance(delivery_scope, dict) and _team_kind({"delivery_scope": delivery_scope}):
             raise LedgerError(2, "一般出卡不接受團隊任務，請由團隊計畫建立卡片")
+        if isinstance(delivery_scope, dict) and "relay_task" in delivery_scope:
+            raise LedgerError(2, "一般出卡不接受接力任務，請用 mah relay start")
         if not valid_id(IDENTIFIER, card_id) or not valid_id(IDENTIFIER, task_key):
             raise LedgerError(2, "Invalid card or task identifier")
         if prepare_mode not in ("card", "prep_then_card", "explicit"):

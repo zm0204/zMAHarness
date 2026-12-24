@@ -1,6 +1,6 @@
 ---
 name: zmaharness
-description: 當任務符合 T1～T5 且協作有明確收益時，用 zMAHarness 提議唯讀分析或符合條件的委派實作，依作者的對話決定派工、獨立驗收並繼續原任務。
+description: 當任務符合 T1～T5 且協作有明確收益時，用 zMAHarness 提議唯讀分析或符合條件的委派實作，依作者的對話決定派工、獨立驗收並繼續原任務。作者說「接手」「換你做」或「額度快沒了」時，用接力換 AI 接著做。
 ---
 
 # zMAHarness 協作
@@ -15,6 +15,11 @@ Codex、Claude Code 與 Antigravity 都可擔任主控 Agent。主控 Agent（�
 | T3 | 預計讀取達 `t3_read_files` 或 `t3_read_kb`，預期產出很小 |
 | T4 | 既有 Codex 額度快照達 `t4_codex_used_percent`，且有低成本驗收方法。委派實作只在 `mah route --task delegate_implement` 回傳 `t4.eligible: true` 時提議 |
 | T5 | 作者主動要求協作（含 Antigravity），或呼叫 `$zmaharness`（Codex）/`/zmaharness`（Claude Code） |
+
+## 接力
+
+作者說「接手」「換你做」「額度快沒了」，或明說這件工作可能中途換 AI 時，讀 [接力](references/relay.md) 並照著做。要接手就先執行 `python -B -m mah relay list`。接力不派工、不呼叫模型，不出協作卡。
+已經派出 Worker 的共同開發或團隊任務改看 [主控交接](references/handoff.md)。平常的小工作直接做完，不主動推銷接力。
 
 ## 出卡前檢查與選模
 

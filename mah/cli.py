@@ -126,7 +126,7 @@ def _team_commands(groups):
 
 class _CommandParser(argparse.ArgumentParser):
     def error(self, message):
-        if re.match("mah (team|joint)( |$)", self.prog):
+        if re.match("mah (team|joint|relay)( |$)", self.prog):
             raise LedgerError(2, message)
         super().error(message)
 
@@ -140,6 +140,8 @@ def parser():
     groups = root.add_subparsers(dest="group", required=True)
     add_import_parser(groups)
     _team_commands(groups)
+    from .relay import add_commands as add_relay_commands
+    add_relay_commands(groups)
     add_isolation_commands(groups)
     bundle = groups.add_parser("bundle").add_subparsers(dest="action", required=True)
     bundle_create = bundle.add_parser("create")
@@ -594,9 +596,9 @@ def _confirm(prompt, action, identifier):
         raise LedgerError(10, "使用者未確認核准")
 
 
-def _confirm_joint(action, task_id, repo, report):
+def _confirm_joint(action, task_id, repo, report, *, label="共同開發"):
     _require_terminal()
-    print(f"【共同開發】{task_id}\n【專案】{repo}")
+    print(f"【{label}】{task_id}\n【專案】{repo}")
     if report:
         print(report["text"])
         print("報告 SHA-256 " + report["report_sha256"])
@@ -605,6 +607,20 @@ def _confirm_joint(action, task_id, repo, report):
     else:
         _confirm("確認拒絕這項交付、不寫回專案", "REJECT", task_id)
     return "interactive_terminal_confirmation"
+
+
+def _confirm_relay(*values):
+    return _confirm_joint(*values, label="接力")
+
+
+def _relay_output(result, config, args):
+    """The next AI may start anywhere, so every command names the settings file in full when one was given."""
+    path = os.path.abspath(args.config) if args.config is not None else None
+    for row in (result, result.get("decision_steps", {}), *result.get("tasks", [])):
+        for key in ("next_step", "takeover_command", "apply", "reject"):
+            if isinstance(row.get(key), str):
+                row[key] = _command_hint(row[key], path)
+    output(result)
 
 
 def approve(ledger, args, mode):
@@ -1063,6 +1079,8 @@ def main(argv=None):
                 raise LedgerError(2, "無法辨識團隊指令的參數 " + " ".join(extra))
             if args.group == "joint":
                 raise LedgerError(2, "無法辨識的參數 " + " ".join(extra))
+            if args.group == "relay":
+                raise LedgerError(2, "無法辨識接力指令的參數 " + " ".join(extra))
             root.error("unrecognized arguments: " + " ".join(extra))
     except LedgerError as exc:
         raw = list(sys.argv[1:] if argv is None else argv)
@@ -1076,7 +1094,8 @@ def main(argv=None):
             print(f"錯誤：{argument_text(str(exc))}。專案沒有被改動。下一步　用 {hint} 核對參數。", file=sys.stderr)
             return exc.code
         # argparse can echo arbitrary author input. Only the help hint is ours.
-        output(dict(error=str(exc), message="請核對指令與必要參數", next_step=_command_hint("mah team --help", config_path)))
+        group = "relay" if "relay" in raw[:3] else "team"
+        output(dict(error=str(exc), message="請核對指令與必要參數", next_step=_command_hint(f"mah {group} --help", config_path)))
         return exc.code
     try:
         if args.group == "where":
@@ -1195,6 +1214,17 @@ def main(argv=None):
                 _joint_result(result, args)
                 _team_output(result, args.config, args=args, group="joint", database=config.database)
             return 0
+        if args.group == "relay" and args.action != "start":
+            from . import relay
+            from .cleanup import read_only_manager
+            from .joint_service import status_reader
+
+            if not config.database.is_file():
+                raise LedgerError(2, "找不到帳本，還沒有開始過任何接力")
+            if args.action in relay.READ_ONLY:
+                result, code = relay.command(status_reader(read_only_manager(config)), args)
+                _relay_output(result, config, args)
+                return code
         config.database.parent.mkdir(parents=True, exist_ok=True)
         ledger = GrantLedger(config.database, limits=config.ledger_limits)
         manager = RunManager(ledger, max_summary_chars=config.values["limits"]["max_result_summary_chars"])
@@ -1204,6 +1234,12 @@ def main(argv=None):
                 result["adapter"] = "mah 本機整合"
             _team_output(result, _shared_config(config, args), args=args, group="team", database=config.database)
             return 31 if "handed_over_to" in result else 30 if "error" in result else 0
+        if args.group == "relay":
+            from . import relay
+
+            result, code = relay.command(manager, args, mode=config.values["approval"]["mode"], confirm=_confirm_relay)
+            _relay_output(result, config, args)
+            return code
         if args.group == "joint":
             result = joint_command(manager, config, args)
             code = _joint_result(result, args)
@@ -1335,6 +1371,10 @@ def main(argv=None):
         if args.group == "team":
             _team_error(args, exc, manager)
             return exc.code
+        if args.group == "relay":
+            from .relay import failure
+            _relay_output(failure(exc, args), config, args)
+            return exc.code
         if args.group == "joint":
             _joint_error(args, exc, manager, config)
             return exc.code
@@ -1344,6 +1384,10 @@ def main(argv=None):
     except (OSError, ValueError, KeyError, TypeError, OverflowError, sqlite3.Error) as exc:
         if args.group == "team":
             _team_error(args, exc, manager)
+            return 2
+        if args.group == "relay":
+            from .relay import failure
+            _relay_output(failure(exc, args), config, args)
             return 2
         if args.group == "joint":
             _joint_error(args, exc, manager, config)

@@ -1,0 +1,331 @@
+"""Working copies of a relay task: what is in one, what changed, and why something cannot go back.
+
+An AI edits a copy with ordinary tools, so nothing in it is trusted. Reading never follows a link, and a
+secret is reported by file name only. The snapshot checks run again on everything that is written back.
+"""
+from dataclasses import dataclass, field, replace
+import os
+from pathlib import Path
+import shutil
+import stat
+from tempfile import TemporaryDirectory
+import unicodedata
+
+from . import delegate_workspace as dw, delivery_artifact as artifact, scope_files
+from .ledger import LedgerError
+
+IGNORED_FILES = 200
+# Created by running the project's own tests in the copy. Never carried over, never written back.
+CACHES = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+REASONS = scope_files.REASONS | {
+    "link": "是連結或特殊檔案，請移除",
+    "git": "副本裡不能有 Git 專案，請移除這個 .git",
+    "outside": "不在可以改的範圍，請還原成原本的內容，或刪掉新增的檔案",
+    "missing": "不見了。這一版不支援刪除和改名，請把它放回來",
+    "case": "和另一個檔案或資料夾只差大小寫，請換一個名稱",
+    "taken": "專案裡已經有同名的檔案（只差大小寫也算），不會覆寫",
+    "tracked": "在 Git 裡還有紀錄，只是專案裡已經刪掉，這一版不能重建同名檔案",
+    "rules": "會改變 Git 的忽略規則，寫回時無法確認專案沒有變動，這一版不能改 .gitignore",
+    "unreadable": "讀不到，可能正被其他程式使用",
+}
+
+
+def fold(path):
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", path).casefold())
+
+
+@dataclass
+class Scan:
+    """entries holds every file that would exist after writeback, blobs only the changed ones."""
+    entries: dict
+    modes: dict
+    blobs: dict = field(default_factory=dict)
+    problems: list = field(default_factory=list)
+    generated: list = field(default_factory=list)
+    ignored: list = field(default_factory=list)  # New files in scope that the project's ignore rules exclude.
+
+    @property
+    def changed(self):
+        return sorted(self.blobs)
+
+    @property
+    def digest(self):
+        return dw._digest({"files": self.entries, "modes": self.modes})
+
+
+def in_scope(path, files, folders):
+    return path in files or any(path.startswith(folder) for folder in folders)
+
+
+def _mode(info, original):
+    if os.name == "nt":
+        return original or "100644"
+    return "100755" if info.st_mode & 0o111 else "100644"
+
+
+def _ignored(repo, paths):
+    try:
+        return dw._ignored(repo, paths) if paths else set()
+    except LedgerError:  # Git refuses to answer about a name behind a link. Then nothing counts as ignored.
+        return set()
+
+
+def _raw(path, limit):
+    """Bytes of one ordinary file, or a reason it cannot be used."""
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400 or info.st_nlink != 1:
+            return None, "link"
+        if info.st_size > limit:
+            return None, "unsafe"
+        raw = path.read_bytes()
+        after = path.lstat()
+    except OSError:
+        return None, "unreadable"
+    if (after.st_ino, after.st_mtime_ns, after.st_size) != (info.st_ino, info.st_mtime_ns, len(raw)):
+        return None, "unreadable"
+    return (raw, info), None
+
+
+def _walk(root):
+    """Yield (relative path, reason, info). A refused folder is reported once and never entered."""
+    pending = [("", root)]
+    while pending:
+        prefix, folder = pending.pop()
+        try:
+            with os.scandir(folder) as found:
+                names = sorted(entry.name for entry in found)
+        except OSError:
+            yield prefix.rstrip("/"), "unreadable"
+            continue
+        for name in names:
+            relative, target = prefix + name, folder / name
+            try:
+                info = target.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                yield relative, "unreadable"
+                continue
+            if name.casefold() == ".git":
+                yield relative, "git"
+            elif stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                yield relative, "link"
+            elif stat.S_ISDIR(info.st_mode):
+                if name in CACHES:
+                    yield relative + "/", "cache"
+                else:
+                    pending.append((relative + "/", target))
+            else:
+                yield relative, None
+
+
+def scan(root, repo, base, modes, files, folders):
+    """Compare a copy with its starting content. Nothing is written and no link is followed."""
+    root = dw._directory(root)
+    limit = dw.SnapshotLimits().max_file_bytes
+    result = Scan(dict(base), dict(modes))
+    seen, new = set(), {}
+    for path, reason in _walk(root):
+        if reason == "cache":
+            result.generated.append(path)
+            continue
+        if reason:
+            result.problems.append((path, reason))
+            continue
+        found, reason = _raw(root / path, limit)
+        if path in base:
+            seen.add(path)
+        if reason:
+            result.problems.append((path, reason))
+            continue
+        raw, info = found
+        entry, mode = dw._entry(raw), _mode(info, modes.get(path))
+        if path in base:
+            if entry == base[path] and mode == modes[path]:
+                continue
+            if not in_scope(path, files, folders):
+                result.problems.append((path, "outside"))
+                continue
+        new[path] = (raw, entry, mode)
+    refused = {path for path, _ in result.problems}
+    for path in sorted(base.keys() - seen):
+        if not any(path.startswith(name + "/") for name in refused):
+            result.problems.append((path, "missing"))
+
+    added = [path for path in new if path not in base]
+    unsafe = {path for path in added if _unsafe(path)}
+    private = {path for path in added if dw._denied(path)}
+    ask = [path for path in added if path not in unsafe and path not in private]
+    ignored = _ignored(repo, ask)
+    # Names already used by the project copy, at every folder level.
+    names = {}
+    for path in base:
+        parts = path.split("/")
+        for n in range(1, len(parts) + 1):
+            names["/".join(parts[:n])] = True
+    folded = {}
+    for name in names:
+        folded.setdefault(fold(name), name)
+    for path in sorted(new):
+        raw, entry, mode = new[path]
+        reason = None
+        if path in private:
+            reason = "private"
+        elif scope_files._content_reason(root, path) == "secret":
+            reason = "secret"
+        elif path in ignored:
+            (result.ignored if in_scope(path, files, folders) else result.generated).append(path)
+            continue
+        elif not in_scope(path, files, folders):
+            reason = "outside"
+        elif path in unsafe:
+            reason = "unsafe"
+        elif path.rpartition("/")[2] == ".gitignore":
+            reason = "rules"
+        else:
+            reason = scope_files._content_reason(root, path)
+            if reason is None and path not in base:
+                parts = path.split("/")
+                for n in range(1, len(parts) + 1):
+                    name = "/".join(parts[:n])
+                    if folded.setdefault(fold(name), name) != name:
+                        reason = "case"
+                        break
+        if reason:
+            result.problems.append((path, reason))
+            continue
+        result.blobs[path], result.entries[path], result.modes[path] = raw, entry, mode
+    result.problems.sort()
+    result.generated.sort()
+    result.ignored.sort()
+    return result
+
+
+def _unsafe(path):
+    try:
+        dw._path(path)
+    except (LedgerError, ValueError):
+        return True
+    return False
+
+
+def write(root, blobs, modes):
+    """Fill a folder that nobody can see yet. It only counts once it is moved into place."""
+    for path, raw in blobs.items():
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw)
+        target.chmod(0o755 if modes[path] == "100755" else 0o644)
+
+
+def clone(source, destination, repo, files=(), folders=()):
+    """Carry the copy over exactly as it is now, wrong files included, so that the next AI can see them.
+
+    Links and tool caches stay behind, and so do ignored files unless they are small, few and in scope.
+    Return the names that were left.
+    """
+    limit = dw.SnapshotLimits().max_bytes
+    destination.mkdir()
+    paths, left = [], []
+    for path, reason in _walk(dw._directory(source)):
+        if reason == "cache":
+            continue
+        (left if reason else paths).append(path)
+    ask = [path for path in paths if not _unsafe(path) and not dw._denied(path)]
+    ignored = _ignored(repo, ask)
+    # A tracked file stays tracked even when a rule would ignore it now.
+    tracked = dw._trees(repo)[2]
+    ignored = {path for path in ignored if path not in tracked}
+    # Work and build output look alike here, so keep a normal amount of it rather than lose somebody's work.
+    keep = {path for path in ignored if in_scope(path, files, folders)}
+    keep = keep if len(keep) <= IGNORED_FILES else set()
+    for path in paths:
+        if path in ignored and (path not in keep or _size(source / path) > dw.SnapshotLimits().max_file_bytes):
+            left.append(path)
+            continue
+        for attempt in range(3):
+            found, reason = _raw(source / path, limit)
+            if reason != "unreadable":
+                break
+        if reason:
+            left.append(path)
+            continue
+        raw, info = found
+        target = destination / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw)
+        target.chmod(0o755 if os.name != "nt" and info.st_mode & 0o111 else 0o644)
+    return sorted(left)
+
+
+def _size(path):
+    try:
+        return path.lstat().st_size
+    except OSError:
+        return 0
+
+
+def taken(repo, path):
+    """Whether the project has anything at this new path, comparing every level without regard to case."""
+    current = Path(repo)
+    for part in path.split("/"):
+        try:
+            with os.scandir(current) as found:
+                names = [entry.name for entry in found]
+        except NotADirectoryError:
+            return True
+        except FileNotFoundError:
+            return False
+        same = [name for name in names if fold(name) == fold(part)]
+        if not same:
+            return False
+        if same != [part]:
+            return True
+        current /= part
+    return True
+
+
+def _eol(raw):
+    return raw.replace(b"\r\n", b"\n")
+
+
+def measure(base_root, base, base_modes, scan_result, *, limits=None):
+    """Lines per changed file, counted by the same private Git comparison that seals the delivery."""
+    changed = scan_result.changed
+    if not changed:
+        return [], b""
+    before = {path: base[path] for path in changed if path in base}
+    after = {path: scan_result.entries[path] for path in changed}
+    changes = {path: {} for path in changed}
+    # Count first, judge later: an oversized change still has to be explained file by file.
+    roomy = replace(artifact.DeliveryLimits(), max_changed_paths=10_000, max_changed_lines=10 ** 9,
+                    max_patch_bytes=256 * artifact.MIB)
+    with TemporaryDirectory(prefix="mah-relay-") as temporary:
+        work = Path(temporary) / "after"
+        work.mkdir()
+        write(work, scan_result.blobs, scan_result.modes)
+        store = artifact._Git(Path(temporary) / "git")
+        old, _ = store.tree(base_root, {"files": before}, {p: base_modes[p] for p in before}, "before")
+        new, _ = store.tree(work, {"files": after}, {p: scan_result.modes[p] for p in after}, "after")
+        patch = artifact._diff(store, old, new, changes, roomy)
+    rows = []
+    for path in changed:
+        row = dict(path=path, action="modify" if path in base else "create",
+                   added_lines=changes[path]["added_lines"], deleted_lines=changes[path]["deleted_lines"])
+        if path in base:
+            original, raw = dw._read(base_root, path), scan_result.blobs[path]
+            if original != raw and _eol(original) == _eol(raw):
+                row["line_endings"] = "only"
+            elif row["added_lines"] and row["deleted_lines"] >= base[path]["lines"] > 1 and (
+                    base[path]["lines"] >= 10 or (b"\r\n" in original) != (b"\r\n" in raw)):
+                row["line_endings"] = "likely"
+        rows.append(row)
+    return rows, patch
+
+
+def remove(folder):
+    """Delete a folder this program prepared and never handed out."""
+    if os.path.lexists(folder):
+        dw._info(folder, True)
+        shutil.rmtree(folder)

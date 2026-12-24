@@ -703,8 +703,18 @@ class DeliveryLedger:
                 event(db, run['run_id'], now, run['state'], 'ACCEPTED' if accepted else 'REJECTED', evidence, actor='user')
             return saved
 
+    @staticmethod
+    def _relay_task(db, run):
+        row = db.execute('SELECT dispatch_scope_json FROM grants WHERE grant_id=?', (run['grant_id'],)).fetchone()
+        return json.loads(row[0] or '{}').get('delivery_scope', {}).get('relay_task') if row else None
+
     def _validate(self, db, run, history, view, kind, p, *, now=None, consent=None):
         sealed = history[0]['payload']
+        if kind in {'verified', 'decision', 'override'}:
+            relay = self._relay_task(db, run)
+            if relay:
+                from .relay_ledger import require_turn
+                require_turn(db, run['run_id'], relay['task_id'])
         if kind in {'discarded', 'invalidated'} and p['reason'] == 'verification_failed':
             _, joint = _decision_grant(db, run['run_id'])
             if joint is not None:

@@ -408,7 +408,7 @@ class DeliveryService:
                 }))
                 wrote_owner = True
             authorization = run | dict(card_sha256=card_hash, permission_profile_sha256=digest(scope['profile']),
-                                       delivery_limits=scope['limits'])
+                                       delivery_limits=scope['limits'], relay='relay_task' in scope)
             verified_exit = False
             try:
                 raw = [dw._read(run_dir, name, 8 * artifact.MIB) for name in artifact.EVIDENCE_FILES[:-1]]

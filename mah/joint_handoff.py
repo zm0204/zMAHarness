@@ -688,8 +688,14 @@ def _direct_binding(db, args):
 @contextmanager
 def guard_direct(manager, args):
     """Prevent bypass through generic Run and Delivery commands."""
+    from .relay_ledger import bound_task
+
     with closing(connect_read_only(manager.database)) as db:
         db.execute("BEGIN")
+        relay = bound_task(db, run_id=getattr(args, "run_id", None) if args.group != "dispatch" else None,
+                           delivery_id=getattr(args, "delivery_id", None), grant_id=getattr(args, "grant", None))
+        if relay and not (args.group == "delivery" and args.action == "show"):
+            raise LedgerError(10, f"這是接力任務，請用 mah relay status --task-id {relay} 查看由誰負責和下一步。這次沒有改變任何東西")
         binding = _direct_binding(db, args)
     if not binding or (args.group == "delivery" and args.action == "show"):
         yield

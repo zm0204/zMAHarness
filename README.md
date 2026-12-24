@@ -146,6 +146,36 @@ python -B -m mah joint apply --task-id demo-1 --report-sha256 <report_sha256> --
 
 ## 日常流程
 
+### 接力：一個 AI 做到一半，換另一個接著做
+
+額度突然歸零時，打開另一個 AI 說「接手」就好。它執行 `mah relay list` 裡的那一行，就看得到目標、改了哪些檔案、最後測試結果和下一步，舊的 AI 不用做任何事。工作在獨立副本進行，你說「採納並套用」之前，專案不會改變。接力不派工，也不呼叫模型。
+
+```powershell
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+mkdir C:\temp\mah-relay | Out-Null; Set-Location C:\temp\mah-relay; mkdir demo\src, demo\checks | Out-Null
+'VALUE = 1' | Set-Content demo\src\app.py -Encoding ascii
+'import sys; sys.exit("VALUE = 2" not in open("src/app.py").read())' | Set-Content demo\checks\check.py -Encoding ascii
+git -C demo init -q; git -C demo add .; git -C demo commit -qm init
+'Change VALUE to 2' | Set-Content task.md -Encoding ascii
+'[{"test_id": "value", "argv": ["python", "-B", "checks/check.py"]}]' | Set-Content plan.json -Encoding ascii
+
+# 第一個 AI 開始，改到一半就停掉
+$a = python -B -m mah relay start --task-id relay-1 --repo demo --task-file task.md --plan-file plan.json --dir src --controller claude | ConvertFrom-Json
+'VALUE = 2' | Set-Content "$($a.workspace)\src\app.py" -Encoding ascii
+
+# 第二個 AI 從清單接手，驗收並出報告
+python -B -m mah relay list
+$b = python -B -m mah relay takeover --task-id relay-1 --from-turn 1 --controller codex | ConvertFrom-Json
+python -B -m mah relay verify --task-id relay-1 --lease $b.lease
+$r = python -B -m mah relay report --task-id relay-1 --lease $b.lease | ConvertFrom-Json
+$r.text
+
+# 你看過報告，說「採納並套用」後才執行
+Invoke-Expression $r.decision_steps.apply
+```
+
+這一版不支援刪除和改名。完整步驟見 [接力指南](.agents/skills/zmaharness/references/relay.md)。
+
 ### 在任意專案協作
 
 安裝後，用選定的主控開啟目標 Git 專案。在 Codex Desktop 輸入 `$zmaharness`、在 Claude Code 輸入 `/zmaharness`，或直接交辦開發工作；符合 T1～T5 觸發條件時，主控會先執行一次唯讀的 `python -B -m mah route`（檢查 Git 專案、本機設定、Worker 登入與額度並選模），再於對話顯示 **【zMAHarness 協作建議】** 卡片。
@@ -170,7 +200,8 @@ python -B -m mah joint apply --task-id demo-1 --report-sha256 <report_sha256> --
 | 唯讀審查／研究／委派實作 | 單次唯讀審查或委派 Claude 實作 | [協作規範](.agents/skills/zmaharness/SKILL.md) · [派工與驗收](.agents/skills/zmaharness/references/dispatch.md) |
 | 共同開發（`mah joint`） | 主控與 1 位 Worker 分工，同時支援 `--controller` 與 `--controller-id` | [共同開發指南](.agents/skills/zmaharness/references/joint.md) |
 | 團隊開發（`mah team`） | 主控與 2 位 Worker（`worker-1`、`worker-2`）多輪協作與討論 | [團隊開發指南](.agents/skills/zmaharness/references/team.md) |
-| 主控交接 | 額度用盡或換對話時安全交接租約 | [主控交接指南](.agents/skills/zmaharness/references/handoff.md) |
+| 接力（`mah relay`） | 一個 AI 自己做的工作，做到一半換另一個接著做 | [接力指南](.agents/skills/zmaharness/references/relay.md) |
+| 主控交接 | 已派出 Worker 的共同開發或團隊，換主控時交接租約 | [主控交接指南](.agents/skills/zmaharness/references/handoff.md) |
 | 歷史對話匯入 | 離線檢疫並逐項核准要帶入的歷史參考 | [對話匯入指南](.agents/skills/zmaharness/references/import.md) |
 
 #### 派工前先問值不值得

@@ -146,6 +146,7 @@
 !/.agents/skills/zmaharness/references/team.md
 !/.agents/skills/zmaharness/references/handoff.md
 !/.agents/skills/zmaharness/references/import.md
+!/.agents/skills/zmaharness/references/relay.md
 !/mah/window_approval.py
 !/tests/v2/test_window_approval.py
 !/mah/executable_path.py
@@ -457,3 +458,10 @@
 !/tests/v2/test_worker_cooldowns.py
 !/tests/v2/test_worker_failure.py
 !/tests/v2/test_write_refusal.py
+!/mah/relay.py
+!/mah/relay_copy.py
+!/mah/relay_ledger.py
+!/tests/v2/relay_fixture.py
+!/tests/v2/test_relay.py
+!/tests/v2/test_relay_docs.py
+!/tests/v2/test_relay_interrupt.py

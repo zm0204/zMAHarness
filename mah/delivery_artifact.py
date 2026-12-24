@@ -146,13 +146,22 @@ def _json(raw, *, canonical=False):
     return value
 
 
-def _limits(value):
+# The author may raise only these two, and only for a relay task. Byte limits never move.
+RELAY_CEILING = DeliveryLimits(max_changed_paths=500, max_changed_lines=100_000)
+
+
+def _ceiling(run):
+    """relay comes from the card that mah itself recorded. A card written by hand cannot carry it."""
+    return RELAY_CEILING if run.get("relay") is True else DeliveryLimits()
+
+
+def _limits(value, *, ceiling=DeliveryLimits()):
     value = DeliveryLimits() if value is None else value
     if isinstance(value, dict):
         value = DeliveryLimits(**value)
     if not isinstance(value, DeliveryLimits):
         _fail("invalid delivery limits")
-    for key, maximum in asdict(DeliveryLimits()).items():
+    for key, maximum in asdict(ceiling).items():
         number = getattr(value, key)
         if type(number) is not int or not 0 < number <= maximum:
             _fail("delivery limits may only reduce the fixed ceilings")
@@ -170,7 +179,7 @@ def _authorization(run, snapshot):
             _fail("missing authorization identity")
     return {name: run[name] for name in ("run_id", "task_sha256", "card_sha256", "grant_id",
                                         "adapter", "model_requested", "permission_profile_sha256")} | {
-        "limits": asdict(_limits(run.get("delivery_limits"))),
+        "limits": asdict(_limits(run.get("delivery_limits"), ceiling=_ceiling(run))),
         "snapshot_receipt_sha256": snapshot.receipt_sha256}
 
 
@@ -508,7 +517,7 @@ def collect_candidate(run, snapshot, execution_evidence, *, allow_no_change=Fals
     if not dw.TRUSTED_GIT or any(Path(dw.TRUSTED_GIT).resolve().is_relative_to(p)
                                  for p in (snapshot.repo, snapshot.workspace, snapshot.runs_root)):
         _fail("Git executable must be outside source/Worker/control storage")
-    limits = _limits(authorization["limits"])
+    limits = _limits(authorization["limits"], ceiling=_ceiling(run))
     dw._outside(snapshot.runs_root)
     run_root = snapshot.control.parent
     dw._directory(run_root)

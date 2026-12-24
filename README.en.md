@@ -146,6 +146,36 @@ python -B -m mah joint apply --task-id demo-1 --report-sha256 <report_sha256> --
 
 ## Daily workflow
 
+### Relay: one AI stops halfway, another finishes
+
+When a quota suddenly runs out, open another AI and tell it to take over. It runs one line from `mah relay list` and sees the goal, the changed files, the last test result and the next step. The previous AI does nothing. Work happens in a separate copy, so your project does not change until you say "accept and apply". A relay dispatches no Worker and calls no model.
+
+```powershell
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+mkdir C:\temp\mah-relay | Out-Null; Set-Location C:\temp\mah-relay; mkdir demo\src, demo\checks | Out-Null
+'VALUE = 1' | Set-Content demo\src\app.py -Encoding ascii
+'import sys; sys.exit("VALUE = 2" not in open("src/app.py").read())' | Set-Content demo\checks\check.py -Encoding ascii
+git -C demo init -q; git -C demo add .; git -C demo commit -qm init
+'Change VALUE to 2' | Set-Content task.md -Encoding ascii
+'[{"test_id": "value", "argv": ["python", "-B", "checks/check.py"]}]' | Set-Content plan.json -Encoding ascii
+
+# The first AI starts, then stops halfway
+$a = python -B -m mah relay start --task-id relay-1 --repo demo --task-file task.md --plan-file plan.json --dir src --controller claude | ConvertFrom-Json
+'VALUE = 2' | Set-Content "$($a.workspace)\src\app.py" -Encoding ascii
+
+# The second AI takes over from the list, verifies and reports
+python -B -m mah relay list
+$b = python -B -m mah relay takeover --task-id relay-1 --from-turn 1 --controller codex | ConvertFrom-Json
+python -B -m mah relay verify --task-id relay-1 --lease $b.lease
+$r = python -B -m mah relay report --task-id relay-1 --lease $b.lease | ConvertFrom-Json
+$r.text
+
+# Run this only after you have read the report and said "accept and apply"
+Invoke-Expression $r.decision_steps.apply
+```
+
+Deleting and renaming files are not supported yet. See the [relay guide](.agents/skills/zmaharness/references/relay.md) (Chinese) for every step. Command messages and the report are in Chinese.
+
 ### Collaborating in any project
 
 Open your target Git project in your controller. Invoke `$zmaharness` in Codex Desktop or `/zmaharness` in Claude Code, or simply assign development work. When a T1–T5 trigger matches, the controller runs read-only `python -B -m mah route` (checking the Git repo, local config, Worker login/quota, and model selection) and shows a **[zMAHarness Collaboration Proposal]** card.
@@ -170,7 +200,8 @@ Open your target Git project in your controller. Invoke `$zmaharness` in Codex D
 | Read-only review / research / delegated implementation | Single-shot read-only analysis or delegated Claude implementation (T4 enabled by default, T5 explicit) | [SKILL.md](.agents/skills/zmaharness/SKILL.md) · [dispatch.md](.agents/skills/zmaharness/references/dispatch.md) |
 | Joint development (`mah joint`) | Controller + 1 Worker; accepts both `--controller` and `--controller-id` | [joint.md](.agents/skills/zmaharness/references/joint.md) |
 | Team development (`mah team`) | Controller + 2 Workers (`worker-1`, `worker-2`) with rounds and discussion | [team.md](.agents/skills/zmaharness/references/team.md) |
-| Controller handoff | Safe lease transfer across conversations | [handoff.md](.agents/skills/zmaharness/references/handoff.md) |
+| Relay (`mah relay`) | One AI's own work, continued by another AI when it stops halfway | [relay.md](.agents/skills/zmaharness/references/relay.md) |
+| Controller handoff | Lease transfer for joint or team tasks that already dispatched a Worker | [handoff.md](.agents/skills/zmaharness/references/handoff.md) |
 | Conversation import | Offline quarantine and item-by-item author approval for historical references | [import.md](.agents/skills/zmaharness/references/import.md) |
 
 **Ask before delegating.** `mah team suggest` estimates whether splitting the work saves time and who could take it. It only reads the model catalog, local settings and stored quota records. It starts nothing, uses no network, and never issues, approves or dispatches a card. `unknown` quota does not mean quota is available. Add `--worker <model>` to consider only that model.
