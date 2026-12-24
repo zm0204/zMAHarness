@@ -411,6 +411,7 @@ def require_run_evidence(db, run, state, evidence):
 
 class SourceChanged(LedgerError):
     """A completed comparison found a different source."""
+    changed_files = ()
 
 
 class DeliveryLedger:
@@ -481,7 +482,10 @@ class DeliveryLedger:
         observed = dw._source(repo, snapshot['read_scope'], snapshot['write_scope'],
                               dw._limits(snapshot['limits']), source['excluded'])[0]
         if observed != source:
-            raise SourceChanged(20, 'Selected source or HEAD/index changed; invalidate')
+            error = SourceChanged(20, 'Selected source or HEAD/index changed; invalidate')
+            error.changed_files = sorted(path for path, entry in source["files"].items()
+                                         if observed["files"].get(path) != entry)
+            raise error
 
     def show(self, delivery_id):
         with closing(connect(self.database)) as db:

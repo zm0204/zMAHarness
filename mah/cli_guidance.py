@@ -280,6 +280,10 @@ def normalize_joint(result, args=None, database=None):
         sha_flag = f" --report-sha256 {sha}" if sha else ""
         dargs = f"{flags}{sha_flag} --decision-ref final:<決定代號> --reason <作者理由>"
         commands = {"reject": f"mah joint reject{dargs}"}
+        if result.get("next") == "stop_and_inspect":
+            result["next_step"] = f"mah joint status{flags}"
+            result["decision_steps"] = commands
+            return result
         if sha and not result.get("blockers"):
             commands["apply"] = f"mah joint apply{dargs}"
         result.setdefault("next", "await_user_decision")

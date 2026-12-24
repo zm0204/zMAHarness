@@ -541,7 +541,8 @@ def _command(manager, storage, args, invoke):
                         replace = args.summary_file and built["receipt"]["blockers"]
                         require(replace or not args.summary_file, "Cannot replace the pending report")
                         if not replace:
-                            return joint_service.report_output(manager, state, built) | dict(next=result["next"])
+                            output = joint_service.report_output(manager, state, built)
+                            return _report_progress(output, joint_service.status(manager, storage, tid))
                         result["next"] = "report"
                     if action == "apply":
                         require(getattr(args, "report_sha256", None) == pinned,
@@ -593,12 +594,23 @@ def _command(manager, storage, args, invoke):
                         manager, storage, head, events, saved, args.controller, args.lease)
             else:
                 progress = joint_service.status(manager, storage, tid)
+            if action == "report":
+                return _report_progress(output, joint_service.status(manager, storage, tid) if head else progress)
             return output | dict(next=progress["next"])
         if action != "dispatch":
             return invoke()
     # Dispatch waits synchronously. A first transfer waits for a confirmed
     # launch. Releasing here permits observing the live Worker.
     return invoke()
+
+
+def _report_progress(output, progress):
+    result = output | dict(next=progress["next"])
+    if progress["next"] == "stop_and_inspect":
+        result["message"] = progress.get("next_instruction") or "無法確認專案狀態，請先核對，不能採納。"
+        if "changed_project_files" in progress:
+            result["changed_project_files"] = progress["changed_project_files"]
+    return result
 
 
 def command(manager, storage, args, invoke):

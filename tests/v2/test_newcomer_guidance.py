@@ -168,6 +168,17 @@ class NextStepGuidanceTests(unittest.TestCase):
                 self.assertIn("decision_steps", reported)
                 _parse_command(reported["decision_steps"]["apply"], cfg)
                 _parse_command(reported["decision_steps"]["reject"], cfg)
+                source = self.repo / "main.txt"
+                source.write_bytes(b"local edit")
+                stale = self.follow_cmd(reported["next_step"], cfg)
+                self.assertEqual(stale["text"], reported["text"])
+                self.assertEqual(stale["report_sha256"], reported["report_sha256"])
+                self.assertIn("main.txt", stale["message"])
+                self.assertIn(" status ", stale["next_step"])
+                self.assertEqual(set(stale["decision_steps"]), {"reject"})
+                source.write_bytes(b"base\n")
+                restored = self.follow_cmd(reported["next_step"], cfg)
+                self.assertEqual(restored["decision_steps"], reported["decision_steps"])
 
                 # Handoff to bravo and check consistency
                 handed = self.run_cli([
@@ -241,6 +252,17 @@ class NextStepGuidanceTests(unittest.TestCase):
                 self.assertIn("decision_steps", reported)
                 _parse_command(reported["decision_steps"]["apply"], cfg)
                 _parse_command(reported["decision_steps"]["reject"], cfg)
+                source = self.repo / "main.txt"
+                source.write_bytes(b"local edit")
+                stale = self.follow_cmd(reported["next_step"], cfg)
+                self.assertEqual(stale["text"], reported["text"])
+                self.assertEqual(stale["report_sha256"], reported["report_sha256"])
+                self.assertIn("main.txt", stale["message"])
+                self.assertIn(" status ", stale["next_step"])
+                self.assertEqual(set(stale["decision_steps"]), {"reject"})
+                source.write_bytes(b"base\n")
+                restored = self.follow_cmd(reported["next_step"], cfg)
+                self.assertEqual(restored["decision_steps"], reported["decision_steps"])
                 rejected = self.follow_cmd(reported["decision_steps"]["reject"], cfg, {
                     "final:<決定代號>": "final:no",
                     "<作者理由>": "測試拒絕",
