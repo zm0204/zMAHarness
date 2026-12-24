@@ -173,6 +173,32 @@ python -B -m mah joint apply --task-id demo-1 --report-sha256 <report_sha256> --
 | 主控交接 | 額度用盡或換對話時安全交接租約 | [主控交接指南](.agents/skills/zmaharness/references/handoff.md) |
 | 歷史對話匯入 | 離線檢疫並逐項核准要帶入的歷史參考 | [對話匯入指南](.agents/skills/zmaharness/references/import.md) |
 
+#### 派工前先問值不值得
+
+`mah team suggest` 依你估的時間，建議由主控自己做還是分給 Worker、派誰。只讀模型目錄、本機設定和已存的額度紀錄，不啟動程式、不連網，也不建卡、不核准、不派工。
+
+```powershell
+python -B -m mah team suggest --controller claude --parts 3 --solo-minutes 40 --parallel-minutes 15
+```
+
+- `--parts` 是可獨立進行的份數，含主控自己那份。交接（`--overhead-minutes`）和驗收（`--verify-minutes`）預設各 5 分鐘。
+- 看 `action`：`controller` 是主控自己做，`propose` 是建議派工，`clarify` 是名稱認不得，要先問清楚。理由在 `reasons`，每位 Worker 的提醒在 `notices`。
+- `quota` 是 `unknown` 代表沒有可用的額度紀錄，不代表還有額度。
+- 作者指定模型時加 `--worker sonnet`，只會考慮那個模型，不會換成別的。也可用 `--effort` 指定思考程度。
+
+#### 整個資料夾一次列入
+
+`mah team prepare` 和 `mah joint prepare` 可用 `--shared-dir` 列入整個唯讀資料夾，不必逐檔寫 `--shared-file`。團隊另有 `--acceptance-only-dir`，裡面的檔案 Worker 看不到。兩個參數都可重複，也能和逐一列出的參數一起用。例如把第一次使用的出卡指令改成：
+
+```powershell
+python -B -m mah joint prepare --task-id demo-2 --repo demo-repo --task-file task.md --plan-file plan.json --controller-file app.py --worker-file helper.py --shared-dir .
+```
+
+- 只列入 Git 已追蹤的檔案，含子資料夾。展開後逐一寫在卡片上並凍結，之後新增的檔案不會混進來。
+- 已分給某人或已逐一列出的檔案不會重複。同一個檔案同時在兩種資料夾裡時，算驗收專用，Worker 看不到。
+- 不能分享的檔案會略過，列在輸出的 `left_out`。`reason` 有 `private`（私人或 AI 設定）、`ignored`（被 `.gitignore` 排除）、`secret`（看起來含密碼或金鑰）、`not_text`（不是 UTF-8 文字）和 `unsafe`（連結、子模組、過大或路徑不安全）。核准前請先看過這份清單。
+- 資料夾不存在、不在專案內、其實是檔案，或沒有可列入的檔案時，會停下並寫出名稱。逐一列出的檔案不能分享時照樣拒絕，錯誤會寫出是哪個檔案和原因。
+
 進階規格（模型目錄與額度快取、清理保留規則與中英文代碼、隔離自測、遮蔽上限、報告與稽核細節）見：
 - [操作規格、上限與驗收紀錄](docs/OPERATIONS_AND_LIMITS.md)
 - [Adapter 與派工稽核說明](docs/ADAPTERS.md)

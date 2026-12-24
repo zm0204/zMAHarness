@@ -173,6 +173,14 @@ Open your target Git project in your controller. Invoke `$zmaharness` in Codex D
 | Controller handoff | Safe lease transfer across conversations | [handoff.md](.agents/skills/zmaharness/references/handoff.md) |
 | Conversation import | Offline quarantine and item-by-item author approval for historical references | [import.md](.agents/skills/zmaharness/references/import.md) |
 
+**Ask before delegating.** `mah team suggest` estimates whether splitting the work saves time and who could take it. It only reads the model catalog, local settings and stored quota records. It starts nothing, uses no network, and never issues, approves or dispatches a card. `unknown` quota does not mean quota is available. Add `--worker <model>` to consider only that model.
+
+```powershell
+python -B -m mah team suggest --controller claude --parts 3 --solo-minutes 40 --parallel-minutes 15
+```
+
+**Include a whole folder.** `mah team prepare` and `mah joint prepare` accept a repeatable `--shared-dir`; `mah team prepare` also accepts `--acceptance-only-dir`, whose files Workers cannot see. Only Git-tracked files are expanded, each one is listed on the card and frozen with it. Files that cannot be shared are skipped and reported in `left_out` with a `reason` (`private`, `ignored`, `secret`, `not_text` or `unsafe`). A file listed one by one is still refused, and the error names the file and the reason.
+
 Detailed specifications (model catalog and quota cache, cleanup retention rules and reason codes, isolated self-tests, masking limits, report/audit details, and live acceptance records including WSL2 Ubuntu 26.04):
 - [Operations, Limits, and Acceptance Records](docs/OPERATIONS_AND_LIMITS.md)
 - [Adapters and Run Audit](docs/ADAPTERS.md)

@@ -49,7 +49,7 @@ Worker 的說明、備註、風險、留言和失敗診斷若原樣回引完整�
    python -B -m mah joint prepare --repo <repo> --task-id <任務識別碼> --task-file <任務檔> --controller-file <主控檔案> --worker-file <Worker 檔案> --shared-file <共用唯讀檔> --plan-file <驗收計畫.json>
    ```
 
-   檔案參數都可以重複。只有使用者明確要求真實 Worker 時，才在上述準備指令加上 `--worker-adapter <claude-print 或 codex-exec> --worker-model <模型 ID> --worker-effort <思考程度>`。此時會檢查本機設定、執行檔與 CLI 版本，不派工。`codex-exec` 另檢查檔案內容大小。派工前先用 `python -B -m mah preflight --repo <repo> --adapter codex-exec --model <模型 ID>` 查看 `checks` 的訂閱登入與額度。未檢查或無法確認時不可宣稱有剩餘額度。模型代號通過不代表已實際呼叫。
+   檔案參數都可以重複。整個唯讀資料夾可改用 `--shared-dir <資料夾>`，只展開 Git 已追蹤的檔案，略過的列在輸出的 `left_out`，請連同卡片告訴使用者。只有使用者明確要求真實 Worker 時，才在上述準備指令加上 `--worker-adapter <claude-print 或 codex-exec> --worker-model <模型 ID> --worker-effort <思考程度>`。此時會檢查本機設定、執行檔與 CLI 版本，不派工。`codex-exec` 另檢查檔案內容大小。派工前先用 `python -B -m mah preflight --repo <repo> --adapter codex-exec --model <模型 ID>` 查看 `checks` 的訂閱登入與額度。未檢查或無法確認時不可宣稱有剩餘額度。模型代號通過不代表已實際呼叫。
 
    可加 `--worker-timeout 300` 指定 Worker 逾時秒數。只接受正整數，上限依 `delegate-implement` 模板（目前 2700 秒）。真實 Worker 預設 180 秒，離線替身預設 60 秒。思考程度較高時請加長。逾時在出卡時凍結，派工時不能更改。寫入派工在放行前，剩餘授權時間須足夠涵蓋一次完整逾時。執行以逾時或授權到期較早者為限。
 

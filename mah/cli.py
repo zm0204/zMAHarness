@@ -18,7 +18,8 @@ from .config import DEFAULTS, _local_path, adapter_enabled, load_config
 from .context_bundle import bundle_manifest, check_bundle, prepare_bundle, prepare_worktree
 from .delegate_card import delegate_card_text, delegate_card_view
 from .delegate_prepare import check_t5_cooldown, check_write_version, claude_write_adapter
-from .ledger import (BRAND_NAME, DELEGATE_TEMPLATE, DESKTOP_APPROVAL_EVIDENCE, DISPATCH_SCOPE_FIELDS, IDENTIFIER,
+from .ledger import (BRAND_NAME, DELEGATE_TEMPLATE, DESKTOP_APPROVAL_EVIDENCE, DISPATCH_SCOPE_FIELDS,
+                     EFFORT_LEVELS, IDENTIFIER,
                      READ_ONLY_TEMPLATES, RUN_ID, SHA256, SNAPSHOT_HEAD_FIELD, SUGGESTION_CARD_TITLE, TARGET_ID,
                      GrantLedger, LedgerError, TEMPLATE_TIMEOUTS, TEMPLATES, timestamp, utc_now, valid_id,
                      validate_trigger_evidence)
@@ -32,6 +33,9 @@ CARD_KEYS = {
     "card_id", "repo_root", "task_key", "trigger_ids", "prepare_mode",
     "allowed_templates", "allowed_targets", "max_dispatches", "ttl_minutes",
 }
+
+_FOLDER_HELP = ("出卡時展開成 Git 已追蹤的檔案，含子資料夾，逐一寫在卡片上。"
+                "不能分享的檔案會略過，列在輸出的 left_out")
 
 
 def _team_commands(groups):
@@ -47,6 +51,16 @@ def _team_commands(groups):
 
     listing = "唯讀列出本機帳本的團隊任務，含任務代號、專案、目前主控、階段和期限"
     team.add_parser("list", help=listing, description=listing)
+    advice = "唯讀建議這份工作值不值得派工、該派誰。只看模型目錄、本機設定和已存的額度紀錄，不建卡、不核准、不派工"
+    suggest = team.add_parser("suggest", help=advice, description=advice)
+    suggest.add_argument("--controller", required=True, help="主控的模型或家族，例如 claude、gpt")
+    suggest.add_argument("--parts", type=int, required=True, help="可獨立進行的份數，含主控自己那份")
+    suggest.add_argument("--solo-minutes", type=int, required=True, help="主控單獨做完的預估分鐘數")
+    suggest.add_argument("--parallel-minutes", type=int, required=True, help="分工同時進行的預估分鐘數")
+    suggest.add_argument("--overhead-minutes", type=int, default=5, help="交接的預估分鐘數，預設 5")
+    suggest.add_argument("--verify-minutes", type=int, default=5, help="驗收的預估分鐘數，預設 5")
+    suggest.add_argument("--worker", help="作者指定的模型或家族，只考慮它，不會換成別的")
+    suggest.add_argument("--effort", choices=EFFORT_LEVELS, help="指定思考程度，省略時依模型目錄")
     prepare = action("prepare", "建立團隊卡，分列共同唯讀、各自修改與另可唯讀的檔案，不核准也不派工")
     prepare.add_argument("--import-ref", action="append", help="作者核准的參考資料，不是指令。review_id:context_sha256，最多三份")
     prepare.add_argument("--repo", type=Path, required=True, help="目標 Git 專案根目錄")
@@ -55,9 +69,12 @@ def _team_commands(groups):
                               "unittest 和 pytest 會先列出實際執行的檔案，有主控或 Worker 可改的就不出卡")
     prepare.add_argument("--controller-file", action="append", required=True, help="主控負責修改的既有檔案，可重複")
     prepare.add_argument("--shared-file", action="append", default=[], help="共用唯讀檔案，可重複")
+    prepare.add_argument("--shared-dir", action="append", default=[], help="共用唯讀資料夾，可重複。" + _FOLDER_HELP)
     prepare.add_argument("--acceptance-only-file", action="append", default=[],
                          help="只供主控與整合驗收讀取的既有檔案，Worker 看不到，不得兼作自測，可重複。可見檔案連續三行相同會提示行號。"
                               "可以提到可見檔案和規格用詞，獨有的內容不能寫進任務、指示、發言或匯入資料")
+    prepare.add_argument("--acceptance-only-dir", action="append", default=[],
+                         help="只供主控與整合驗收讀取的資料夾，可重複，和 --shared-dir 重疊的檔案算這一邊。" + _FOLDER_HELP)
     prepare.add_argument("--workers-file", type=Path, required=True,
                          help="兩筆 Worker JSON，participant 固定填 worker-1 與 worker-2（不可自訂），另含 write_scope，可指定 depends、max_rounds、"
                               "adapter、model、effort、timeout_seconds。dev_tests 每項可用 start_round 指定起始輪次。預設為離線替身，"
@@ -147,6 +164,7 @@ def parser():
     joint_prepare.add_argument("--controller-file", action="append", required=True, help="主控負責修改的檔案，可重複")
     joint_prepare.add_argument("--worker-file", action="append", required=True, help="Worker 負責修改的檔案，可重複")
     joint_prepare.add_argument("--shared-file", action="append", default=[], help="雙方共用的唯讀檔案，可重複")
+    joint_prepare.add_argument("--shared-dir", action="append", default=[], help="雙方共用的唯讀資料夾，可重複。" + _FOLDER_HELP)
     joint_prepare.add_argument("--plan-file", type=Path, required=True,
                                help="整合後獨立驗收的測試 JSON：[{test_id, argv, cwd_relative?}]。"
                                     "unittest 和 pytest 會先列出實際執行的檔案，有主控或 Worker 可改的就不出卡")
@@ -768,6 +786,37 @@ def _confirm_decision(task_id, repo, body):
     return "interactive_terminal_confirmation"
 
 
+def _prepare_files(args, owned, prepare):
+    """Expand the chosen folders, then prepare with explicit files only and name any file that is refused."""
+    from . import scope_files
+
+    hidden = list(getattr(args, "acceptance_only_file", ()))
+    listed = [*owned, *args.shared_file, *hidden]
+    # Hidden folders first: a file in both kinds of folder must stay out of the Workers' sight.
+    more_hidden, left_out = scope_files.expand(args.repo, getattr(args, "acceptance_only_dir", ()), listed)
+    more_shared, skipped = scope_files.expand(args.repo, args.shared_dir, [*listed, *more_hidden])
+    listed += [*more_hidden, *more_shared]
+    try:
+        result = prepare([*args.shared_file, *more_shared], [*hidden, *more_hidden])
+    except (OSError, ValueError) as exc:
+        refusal = scope_files.name_refusal(args.repo, listed, exc)
+        if refusal is exc:
+            raise
+        raise refusal from None
+    rows = {row["path"]: row for row in (*left_out, *skipped)}
+    return result | dict(left_out=[rows[path] for path in sorted(rows)])
+
+
+def _suggest(config, args):
+    from .team_suggest import suggest
+
+    result = suggest(config, controller=args.controller, parts=args.parts, solo_minutes=args.solo_minutes,
+                     parallel_minutes=args.parallel_minutes, overhead_minutes=args.overhead_minutes,
+                     verify_minutes=args.verify_minutes, worker=args.worker, effort=args.effort)
+    steps = dict(controller="由主控直接完成，不用出卡", clarify="mah models", propose="mah team prepare --help")
+    return result | dict(next_step=_command_hint(steps[result["action"]], args.config))
+
+
 def team_command(manager, config, args):
     from . import team_service as service
 
@@ -783,11 +832,16 @@ def team_command(manager, config, args):
         return team_handoff.transfer(manager, **common, to=args.to, operation_id=args.operation_id,
                                      confirmation=args.confirm_controller_sha256)
     if args.action == "prepare":
-        return service.prepare(manager, args.repo, **common, task=args.task_file.read_bytes(),
-                               workers=_team_json(args.workers_file), import_refs=args.import_ref,
-                               plan=_team_json(args.plan_file), controller_files=args.controller_file,
-                               shared=args.shared_file, acceptance_only=args.acceptance_only_file,
-                               ttl_minutes=args.ttl_minutes, config=config)
+        task, workers, plan = args.task_file.read_bytes(), _team_json(args.workers_file), _team_json(args.plan_file)
+        # A malformed file is refused by the service with its own explanation.
+        owned = [path for item in (workers if isinstance(workers, list) else ()) if isinstance(item, dict)
+                 and isinstance(item.get("write_scope"), list) for path in item["write_scope"] if isinstance(path, str)]
+        return _prepare_files(
+            args, [*args.controller_file, *owned],
+            lambda shared, hidden: service.prepare(
+                manager, args.repo, **common, task=task, workers=workers, import_refs=args.import_ref, plan=plan,
+                controller_files=args.controller_file, shared=shared, acceptance_only=hidden,
+                ttl_minutes=args.ttl_minutes, config=config))
     if args.action == "status":
         return service.status(manager, **common)
     if args.action == "dispatch":
@@ -953,12 +1007,14 @@ def _joint_action(manager, config, args):
     mode = config.values["approval"]["mode"]
     if args.action == "prepare":
         plan = _json_file(args.plan_file, "驗收計畫")
-        return js.prepare(manager, storage, args.repo, task_id=task_id, task=args.task_file.read_bytes(),
-                          controller_files=args.controller_file, worker_files=args.worker_file,
-                          shared=args.shared_file, acceptance_plan=plan, ttl_minutes=args.ttl_minutes,
-                          import_refs=args.import_ref,
-                          worker_adapter=args.worker_adapter, worker_model=args.worker_model,
-                          worker_effort=args.worker_effort, timeout_seconds=args.worker_timeout, config=config)
+        task = args.task_file.read_bytes()
+        return _prepare_files(
+            args, [*args.controller_file, *args.worker_file],
+            lambda shared, _: js.prepare(
+                manager, storage, args.repo, task_id=task_id, task=task, controller_files=args.controller_file,
+                worker_files=args.worker_file, shared=shared, acceptance_plan=plan, ttl_minutes=args.ttl_minutes,
+                import_refs=args.import_ref, worker_adapter=args.worker_adapter, worker_model=args.worker_model,
+                worker_effort=args.worker_effort, timeout_seconds=args.worker_timeout, config=config))
     if args.action == "status":
         result = js.status(manager, storage, task_id)
     elif args.action == "dispatch":
@@ -1060,6 +1116,10 @@ def main(argv=None):
         config = load_config(args.config)
         for warning in config.warnings:
             print(f"警告：{warning}", file=sys.stderr)
+        if args.group == "team" and args.action == "suggest":
+            # Advice only: answered before anything opens the ledger or creates the state folder.
+            output(_suggest(config, args))
+            return 0
         if args.group == "isolation":
             from .isolation import command
 
