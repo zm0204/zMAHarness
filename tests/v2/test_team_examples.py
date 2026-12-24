@@ -21,12 +21,17 @@ class TeamExamplesTests(TeamCase):
         files = re.findall(r"^`([\w-]+\.json)`\n\n```json\n(.*?)\n```$", guide, re.M | re.S)
         self.assertEqual(len(files), guide.count("```json"))
         skill = (GUIDE.parents[1] / "SKILL.md").read_text(encoding="utf-8")
-        examples = re.findall(r'`(\{"kind":.*?\})`', skill)
-        self.assertEqual({json.loads(s)["kind"] for s in examples},
+        self.assertIn("references/team.md", skill)
+        kinds = set()
+        for _, content in files:
+            loaded = json.loads(content)
+            items = loaded if isinstance(loaded, list) else [loaded]
+            for item in items:
+                if isinstance(item, dict) and "kind" in item:
+                    kinds.add(item["kind"])
+        self.assertEqual(kinds,
                          {"requirement", "constraint", "contract", "message", "progress", "technical",
                           "ambiguity", "position", "ruling", "user_decision"})
-        for example in examples:
-            self.assertIn(example, guide)
         for name, content in files:
             (self.root / name).write_bytes(content.encode())
         workers = json.loads((self.root / "workers.json").read_bytes())

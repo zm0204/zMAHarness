@@ -49,6 +49,7 @@
 !/docs/
 !/docs/v2/
 !/docs/ROLES.md
+!/docs/OPERATIONS_AND_LIMITS.md
 !/docs/archive/
 !/docs/archive/MultiAgentHarness_V2_Final_Spec.md
 !/docs/archive/MultiAgentHarness_V2_Implementation_Plan.md
@@ -419,3 +420,4 @@
 !/tests/v2/test_cleanup_newcomer.py
 !/tests/v2/test_doctor_newcomer.py
 !/tests/v2/test_cli_help_docs.py
+!/tests/v2/test_readme_quickstart.py

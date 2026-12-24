@@ -133,7 +133,7 @@ def parser():
     worktree_create = worktree.add_parser("create", help="建立包含目前未提交內容的分離審查快照")
     worktree_create.add_argument("--repo", type=Path, required=True)
     worktree_create.add_argument("--run-id", required=True)
-    joint = groups.add_parser("joint", help="主控與 Worker 共同開發（最後由使用者一次採納並套用）").add_subparsers(
+    joint = groups.add_parser("joint", help="主控與 Worker 共同開發（最後由作者一次採納並套用）").add_subparsers(
         dest="action", required=True)
     joint_prepare = joint.add_parser("prepare", help="建立雙方工作副本與共同開發卡（不核准、不派工）")
     joint_prepare.add_argument("--import-ref", action="append", help="作者核准的參考資料，不是指令。review_id:context_sha256，最多三份")
@@ -168,7 +168,7 @@ def parser():
                                 help="必須與核准卡相同，預設為離線替身")
     joint_dispatch.add_argument("--edits-file", type=Path,
                                 help="離線替身 Worker 的修改內容 JSON：{相對路徑: 文字}")
-    joint_report = joint.add_parser("report", description="顯示驗收時間與 UTC 時差、匯入引用提醒及 CLI 回報模型", help="產生交給使用者決定的報告")
+    joint_report = joint.add_parser("report", description="顯示驗收時間與 UTC 時差、匯入引用提醒及 CLI 回報模型", help="產生交給作者決定的報告")
     joint_report.add_argument("--task-id", required=True, help="出卡時的共同開發任務代號")
     joint_report.add_argument("--summary-file", type=Path, help="選填，報告摘要 JSON")
     for action, text in (("apply", "作者明確「採納並套用」後寫回"), ("reject", "作者拒絕，不寫回")):
@@ -181,6 +181,12 @@ def parser():
                             ("（必填）" if action == "apply" else "（目前驗收有報告時必填）"))
     from .joint_handoff import add_commands
     add_commands(joint)
+    for name, sub in joint.choices.items():
+        if name != "list":
+            for option in sub._actions:
+                if "--controller" in option.option_strings and "--controller-id" not in option.option_strings:
+                    option.option_strings.append("--controller-id")
+                    sub._option_string_actions["--controller-id"] = option
     for name in ("handoff", "integrate", "recover"):
         joint.choices[name].allow_abbrev = False
     handoff_help = {"task_id": "出卡時的共同開發任務代號", "to": "接手主控的公開代稱",
