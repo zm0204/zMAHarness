@@ -2,6 +2,8 @@
 !/mah/worker_result.py
 !/tests/v2/test_worker_result.py
 !/tests/v2/test_worker_result_flows.py
+!/tests/v2/test_single_approval.py
+!/tests/v2/fixtures/approval-f583110.json
 !/mah/team_service.py
 !/mah/team_dev_tests.py
 !/tests/v2/test_team_dev_tests.py

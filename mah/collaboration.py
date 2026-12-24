@@ -713,6 +713,7 @@ def propose_joint_task(manager, pair, *, task, model="offline-double", effort="l
         "joint_task": {
             "version": 1,
             "task_id": pair.task_id,
+            "task": task.decode("utf-8"),
             "baseline": pair.baseline,
             "pair_receipt_sha256": pair.receipt_sha256,
             "shared_visibility": pair.shared_visibility,

@@ -16,7 +16,7 @@ from uuid import uuid4
 from .adapters.registry import WRITE_PROFILES, create_adapter, dispatchable_names, has_factory, policy_for
 from .config import DEFAULTS, _local_path, adapter_enabled, load_config
 from .context_bundle import bundle_manifest, check_bundle, prepare_bundle, prepare_worktree
-from .delegate_card import delegate_card_text
+from .delegate_card import delegate_card_text, delegate_card_view
 from .delegate_prepare import check_t5_cooldown, check_write_version, claude_write_adapter
 from .ledger import (BRAND_NAME, DELEGATE_TEMPLATE, DESKTOP_APPROVAL_EVIDENCE, DISPATCH_SCOPE_FIELDS, IDENTIFIER,
                      READ_ONLY_TEMPLATES, RUN_ID, SHA256, SNAPSHOT_HEAD_FIELD, SUGGESTION_CARD_TITLE, TARGET_ID,
@@ -492,7 +492,10 @@ def show_card(card, database=None):
     if DELEGATE_TEMPLATE in content["allowed_templates"] and "delivery_scope" in content:
         if (content["trigger_ids"], content["prepare_mode"]) not in ((["T4"], "card"), (["T5"], "explicit")):
             raise LedgerError(2, "委派實作需要 T4 或 T5 派工與綁定範圍")
-        print(delegate_card_text(content, database=database))
+        view = delegate_card_view(content, database)
+        print(view["card_text"])
+        if "task_notice" in view:
+            print(view["task_notice"])
         return
     targets = "；".join(f"{target['adapter']} / {target['model']} / {target['effort_max']}"
                        for target in content["allowed_targets"])

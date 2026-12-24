@@ -173,6 +173,14 @@ def bound_scope(content, card_sha256):
     return scope
 
 
+def check_card_task(content):
+    """A single-Worker card that carries its task shows exactly the bytes its approval binds."""
+    joint = (content.get("delivery_scope") or {}).get("joint_task")
+    if isinstance(joint, dict) and joint.get("version") == 1 and "task" in joint:
+        if not isinstance(joint["task"], str) or digest(joint["task"]) != content.get("task_sha256"):
+            raise LedgerError(10, "卡片上的任務原文與雜湊不符，沒有核准也沒有派工。請重新出卡")
+
+
 def _team_kind(content):
     joint = content.get("delivery_scope", {}).get("joint_task")
     if isinstance(joint, dict) and joint.get("version") == 2:
@@ -513,6 +521,7 @@ class GrantLedger:
                 from .acceptance_paths import check
                 check(joint["integration_acceptance_plan"],
                       [*joint["controller"]["write_scope"], *joint["worker"]["write_scope"]], joint["shared"])
+            check_card_task(data)
             if joint["task_id"] != task_key:
                 raise LedgerError(2, "任務代號與卡片不符")
             for row in db.execute("SELECT content_json FROM cards WHERE task_key=? COLLATE NOCASE", (task_key,)):
@@ -575,6 +584,7 @@ class GrantLedger:
                 and compare_digest(digest(card["content_json"]), content_sha256)):
             raise LedgerError(10, "Card hash does not match")
         content = json.loads(card["content_json"])
+        check_card_task(content)
         joint = content.get("delivery_scope", {}).get("joint_task", {})
         if joint and "imports" in joint:
             from .import_context import resolve

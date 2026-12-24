@@ -55,7 +55,7 @@ Worker 的說明、備註、風險、留言和失敗診斷若原樣回引完整�
 
    設定檔 `[approval]` 的 `grant_ttl_minutes` 是授權期限上限。`prepare` 預設 120 分鐘，從核准時起算。可加 `--ttl-minutes 60` 指定分鐘數。若上限低於 120，需明確指定不超過上限的正整數。
 
-   把完整的 `card_text` 給使用者看，包含專案路徑、有效期限、分工、可讀寫範圍、Worker 逾時、驗收指令與工作目錄，以及真實 Worker 的 Adapter、模型、effort 和 CLI 版本。可用 `mah card show <card_id>` 重看相同卡面。停下來等這張卡的核准。拒絕就不派工。
+   把完整的 `card_text` 給使用者看，包含會逐字送給 Worker 的任務原文、專案路徑、有效期限、分工、可讀寫範圍、Worker 逾時、驗收指令與工作目錄，以及真實 Worker 的 Adapter、模型、effort 和 CLI 版本。可用 `mah card show <card_id>` 重看相同卡面。舊版建立的卡沒有保存任務原文，會另附 `task_notice`，請連同任務檔一起給使用者看。停下來等這張卡的核准。拒絕就不派工。
 
 3. 使用者同意這張卡且設定允許對話核准時，記錄一次對話核准。若設定為 `manual_cli`，改由使用者在互動終端執行同一指令並將 `--via` 改為 `manual_cli`，親手輸入確認碼。
 

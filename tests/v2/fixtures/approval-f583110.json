@@ -1,0 +1,269 @@
+{
+ "cards": {
+  "joint-claude": {
+   "card_text": "【zMAHarness 共同開發】\n【專案】C:/example/repo\n【任務】joint-test\n【有效期限】核准後有效 120 分鐘\n【主控負責】api.txt\n【Worker 負責】answer.txt\n【共用唯讀】shared.txt\n【規模上限】20 個變更檔案、2,000 行新增與刪除合計、1,048,576 位元組每檔、5,242,880 位元組變更檔案合計、1,048,576 位元組修補檔\n【檢查政策】核心檢查。未做外掛程式分析\n【Worker】claude-print / sonnet / low\n【Claude CLI 版本】2.1.336\n【Worker 逾時】180 秒\n【Worker 可讀不可改】api.txt、shared.txt\n【授權限制】僅派工 1 次，Worker 只能修改自己負責的檔案，不能執行指令或連網\n【整合】由 mah 本機確定性整合，不送任何模型\n【整合後獨立驗收】both（工作目錄 .）[\"python\", \"-I\", \"-B\", \"-c\", \"from pathlib import Path; assert Path('api.txt').read_bytes() == b'new\\\\n' and Path('answer.txt').read_bytes() == b'42\\\\n'\"]　測試在你的電腦上執行，沒有隔離\n【最後決定】驗收後出一份報告，由你一次決定「採納並套用」或拒絕。沒有你的決定不會寫回",
+   "content_json": "{\"allowed_targets\":[{\"adapter\":\"claude-print\",\"effort_max\":\"low\",\"model\":\"sonnet\"}],\"allowed_templates\":[\"delegate-implement\"],\"card_id\":\"joint-7ca3b5c4a1ef4511\",\"delivery_scope\":{\"acceptance_plan\":[],\"cli_version\":\"2.1.336\",\"joint_task\":{\"baseline\":\"7557f3549466389b8370b0844605c5f20ae4ad889b325d26dbd68ddaa1e9f4b9\",\"controller\":{\"receipt_sha256\":\"35ab24842fe49ccf0402aca2fb1362129b8ff3de463317592338ede3d28c8a25\",\"run_id\":\"controller-46f134edcc99422bbba97ef9868691bf\",\"write_scope\":[\"api.txt\"]},\"integration_acceptance_plan\":[{\"argv\":[\"python\",\"-I\",\"-B\",\"-c\",\"from pathlib import Path; assert Path('api.txt').read_bytes() == b'new\\\\n' and Path('answer.txt').read_bytes() == b'42\\\\n'\"],\"cwd_relative\":\".\",\"environment_policy_sha256\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"test_id\":\"both\"}],\"pair_receipt_sha256\":\"2f2685a605883186f5a3b00bc044adca28e679dbdff14811cd57fe92211981c3\",\"shared\":[\"shared.txt\"],\"shared_visibility\":true,\"task_id\":\"joint-test\",\"version\":1,\"worker\":{\"receipt_sha256\":\"034b1fccc615984febab2f858eb6220ddc48f692d51976e82a877792a1aa46cd\",\"run_id\":\"worker-612049d7f0934a02919d8f4dc0c7396a\",\"write_scope\":[\"answer.txt\"]}},\"limits\":{\"max_after_file_bytes\":1048576,\"max_after_total_bytes\":5242880,\"max_changed_lines\":2000,\"max_changed_paths\":20,\"max_patch_bytes\":1048576},\"policy\":{\"core_version\":\"directory-v1\",\"kind\":\"diff\",\"limits\":{\"max_after_file_bytes\":1048576,\"max_after_total_bytes\":5242880,\"max_changed_lines\":2000,\"max_changed_paths\":20,\"max_patch_bytes\":1048576},\"module_roots\":[],\"modules\":[]},\"profile\":\"claude-write-v1\",\"read_scope\":[\"api.txt\",\"shared.txt\"],\"snapshot\":{\"receipt_sha256\":\"034b1fccc615984febab2f858eb6220ddc48f692d51976e82a877792a1aa46cd\",\"repo\":\"C:/example/repo\",\"run_id\":\"worker-612049d7f0934a02919d8f4dc0c7396a\",\"runs_root\":\"C:/example/state/runs\",\"worktree_root\":\"C:/example/state/joint/pair-joint-test/work\"},\"workspace_format\":\"directory-v1\",\"write_scope\":{\"answer.txt\":\"modify\"}},\"max_dispatches\":1,\"prepare_mode\":\"explicit\",\"repo_root\":\"C:/example/repo\",\"task_key\":\"joint-test\",\"task_sha256\":\"17a9a8e474af1aa29c1bf05da5725f3dc0baf9ba240a788abd189ca66e1f26ec\",\"timeout_seconds\":180,\"trigger_ids\":[\"T5\"],\"ttl_minutes\":120,\"workspace_identity\":[15170089912125639819,1688849862275175],\"workspace_path\":\"C:/example/state/joint/pair-joint-test/work/worker-612049d7f0934a02919d8f4dc0c7396a\"}",
+   "content_sha256": "aa51332df5f6ad8e0f2f3d3d0c1cbad4d2ef954e5578ea00bc38ba020fade482"
+  },
+  "joint-codex": {
+   "card_text": "【zMAHarness 共同開發】\n【專案】C:/example/source\n【任務】sample\n【有效期限】核准後有效 120 分鐘\n【主控負責】main.txt\n【Worker 負責】one.txt、two.txt\n【共用唯讀】無\n【規模上限】20 個變更檔案、2,000 行新增與刪除合計、1,048,576 位元組每檔、5,242,880 位元組變更檔案合計、1,048,576 位元組修補檔\n【檢查政策】核心檢查。未做外掛程式分析\n【Worker】codex-exec / gpt-5.6-luna / low\n【Codex CLI 版本】0.169.0\n【提案式 Worker】只收到卡上列出的檔案內容，沒有工具，不能執行指令。修改由 mah 檢查後套用，有一筆不合格就整輪不採用。任務和檔案內容會送到 OpenAI（透過 Codex CLI，使用 ChatGPT 登入）\n【Worker 逾時】180 秒\n【Worker 可讀不可改】main.txt\n【授權限制】僅派工 1 次，Worker 只能修改自己負責的檔案，不能執行指令或連網\n【整合】由 mah 本機確定性整合，不送任何模型\n【整合後獨立驗收】smoke（工作目錄 .）[\"python\", \"-I\", \"-B\", \"-c\", \"pass\"]　測試在你的電腦上執行，沒有隔離\n【最後決定】驗收後出一份報告，由你一次決定「採納並套用」或拒絕。沒有你的決定不會寫回",
+   "content_json": "{\"allowed_targets\":[{\"adapter\":\"codex-exec\",\"effort_max\":\"low\",\"model\":\"gpt-5.6-luna\"}],\"allowed_templates\":[\"delegate-implement\"],\"card_id\":\"joint-481dce58723d4476\",\"delivery_scope\":{\"acceptance_plan\":[],\"cli_version\":\"0.169.0\",\"joint_task\":{\"baseline\":\"669f24bbf3e48c1b8f7625bad824ba8ef7652c5dca030570f6b69351b4648c82\",\"controller\":{\"receipt_sha256\":\"a08c238d1080808fe5a4d75b3fe47e7286c37e19eef31e66993b9907bf840892\",\"run_id\":\"controller-443cf6f343d24d9e92f8b501450af73f\",\"write_scope\":[\"main.txt\"]},\"integration_acceptance_plan\":[{\"argv\":[\"python\",\"-I\",\"-B\",\"-c\",\"pass\"],\"cwd_relative\":\".\",\"environment_policy_sha256\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"test_id\":\"smoke\"}],\"pair_receipt_sha256\":\"7f6cee482fc8a5a6b2b1e332b758d4a7000dca0e2c25bc22551e4b1fccf78550\",\"shared\":[],\"shared_visibility\":true,\"task_id\":\"sample\",\"version\":1,\"worker\":{\"receipt_sha256\":\"d108ac1fe55981f0339940ab234afc82cb6ef4e83f390b1064f95c6f579ad0a7\",\"run_id\":\"worker-7d10766275314bf8a0038d8aa276ebc3\",\"write_scope\":[\"one.txt\",\"two.txt\"]}},\"limits\":{\"max_after_file_bytes\":1048576,\"max_after_total_bytes\":5242880,\"max_changed_lines\":2000,\"max_changed_paths\":20,\"max_patch_bytes\":1048576},\"policy\":{\"core_version\":\"directory-v1\",\"kind\":\"diff\",\"limits\":{\"max_after_file_bytes\":1048576,\"max_after_total_bytes\":5242880,\"max_changed_lines\":2000,\"max_changed_paths\":20,\"max_patch_bytes\":1048576},\"module_roots\":[],\"modules\":[]},\"profile\":\"proposal-write-v1\",\"read_scope\":[\"main.txt\"],\"snapshot\":{\"receipt_sha256\":\"d108ac1fe55981f0339940ab234afc82cb6ef4e83f390b1064f95c6f579ad0a7\",\"repo\":\"C:/example/source\",\"run_id\":\"worker-7d10766275314bf8a0038d8aa276ebc3\",\"runs_root\":\"C:/example/state/runs\",\"worktree_root\":\"C:/example/state/joint/pair-sample/work\"},\"workspace_format\":\"directory-v1\",\"write_scope\":{\"one.txt\":\"modify\",\"two.txt\":\"modify\"}},\"max_dispatches\":1,\"prepare_mode\":\"explicit\",\"repo_root\":\"C:/example/source\",\"task_key\":\"sample\",\"task_sha256\":\"734af85c176c244e3f6fe5185c39fda5acacf52c2efa79c77004ea4d89d92214\",\"timeout_seconds\":180,\"trigger_ids\":[\"T5\"],\"ttl_minutes\":120,\"workspace_identity\":[15170089912125639819,1970324838985829],\"workspace_path\":\"C:/example/state/joint/pair-sample/work/worker-7d10766275314bf8a0038d8aa276ebc3\"}",
+   "content_sha256": "54eb68c7e5633c3aec5da498cf032b3312d2167117b696bf230e4490e8a4f8aa"
+  },
+  "joint-fake": {
+   "card_text": "【zMAHarness 共同開發】\n【專案】C:/example/source\n【任務】review\n【有效期限】核准後有效 120 分鐘\n【主控負責】src/api.py\n【Worker 負責】ui.py\n【共用唯讀】contract.txt\n【規模上限】20 個變更檔案、2,000 行新增與刪除合計、1,048,576 位元組每檔、5,242,880 位元組變更檔案合計、1,048,576 位元組修補檔\n【檢查政策】核心檢查。未做外掛程式分析\n【Worker】fake / offline-double / low\n【Claude CLI 版本】不適用\n【Worker 逾時】60 秒\n【Worker 可讀不可改】contract.txt、src/api.py\n【授權限制】僅派工 1 次，Worker 只能修改自己負責的檔案，不能執行指令或連網\n【整合】由 mah 本機確定性整合，不送任何模型\n【整合後獨立驗收】smoke（工作目錄 .）[\"python\", \"-I\", \"-B\", \"-c\", \"pass\"]　測試在你的電腦上執行，沒有隔離\n【最後決定】驗收後出一份報告，由你一次決定「採納並套用」或拒絕。沒有你的決定不會寫回",
+   "content_json": "{\"allowed_targets\":[{\"adapter\":\"fake\",\"effort_max\":\"low\",\"model\":\"offline-double\"}],\"allowed_templates\":[\"delegate-implement\"],\"card_id\":\"joint-9b89ec22b0654a98\",\"delivery_scope\":{\"acceptance_plan\":[],\"joint_task\":{\"baseline\":\"36ae53eb26fb2afecee4edd285ee6204f67902551cbd0ef945f3cc7af18f33c7\",\"controller\":{\"receipt_sha256\":\"cdc9d6b5e66eb0fd36ece0d3e011142ced36626275e18802678809822996150b\",\"run_id\":\"controller-70dbed98510c498aa924c524e6abb60b\",\"write_scope\":[\"src/api.py\"]},\"integration_acceptance_plan\":[{\"argv\":[\"python\",\"-I\",\"-B\",\"-c\",\"pass\"],\"cwd_relative\":\".\",\"environment_policy_sha256\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"test_id\":\"smoke\"}],\"pair_receipt_sha256\":\"50355d2ddc7f211a5084e6fc4030f5c7894318491845a458cff3f905fe382d14\",\"shared\":[\"contract.txt\"],\"shared_visibility\":true,\"task_id\":\"review\",\"version\":1,\"worker\":{\"receipt_sha256\":\"d3db3f90ec3291984b1d8a72db39b933422cf3e9522f44d6229b54194863f2e3\",\"run_id\":\"worker-3cfca952f8ab442a8b0329c42ca576a1\",\"write_scope\":[\"ui.py\"]}},\"limits\":{\"max_after_file_bytes\":1048576,\"max_after_total_bytes\":5242880,\"max_changed_lines\":2000,\"max_changed_paths\":20,\"max_patch_bytes\":1048576},\"policy\":{\"core_version\":\"directory-v1\",\"kind\":\"diff\",\"limits\":{\"max_after_file_bytes\":1048576,\"max_after_total_bytes\":5242880,\"max_changed_lines\":2000,\"max_changed_paths\":20,\"max_patch_bytes\":1048576},\"module_roots\":[],\"modules\":[]},\"profile\":\"offline-joint-v1\",\"read_scope\":[\"contract.txt\",\"src/api.py\"],\"snapshot\":{\"receipt_sha256\":\"d3db3f90ec3291984b1d8a72db39b933422cf3e9522f44d6229b54194863f2e3\",\"repo\":\"C:/example/source\",\"run_id\":\"worker-3cfca952f8ab442a8b0329c42ca576a1\",\"runs_root\":\"C:/example/state/runs\",\"worktree_root\":\"C:/example/state/joint/pair-review/work\"},\"workspace_format\":\"directory-v1\",\"write_scope\":{\"ui.py\":\"modify\"}},\"max_dispatches\":1,\"prepare_mode\":\"explicit\",\"repo_root\":\"C:/example/source\",\"task_key\":\"review\",\"task_sha256\":\"d82ef8c90605e9cb00471708279d4ac0d177f2c8936599dac9abe01c04870c87\",\"timeout_seconds\":60,\"trigger_ids\":[\"T5\"],\"ttl_minutes\":120,\"workspace_identity\":[15170089912125639819,1970324838985839],\"workspace_path\":\"C:/example/state/joint/pair-review/work/worker-3cfca952f8ab442a8b0329c42ca576a1\"}",
+   "content_sha256": "4633affffa88799fd10b1527d5b25dcc242e336e506094c480855ec6c15df172"
+  },
+  "joint-integration": {
+   "card_text": "【zMAHarness 共同開發整合卡】\n【專案】C:/example/source\n【任務】review\n【有效期限】核准後有效 60 分鐘\n【主控負責】src/api.py\n【Worker 負責】ui.py\n【共用唯讀】contract.txt\n【規模上限】20 個變更檔案、2,000 行新增與刪除合計、1,048,576 位元組每檔、5,242,880 位元組變更檔案合計、1,048,576 位元組修補檔\n【檢查政策】核心檢查。未做外掛程式分析\n【整合逾時】60 秒\n【授權限制】僅在本機整合 1 次，不重派 Worker\n【整合】由 mah 本機確定性整合，不送任何模型\n【整合後獨立驗收】smoke（工作目錄 .）[\"python\", \"-I\", \"-B\", \"-c\", \"pass\"]　測試在你的電腦上執行，沒有隔離\n【最後決定】驗收後出一份報告，由你一次決定「採納並套用」或拒絕。沒有你的決定不會寫回",
+   "content_json": "{\"allowed_targets\":[{\"adapter\":\"fake\",\"effort_max\":\"low\",\"model\":\"mah-integrator\"}],\"allowed_templates\":[\"delegate-implement\"],\"card_id\":\"joint-int-6b29c35b8ae64440\",\"delivery_scope\":{\"acceptance_plan\":[{\"argv\":[\"python\",\"-I\",\"-B\",\"-c\",\"pass\"],\"cwd_relative\":\".\",\"environment_policy_sha256\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"test_id\":\"smoke\"}],\"joint_task\":{\"baseline\":\"36ae53eb26fb2afecee4edd285ee6204f67902551cbd0ef945f3cc7af18f33c7\",\"controller\":{\"write_scope\":[\"src/api.py\"]},\"integrated\":true,\"integrated_review_path\":\"C:/example/state/joint/pair-review/review-archive/review\",\"integrated_review_sha256\":\"704e2cfb2030325aaf8d7cbf3ad801edf21554b89faeeb48e05b30b62b32b41b\",\"integrated_task_sha256\":\"d82ef8c90605e9cb00471708279d4ac0d177f2c8936599dac9abe01c04870c87\",\"joint_card_id\":\"joint-9b89ec22b0654a98\",\"joint_card_sha256\":\"22a5c9f9f380324dfd743272010deea5d512d45e511e6cad983834c9bd8d3a1b\",\"joint_grant_id\":\"c6bac9153bd742c295530c6c8ba119de\",\"shared\":[\"contract.txt\"],\"task_id\":\"review\",\"version\":1,\"worker\":{\"write_scope\":[\"ui.py\"]}},\"limits\":{\"max_after_file_bytes\":1048576,\"max_after_total_bytes\":5242880,\"max_changed_lines\":2000,\"max_changed_paths\":20,\"max_patch_bytes\":1048576},\"policy\":{\"core_version\":\"directory-v1\",\"kind\":\"diff\",\"limits\":{\"max_after_file_bytes\":1048576,\"max_after_total_bytes\":5242880,\"max_changed_lines\":2000,\"max_changed_paths\":20,\"max_patch_bytes\":1048576},\"module_roots\":[],\"modules\":[]},\"profile\":\"offline-fake-v1\",\"read_scope\":[\"contract.txt\"],\"snapshot\":{\"receipt_sha256\":\"2ce23d5bf3fa17ef5ecd790a1785d6f2aa5d91041e43f4baf7c3b28e66c09fa7\",\"repo\":\"C:/example/source\",\"run_id\":\"integrated-601026926a0348688b8a54cf2751c9da\",\"runs_root\":\"C:/example/state/runs\",\"worktree_root\":\"C:/example/state/joint/pair-review/integrated-work\"},\"workspace_format\":\"directory-v1\",\"write_scope\":{\"src/api.py\":\"modify\",\"ui.py\":\"modify\"}},\"max_dispatches\":1,\"prepare_mode\":\"explicit\",\"repo_root\":\"C:/example/source\",\"task_key\":\"review\",\"task_sha256\":\"05cfd19a5dbdb987f88f6ba3c876b7b8620354d603fcbdd9104a65fa129427f6\",\"timeout_seconds\":60,\"trigger_ids\":[\"T5\"],\"ttl_minutes\":60,\"workspace_identity\":[15170089912125639819,1688849862275324],\"workspace_path\":\"C:/example/state/joint/pair-review/integrated-work/integrated-601026926a0348688b8a54cf2751c9da\"}",
+   "content_sha256": "5c5ad39b8c1706793db62956f5d0eab6a9ab8a5ea96582f01fc81ebc556aef8d"
+  },
+  "team-fake": {
+   "card_text": "【zMAHarness 共同開發團隊卡】\n【專案】C:/example/source\n【任務】sample · Update the three files.\n【有效期限】核准後有效 120 分鐘\n【主控負責】main.txt\n【兩位 Worker 共同唯讀】main.txt\n【worker-1】fake · 模型 offline-double · 思考程度 low · CLI 版本 不適用（離線替身）\n負責修改　one.txt\n另可讀不可改　two.txt\n不必等其他人，最多 2 輪，單輪逾時 60 秒\n【worker-2】fake · 模型 offline-double · 思考程度 low · CLI 版本 不適用（離線替身）\n負責修改　two.txt\n另可讀不可改　one.txt\n不必等其他人，最多 2 輪，單輪逾時 60 秒\n【派工上限】兩位 Worker 可以同時執行，每人一次一輪，合計最多 4 次。兩位同時開始且各輪緊接執行時，Worker 最長 120 秒，含本機整合最長 180 秒。依序執行含整合最長 300 秒。以上不含準備與收件等待，仍受授權期限限制。\n【費用】事前未知，依 CLI 回報。兩位 Worker 使用同一家服務時，額度可能共用。若使用同一帳號，同時執行會一起消耗額度。\n【權限】Worker 只能修改自己負責的既有檔案，不能新增或刪除檔案、執行指令或連網\n【規模上限】20 個變更檔案、2,000 行新增與刪除合計、1,048,576 位元組每檔、5,242,880 位元組變更檔案合計、1,048,576 位元組修補檔\n【檢查政策】核心檢查。未做外掛程式分析\n【每輪指示】主控每一輪可以附上指示和討論，但不能改變任務原文、檔案範圍和輪數。\n【核准後】每一輪派工和整合都不再詢問。一輪失敗，整個團隊就停下，不會自動重試\n【仍由你決定】釐清有歧義的需求、變更範圍、最後是否採納並套用。未經你同意不會寫回專案\n【整合】由 mah 在本機執行一次，最長 60 秒，不送任何模型\n【整合後獨立驗收】smoke（工作目錄 .）[\"npm\", \"test\"]　測試在你的電腦上執行，沒有隔離",
+   "content_json": "{\"allowed_targets\":[{\"adapter\":\"fake\",\"effort_max\":\"low\",\"model\":\"offline-double\"},{\"adapter\":\"fake\",\"effort_max\":\"low\",\"model\":\"offline-double\"}],\"allowed_templates\":[\"delegate-implement\"],\"card_id\":\"team-0cc44586d936c277748b42528fa74c2b35e29858ee9faf15\",\"delivery_scope\":{\"joint_task\":{\"baseline\":\"962404924ba86b1865e2737b9faa1ee786596bfb220d5570507b6c6897ba4da4\",\"controller\":{\"receipt_sha256\":\"f18c4349ea4ac551b8012295a49aca75c1c36ce25f1485679506977aaa7d4f9c\",\"run_id\":\"controller-eb379feb37284e178204103e30a6d7e4\",\"write_scope\":[\"main.txt\"]},\"integration_acceptance_plan\":[{\"argv\":[\"npm\",\"test\"],\"cwd_relative\":\".\",\"environment_policy_sha256\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"test_id\":\"smoke\"}],\"integration_timeout_seconds\":60,\"kind\":\"team\",\"max_task_bytes\":32768,\"parallel_rounds\":true,\"shared\":[],\"task\":\"Update the three files.\",\"task_id\":\"sample\",\"version\":2,\"workers\":[{\"adapter\":\"fake\",\"depends\":[],\"effort\":\"low\",\"max_rounds\":2,\"model\":\"offline-double\",\"participant\":\"worker-1\",\"profile\":\"offline-joint-v1\",\"timeout_seconds\":60,\"write_scope\":[\"one.txt\"]},{\"adapter\":\"fake\",\"depends\":[],\"effort\":\"low\",\"max_rounds\":2,\"model\":\"offline-double\",\"participant\":\"worker-2\",\"profile\":\"offline-joint-v1\",\"timeout_seconds\":60,\"write_scope\":[\"two.txt\"]}]},\"limits\":{\"max_after_file_bytes\":1048576,\"max_after_total_bytes\":5242880,\"max_changed_lines\":2000,\"max_changed_paths\":20,\"max_patch_bytes\":1048576},\"policy\":{\"core_version\":\"directory-v1\",\"kind\":\"diff\",\"limits\":{\"max_after_file_bytes\":1048576,\"max_after_total_bytes\":5242880,\"max_changed_lines\":2000,\"max_changed_paths\":20,\"max_patch_bytes\":1048576},\"module_roots\":[],\"modules\":[]}},\"max_dispatches\":4,\"prepare_mode\":\"explicit\",\"repo_root\":\"C:/example/source\",\"task_key\":\"sample\",\"trigger_ids\":[\"T5\"],\"ttl_minutes\":120}",
+   "content_sha256": "e549cc76b01ff1f29dc75c2995cfa1ba0ca0e8f4355fded744e3ddbf6d16786e"
+  }
+ },
+ "reports": {
+  "joint-objection": {
+   "receipt": {
+    "acceptance": {
+     "actual_manifest_sha256": "1a2f8a0f5a7ed90fc86c7cf0e3c31ccca0788475bcc6620132c5e74f29a4cd14",
+     "actual_modes_sha256": "6b8611b9e88008a976b3c9165338696dbedb237aa41bca47c3ba337c078bfbe2",
+     "confirmed": true,
+     "expires_at": "2026-12-20T00:30:00.000000+00:00",
+     "frozen": true,
+     "gate_sha256": "05355c13316905ceffc11441ebcaf8101a14539fbc8de45f8fe7bc86491dff94",
+     "kind": "independent_acceptance",
+     "plan_sha256": "d38bf427e57e1601c0fd143f7dcfb388897eadc4a55de701de958e8b7f7fe989",
+     "subject_sha256": "896810a8cc01fee26873360dc470489c33baebae2d4f9b91c4186b3661bc92b1",
+     "tests": [
+      {
+       "exit_code": 0,
+       "spec_sha256": "e0dbb3304bde33c1b5da7fa3176177c9e33d559594f9ea02d854bd708879a424",
+       "status": "passed",
+       "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+       "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+       "test_id": "smoke"
+      }
+     ],
+     "verification_receipt_sha256": "03d42aed3aaef7c6e47a6bebbd88f5d44993cb98b646b98e8bdbba54cca64ff2",
+     "verified_at": "2026-12-20T00:00:00.000000+00:00"
+    },
+    "acceptance_execution": "local_unisolated",
+    "acceptance_plan": {
+     "smoke": "e0dbb3304bde33c1b5da7fa3176177c9e33d559594f9ea02d854bd708879a424"
+    },
+    "acceptance_sha256": "44d52d3d429cfba0267d7abcd2164c7612ff7951a5217d7c6e313bedcc0c17af",
+    "blockers": [],
+    "format": "joint-report-v1",
+    "gate": {
+     "check": {
+      "category": null,
+      "check_id": "4e714268a7f14c4b8e493fca9b40db47",
+      "check_receipt_sha256": "e4cc16df06e90227303d12c9c83aa14b31b306063fb2a787439be2ecb90a2764",
+      "core_checks": {
+       "integrity": true,
+       "paths": true,
+       "scope": true,
+       "secret_patterns": true,
+       "size": true
+      },
+      "finding_ids": [],
+      "subject_sha256": "896810a8cc01fee26873360dc470489c33baebae2d4f9b91c4186b3661bc92b1",
+      "validity": "valid",
+      "verdict": "READY"
+     },
+     "override": null
+    },
+    "gate_sha256": "05355c13316905ceffc11441ebcaf8101a14539fbc8de45f8fe7bc86491dff94",
+    "plan_sha256": "d38bf427e57e1601c0fd143f7dcfb388897eadc4a55de701de958e8b7f7fe989",
+    "reported_at": "2026-12-20T00:00:00.000000+00:00",
+    "subject": {
+     "base_manifest_sha256": "f6a2991ed08064944f865cd5a73346ab886dde8101d7f6db97a86706ee2fd679",
+     "candidate_manifest_sha256": "1a2f8a0f5a7ed90fc86c7cf0e3c31ccca0788475bcc6620132c5e74f29a4cd14",
+     "candidate_modes_sha256": "6b8611b9e88008a976b3c9165338696dbedb237aa41bca47c3ba337c078bfbe2",
+     "candidate_patch_sha256": "9433afc11e91e92afbf6b147c7afc31297963c4c090581bd15317929e71d4867",
+     "candidate_sha256": "704e2cfb2030325aaf8d7cbf3ad801edf21554b89faeeb48e05b30b62b32b41b",
+     "controller_patch_sha256": "3fe91bb9f8f3b49f028f4e9200de9b8fd46b973d30c4279afcef141731d37ddb",
+     "controller_run_id": "controller-70dbed98510c498aa924c524e6abb60b",
+     "source_head": "0c57401ce1966b2caf2b6b85f39cb6ce61c49da7",
+     "source_sha256": "36ae53eb26fb2afecee4edd285ee6204f67902551cbd0ef945f3cc7af18f33c7",
+     "task_id": "review",
+     "task_sha256": "d82ef8c90605e9cb00471708279d4ac0d177f2c8936599dac9abe01c04870c87",
+     "worker_patch_sha256": "6db7a568b2f12351e2f12184314aaf78188a0aaedc943c247349b0c0b4f6219c",
+     "worker_receipt_sha256": "398e49c19a1bab537ac5cd8844cb8b654edb8556538fedbf979f47e6670f0236",
+     "worker_run_id": "worker-3cfca952f8ab442a8b0329c42ca576a1"
+    },
+    "subject_sha256": "896810a8cc01fee26873360dc470489c33baebae2d4f9b91c4186b3661bc92b1",
+    "summary": {
+     "controller": {
+      "changes": [
+       "修改 src/api.py"
+      ],
+      "cost_usd": null,
+      "duration_seconds": null,
+      "goal": "修改 src/api.py",
+      "self_tests": [],
+      "total_tokens": null
+     },
+     "cost_usd": null,
+     "duration_seconds": 0.0,
+     "goal": "共同開發任務 review",
+     "integration": {
+      "cost_usd": null,
+      "duration_seconds": 0.0,
+      "total_tokens": null
+     },
+     "objections": [
+      "欄位順序待確認"
+     ],
+     "risks": [],
+     "total_tokens": null,
+     "unknowns": [
+      "主控沒有獨立的執行紀錄，缺少完整用量與費用"
+     ],
+     "worker": {
+      "changes": [
+       "修改 ui.py"
+      ],
+      "cost_usd": null,
+      "duration_basis": "launch_to_delivery",
+      "duration_seconds": 0.0,
+      "goal": "修改 ui.py",
+      "self_tests": [],
+      "total_tokens": null
+     }
+    },
+    "text_sha256": "80c8c5e67d3dd400deffe7d9e38569d231328bc0e69ad74d7012a2606a67bc58",
+    "time_offsets": {
+     "expires_at": 480,
+     "reported_at": 480,
+     "verified_at": 480
+    }
+   },
+   "report_sha256": "b4f0c520a0aaf57d11c5d4c1a96e8e0fb6ce0042ac4d60d7edbaaac33db56dae",
+   "text": "【共同任務交付報告】review　2026-12-20 08:00:00（UTC+8）\n共同開發任務 review\n出報告時已通過檢核，等待使用者最終決定\n\n【共同基準與整合結果】\n來源提交 0c57401ce1966b2caf2b6b85f39cb6ce61c49da7\n基準清單 f6a2991ed08064944f865cd5a73346ab886dde8101d7f6db97a86706ee2fd679\n候選收據 704e2cfb2030325aaf8d7cbf3ad801edf21554b89faeeb48e05b30b62b32b41b\n整合修補檔 9433afc11e91e92afbf6b147c7afc31297963c4c090581bd15317929e71d4867\n\n【主控】controller-70dbed98510c498aa924c524e6abb60b\n目標　修改 src/api.py\n  • 修改 src/api.py\n修補檔 3fe91bb9f8f3b49f028f4e9200de9b8fd46b973d30c4279afcef141731d37ddb\n開發自測（不列入驗收）　無紀錄\n時間 未知　用量 未知　成本 未知\n\n【Worker】worker-3cfca952f8ab442a8b0329c42ca576a1\n目標　修改 ui.py\n  • 修改 ui.py\n修補檔 6db7a568b2f12351e2f12184314aaf78188a0aaedc943c247349b0c0b4f6219c\n開發自測（不列入驗收）　無紀錄\n時間 0.0 秒　用量 未知　成本 未知\nWorker 用時從啟動算到交付完成，包含等待收件與檢查的時間。\n\n【本機整合】\n時間 0.0 秒　用量 未知　成本 未知\n\n【安全閘門】\n檢查 4e714268a7f14c4b8e493fca9b40db47（有效）　原始結果 READY　阻擋原因 無\n完整性通過、路徑通過、範圍通過、大小通過、敏感字串通過\n高風險與嚴重發現　無\n使用者覆寫　無\n閘門最終結果　通過\n\n【獨立驗收】\n測試在你的電腦上執行，沒有隔離\n計畫　smoke\n已凍結，已確認\n驗收於 2026-12-20 08:00:00（UTC+8），到期於 2026-12-20 08:30:00（UTC+8）\n  • smoke　通過（結束碼 0）\n驗收證據 SHA-256 44d52d3d429cfba0267d7abcd2164c7612ff7951a5217d7c6e313bedcc0c17af\n\n【未解事項與統計】\n未解風險　無\n異議　欄位順序待確認\n未知項目　主控沒有獨立的執行紀錄，缺少完整用量與費用\n整體時間從 Worker 啟動算到本機整合交付，包含中間等待。\n整體時間 0.0 秒　用量 未知　成本 未知\n\n派工卡、Grant 與閘門覆寫均不授予套用權限。\n使用者最終決定　採納並套用／要求修改／拒絕"
+  },
+  "joint-plain": {
+   "receipt": {
+    "acceptance": {
+     "actual_manifest_sha256": "1a2f8a0f5a7ed90fc86c7cf0e3c31ccca0788475bcc6620132c5e74f29a4cd14",
+     "actual_modes_sha256": "6b8611b9e88008a976b3c9165338696dbedb237aa41bca47c3ba337c078bfbe2",
+     "confirmed": true,
+     "expires_at": "2026-12-20T00:30:00.000000+00:00",
+     "frozen": true,
+     "gate_sha256": "05355c13316905ceffc11441ebcaf8101a14539fbc8de45f8fe7bc86491dff94",
+     "kind": "independent_acceptance",
+     "plan_sha256": "d38bf427e57e1601c0fd143f7dcfb388897eadc4a55de701de958e8b7f7fe989",
+     "subject_sha256": "896810a8cc01fee26873360dc470489c33baebae2d4f9b91c4186b3661bc92b1",
+     "tests": [
+      {
+       "exit_code": 0,
+       "spec_sha256": "e0dbb3304bde33c1b5da7fa3176177c9e33d559594f9ea02d854bd708879a424",
+       "status": "passed",
+       "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+       "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+       "test_id": "smoke"
+      }
+     ],
+     "verification_receipt_sha256": "03d42aed3aaef7c6e47a6bebbd88f5d44993cb98b646b98e8bdbba54cca64ff2",
+     "verified_at": "2026-12-20T00:00:00.000000+00:00"
+    },
+    "acceptance_execution": "local_unisolated",
+    "acceptance_plan": {
+     "smoke": "e0dbb3304bde33c1b5da7fa3176177c9e33d559594f9ea02d854bd708879a424"
+    },
+    "acceptance_sha256": "44d52d3d429cfba0267d7abcd2164c7612ff7951a5217d7c6e313bedcc0c17af",
+    "blockers": [],
+    "format": "joint-report-v1",
+    "gate": {
+     "check": {
+      "category": null,
+      "check_id": "4e714268a7f14c4b8e493fca9b40db47",
+      "check_receipt_sha256": "e4cc16df06e90227303d12c9c83aa14b31b306063fb2a787439be2ecb90a2764",
+      "core_checks": {
+       "integrity": true,
+       "paths": true,
+       "scope": true,
+       "secret_patterns": true,
+       "size": true
+      },
+      "finding_ids": [],
+      "subject_sha256": "896810a8cc01fee26873360dc470489c33baebae2d4f9b91c4186b3661bc92b1",
+      "validity": "valid",
+      "verdict": "READY"
+     },
+     "override": null
+    },
+    "gate_sha256": "05355c13316905ceffc11441ebcaf8101a14539fbc8de45f8fe7bc86491dff94",
+    "plan_sha256": "d38bf427e57e1601c0fd143f7dcfb388897eadc4a55de701de958e8b7f7fe989",
+    "reported_at": "2026-12-20T00:00:00.000000+00:00",
+    "subject": {
+     "base_manifest_sha256": "f6a2991ed08064944f865cd5a73346ab886dde8101d7f6db97a86706ee2fd679",
+     "candidate_manifest_sha256": "1a2f8a0f5a7ed90fc86c7cf0e3c31ccca0788475bcc6620132c5e74f29a4cd14",
+     "candidate_modes_sha256": "6b8611b9e88008a976b3c9165338696dbedb237aa41bca47c3ba337c078bfbe2",
+     "candidate_patch_sha256": "9433afc11e91e92afbf6b147c7afc31297963c4c090581bd15317929e71d4867",
+     "candidate_sha256": "704e2cfb2030325aaf8d7cbf3ad801edf21554b89faeeb48e05b30b62b32b41b",
+     "controller_patch_sha256": "3fe91bb9f8f3b49f028f4e9200de9b8fd46b973d30c4279afcef141731d37ddb",
+     "controller_run_id": "controller-70dbed98510c498aa924c524e6abb60b",
+     "source_head": "0c57401ce1966b2caf2b6b85f39cb6ce61c49da7",
+     "source_sha256": "36ae53eb26fb2afecee4edd285ee6204f67902551cbd0ef945f3cc7af18f33c7",
+     "task_id": "review",
+     "task_sha256": "d82ef8c90605e9cb00471708279d4ac0d177f2c8936599dac9abe01c04870c87",
+     "worker_patch_sha256": "6db7a568b2f12351e2f12184314aaf78188a0aaedc943c247349b0c0b4f6219c",
+     "worker_receipt_sha256": "398e49c19a1bab537ac5cd8844cb8b654edb8556538fedbf979f47e6670f0236",
+     "worker_run_id": "worker-3cfca952f8ab442a8b0329c42ca576a1"
+    },
+    "subject_sha256": "896810a8cc01fee26873360dc470489c33baebae2d4f9b91c4186b3661bc92b1",
+    "summary": {
+     "controller": {
+      "changes": [
+       "修改 src/api.py"
+      ],
+      "cost_usd": null,
+      "duration_seconds": null,
+      "goal": "修改 src/api.py",
+      "self_tests": [],
+      "total_tokens": null
+     },
+     "cost_usd": null,
+     "duration_seconds": 0.0,
+     "goal": "共同開發任務 review",
+     "integration": {
+      "cost_usd": null,
+      "duration_seconds": 0.0,
+      "total_tokens": null
+     },
+     "objections": [],
+     "risks": [],
+     "total_tokens": null,
+     "unknowns": [
+      "主控沒有獨立的執行紀錄，缺少完整用量與費用"
+     ],
+     "worker": {
+      "changes": [
+       "修改 ui.py"
+      ],
+      "cost_usd": null,
+      "duration_basis": "launch_to_delivery",
+      "duration_seconds": 0.0,
+      "goal": "修改 ui.py",
+      "self_tests": [],
+      "total_tokens": null
+     }
+    },
+    "text_sha256": "97b322b7db89dc0a3ed669703cafd3b544edb1c4ed141ace2ca0dae85eba6329",
+    "time_offsets": {
+     "expires_at": 480,
+     "reported_at": 480,
+     "verified_at": 480
+    }
+   },
+   "report_sha256": "42f159c8369dd1bb4f5f3d3ef1d6168b3af2402a7e8d977c5d63245af639184b",
+   "text": "【共同任務交付報告】review　2026-12-20 08:00:00（UTC+8）\n共同開發任務 review\n出報告時已通過檢核，等待使用者最終決定\n\n【共同基準與整合結果】\n來源提交 0c57401ce1966b2caf2b6b85f39cb6ce61c49da7\n基準清單 f6a2991ed08064944f865cd5a73346ab886dde8101d7f6db97a86706ee2fd679\n候選收據 704e2cfb2030325aaf8d7cbf3ad801edf21554b89faeeb48e05b30b62b32b41b\n整合修補檔 9433afc11e91e92afbf6b147c7afc31297963c4c090581bd15317929e71d4867\n\n【主控】controller-70dbed98510c498aa924c524e6abb60b\n目標　修改 src/api.py\n  • 修改 src/api.py\n修補檔 3fe91bb9f8f3b49f028f4e9200de9b8fd46b973d30c4279afcef141731d37ddb\n開發自測（不列入驗收）　無紀錄\n時間 未知　用量 未知　成本 未知\n\n【Worker】worker-3cfca952f8ab442a8b0329c42ca576a1\n目標　修改 ui.py\n  • 修改 ui.py\n修補檔 6db7a568b2f12351e2f12184314aaf78188a0aaedc943c247349b0c0b4f6219c\n開發自測（不列入驗收）　無紀錄\n時間 0.0 秒　用量 未知　成本 未知\nWorker 用時從啟動算到交付完成，包含等待收件與檢查的時間。\n\n【本機整合】\n時間 0.0 秒　用量 未知　成本 未知\n\n【安全閘門】\n檢查 4e714268a7f14c4b8e493fca9b40db47（有效）　原始結果 READY　阻擋原因 無\n完整性通過、路徑通過、範圍通過、大小通過、敏感字串通過\n高風險與嚴重發現　無\n使用者覆寫　無\n閘門最終結果　通過\n\n【獨立驗收】\n測試在你的電腦上執行，沒有隔離\n計畫　smoke\n已凍結，已確認\n驗收於 2026-12-20 08:00:00（UTC+8），到期於 2026-12-20 08:30:00（UTC+8）\n  • smoke　通過（結束碼 0）\n驗收證據 SHA-256 44d52d3d429cfba0267d7abcd2164c7612ff7951a5217d7c6e313bedcc0c17af\n\n【未解事項與統計】\n未解風險　無\n異議　無\n未知項目　主控沒有獨立的執行紀錄，缺少完整用量與費用\n整體時間從 Worker 啟動算到本機整合交付，包含中間等待。\n整體時間 0.0 秒　用量 未知　成本 未知\n\n派工卡、Grant 與閘門覆寫均不授予套用權限。\n使用者最終決定　採納並套用／要求修改／拒絕"
+  }
+ }
+}

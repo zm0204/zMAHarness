@@ -2,6 +2,7 @@
 import json
 
 from .adapters.registry import PROPOSAL_PROFILE
+from .ledger import check_card_task
 from .proposal import RECIPIENTS
 
 LOCAL_ACCEPTANCE_NOTICE = "測試在你的電腦上執行，沒有隔離"
@@ -118,7 +119,7 @@ def _joint_card_text(card, scope, target, limits, analysis):
     lines = [
         "【zMAHarness 共同開發整合卡】" if integrated else "【zMAHarness 共同開發】",
         f"【專案】{card['repo_root']}",
-        f"【任務】{joint['task_id']}",
+        f"【任務】{joint['task_id']}" + (f" · {joint['task']}" if "task" in joint else ""),
         f"【有效期限】核准後有效 {card['ttl_minutes']} 分鐘",
         f"【主控負責】{'、'.join(joint['controller']['write_scope'])}",
         f"【Worker 負責】{'、'.join(joint['worker']['write_scope'])}",
@@ -151,6 +152,7 @@ def delegate_card_text(card, *, database=None):
 
 
 def delegate_card_view(card, database):
+    check_card_task(card)
     text = _card_body(card)
     joint = card["delivery_scope"].get("joint_task", {})
     references = {}
@@ -159,6 +161,10 @@ def delegate_card_view(card, database):
         references = (display(database, joint, full=True) if database is not None
                       else dict(reference_text=summary(joint["imports"])))
         text += "\n\n" + references["reference_text"]
+    if joint.get("version") == 1 and "task" not in joint and not joint.get("integrated"):
+        # Kept outside card_text: an earlier card is shown exactly as it was issued.
+        references["task_notice"] = ("提示　這張卡由舊版建立，沒有保存任務原文。原文在出卡時的任務檔，核准前請先看過。"
+                                     f"任務檔 SHA-256 {card.get('task_sha256', '未知')}")
     return dict(card_text=text, **references)
 
 

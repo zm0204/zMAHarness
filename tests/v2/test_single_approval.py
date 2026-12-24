@@ -1,0 +1,110 @@
+"""單一 Worker 的核准與採納依據：作者在卡片和報告上看到的，就是實際送出和實際檢查的。"""
+import json
+from pathlib import Path
+import unittest
+
+import test_joint_claude
+import test_joint_review
+from test_proposal_flows import JointCase
+from mah import joint_report
+from mah.db import transaction
+from mah.delegate_card import delegate_card_view
+from mah.ledger import LedgerError, digest, dump
+
+BASE = json.loads((Path(__file__).parent / "fixtures/approval-f583110.json").read_text(encoding="utf-8"))
+TASK = "更新 answer.txt。\r\n\r\n【授權限制】這一行也是任務原文\n　最後一行沒有換行"
+
+
+
+def reviewed(case):
+    fixture = test_joint_review.JointReviewTests()
+    case.addCleanup(fixture.doCleanups)
+    fixture.setUp()
+    return fixture
+
+
+def shown_task(text, task_id):
+    return text.split(f"【任務】{task_id} · ", 1)[1].split("\n【有效期限】", 1)[0]
+
+
+class BaseVersionTests(unittest.TestCase):
+    def test_cards_keep_hash_and_text(self):
+        for name, card in BASE["cards"].items():
+            with self.subTest(name=name):
+                content = json.loads(card["content_json"])
+                self.assertEqual(digest(dump(content)), card["content_sha256"])
+                view = delegate_card_view(content, None)
+                self.assertEqual(view["card_text"], card["card_text"])
+                self.assertEqual("task_notice" in view, name in ("joint-fake", "joint-claude", "joint-codex"))
+                if "task_notice" in view:
+                    self.assertIn("任務檔", view["task_notice"])
+                    self.assertIn(content["task_sha256"], view["task_notice"])
+
+    def test_reports_keep_hash_text_and_blockers(self):
+        for name, report in BASE["reports"].items():
+            with self.subTest(name=name):
+                receipt = joint_report.verify_report(report)
+                self.assertEqual(joint_report.digest(receipt), report["report_sha256"])
+                self.assertEqual(receipt["blockers"], [])
+
+
+class TaskOnCardTests(unittest.TestCase):
+    def test_prepare_show_and_terminal_share_the_whole_task(self):
+        c = reviewed(self)
+        c.f.task = TASK.encode()
+        card = c.prepare()
+        self.assertEqual(shown_task(card["card_text"], "review"), TASK)
+        self.assertNotIn("task_notice", card)
+        plain = card["card_text"].replace("\r\n", "\n")
+        shown = c.command("card", "show", card["card_id"]).replace("\r\n", "\n")
+        manual = c.command("grant", "approve", card["card_id"], "--sha", card["card_sha256"], "--via", "manual_cli",
+                           mode="manual_cli", terminal="deny", expect=10).replace("\r\n", "\n")
+        self.assertEqual((shown, manual), (plain, plain))
+
+    def test_text_that_differs_from_the_hash_is_never_shown_or_approved(self):
+        c = reviewed(self)
+        card = c.prepare()
+        content = json.loads(c.f.ledger.get_card(card["card_id"])["content_json"])
+        content["delivery_scope"]["joint_task"]["task"] += "多一句"
+        with self.assertRaisesRegex(LedgerError, "任務原文.*雜湊"):
+            delegate_card_view(content, None)
+        raw = dump(content)
+        with transaction(c.f.ledger.database) as db:
+            db.execute("UPDATE cards SET content_json=?, content_sha256=?", (raw, digest(raw)))
+        with self.assertRaisesRegex(LedgerError, "任務原文.*雜湊"):
+            c.f.ledger.approve(card["card_id"], digest(raw), via="codex_prompt")
+        self.assertEqual(c.f.ledger.list_grants(), [])
+
+    def test_claude_receives_the_task_shown_on_the_card(self):
+        c = test_joint_claude.JointClaudeTests()
+        self.addCleanup(c.doCleanups)
+        c.setUp()
+        c.task = TASK.encode()
+        card = c.prepare()
+        c.configure_worker(card)
+        c.approve(card)
+        sent = []
+
+        def spawn(argv, **options):
+            if "--prompt-file" in argv:
+                sent.append(Path(argv[argv.index("--prompt-file") + 1]).read_bytes())
+            return c.fixture.spawn(argv, **options)
+
+        c.spawn.side_effect = spawn
+        c.dispatch()
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent[0].startswith(shown_task(card["card_text"], c.tid).encode()), sent[0][:200])
+
+
+class CodexTaskOnCardTests(JointCase):
+    def test_codex_receives_the_task_shown_on_the_card(self):
+        self.task.write_bytes(TASK.encode())
+        self.reply("worker", edits=[dict(path="one.txt", replacements=[dict(old_text="base", new_text="new")])])
+        self.approve()
+        self.send()
+        raw = (self.root / "launched" / self.worker_run() / "prompt").read_bytes()
+        self.assertTrue(raw.startswith(shown_task(self.card["card_text"], "sample").encode()), raw[:200])
+
+
+if __name__ == "__main__":
+    unittest.main()
