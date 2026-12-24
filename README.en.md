@@ -2,9 +2,37 @@
 
 # zMAHarness
 
-zMAHarness is a Skill plus local CLI tool that lets your AI agent (Codex Desktop, Claude Code, or Antigravity), with the **author's** explicit consent, ask other models for read-only reviews, second opinions, or research—or run delegated implementation, joint development, and two-worker team development in isolated copies. Results are always verified independently by the controller and written back only after the author decides.
+One AI runs out of quota halfway through a task, and another AI carries on. The work continues and your project stays safe.
 
-zMAHarness follows a **Single-Agent First** workflow: the controller normally works on its own, proposes a card only when collaboration has clear value, and never modifies your repository silently. For full terminology, per-worker live acceptance records, cleanup, masking, and audit specifications, see [Operations, Limits, and Acceptance Records](docs/OPERATIONS_AND_LIMITS.md) (in Chinese).
+zMAHarness is a Skill plus a local CLI tool for Codex, Claude Code and Antigravity. Its main feature is the **relay**. A relay runs entirely on your computer, calls no model and uses no network.
+
+## Relay
+
+### The problem
+
+- The quota suddenly runs out and the AI stops halfway, without a chance to say how far it got.
+- The next AI does not know what was changed or tested, so it has to read everything again or start over.
+- When two AIs edit the same project one after the other, the later one can overwrite the earlier one, or your own edits.
+
+### Three steps
+
+1. **Start.** When you give the first AI the task, tell it to use a relay. It works in a separate working copy and records a test result after each part.
+2. **Take over.** When it stops, open another AI and tell it to take over. The new AI runs one command and sees the goal, the changed files, the last test result and the next step. The previous AI does nothing, and the work can be passed on as often as needed.
+3. **Accept.** When the work is done, it is verified independently and you get a report that fits on one screen. Only when you say "accept and apply" is it written back. If you reject it, nothing changes.
+
+### Why your project stays safe
+
+- **Nothing changes before you accept.** All edits happen in the working copy. Every file is checked again right before writing back, and any change stops the writeback instead of being overwritten.
+- **Only one AI is in charge.** After a takeover, relay commands from the previous AI are refused. If it keeps editing its old copy, the new copy is not affected.
+- **You can keep editing the project.** The relay stops and lists what you changed. When you say so, the AI goes on from the current content. Files changed on both sides are never merged automatically, and edits of yours that would be missing are listed for you to decide.
+- **An interrupted writeback can be undone.** Only files that were written and not edited since are restored. Files you edited later are left alone, you decide how to finish, and a backup of the original content is kept.
+- **Unsafe content is refused.** Changes outside the agreed scope, links, private files and suspected secrets cannot be written back, and the file is named.
+
+Current limits: a takeover works only on the same computer, deleting and renaming files is not supported, and new files excluded by `.gitignore` cannot be written back. The relay refuses commands from the previous AI, but it cannot stop that AI from editing your project files directly. It notices this before writing back and stops.
+
+To try it, install zMAHarness and paste the two blocks of the [first offline walkthrough](#first-offline-walkthrough). Every step is described in the [relay guide](.agents/skills/zmaharness/references/relay.md) (Chinese). Command messages and reports are in Chinese.
+
+For everything else, see [other ways to collaborate](#other-ways-to-collaborate), including read-only reviews by another model and shared development with other models. Terminology, limits and acceptance records are in [Operations, Limits, and Acceptance Records](docs/OPERATIONS_AND_LIMITS.md) (in Chinese).
 
 ## First-time setup
 
@@ -62,7 +90,91 @@ python -B -m mah where
 
 ### First offline walkthrough
 
-This walkthrough uses the built-in offline double `fake` and produces your first delivery report in 5–10 minutes without any network calls, model accounts, or Docker.
+This walkthrough completes one relay in about a minute, without any model account or network access. It creates all its files in a new folder under `C:\temp`. Paste the whole block:
+
+```powershell
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$id = Get-Date -Format 'MMddHHmmss'
+mkdir "C:\temp\relay-$id\demo\src", "C:\temp\relay-$id\demo\checks" | Out-Null; Set-Location "C:\temp\relay-$id"
+'VALUE = 1' | Set-Content demo\src\app.py -Encoding ascii
+'import sys; sys.exit("VALUE = 2" not in open("src/app.py").read())' | Set-Content demo\checks\check.py -Encoding ascii
+git -C demo init -q; git -C demo add .; git -C demo -c user.name=demo -c user.email=demo@example.com commit -qm init
+'Change VALUE to 2' | Set-Content task.md -Encoding ascii
+'[{"test_id": "value", "argv": ["python", "-B", "checks/check.py"]}]' | Set-Content plan.json -Encoding ascii
+
+# The first AI starts, edits the working copy and stops halfway
+$a = python -B -m mah relay start --task-id "relay-$id" --repo demo --task-file task.md --plan-file plan.json --dir src --controller claude | ConvertFrom-Json
+'VALUE = 2' | Set-Content "$($a.workspace)\src\app.py" -Encoding ascii
+
+# The second AI takes over and sees the goal and what was changed
+$b = python -B -m mah relay takeover --task-id "relay-$id" --from-turn 1 --controller codex | ConvertFrom-Json
+"Goal: $($b.goal)"; "Changed so far: $($b.changes.items.path)"; "Next: $($b.message)"
+
+# Independent verification, then the report
+python -B -m mah relay verify --task-id "relay-$id" --lease $b.lease | Out-Null
+$r = python -B -m mah relay report --task-id "relay-$id" --lease $b.lease | ConvertFrom-Json
+$r.text; "The project still says: $(Get-Content demo\src\app.py)"
+```
+
+You now see the report, while the project still has its original content. Read it, and paste this only if you accept:
+
+```powershell
+Invoke-Expression $r.decision_steps.apply | Out-Null
+"After writing back: $(Get-Content demo\src\app.py)"
+```
+
+In real use you do not type these commands. Tell the AI to use a relay, or to take over. It follows the [relay guide](.agents/skills/zmaharness/references/relay.md) and shows you the report.
+
+## Daily workflow
+
+### Relay
+
+- When a quota is running low, or the work may move to another AI, tell the AI to use a relay. You can start with a half-finished project. Earlier edits are listed separately and kept.
+- When the previous AI has stopped, open another AI and tell it to take over.
+- Codex has to write to the working copy outside your project, so it asks for permission the first time. Allow it, or [set it up once](.agents/skills/zmaharness/references/relay.md#codex-不能寫入副本) (Chinese).
+- Old working copies are not deleted automatically. Run `python -B -m mah cleanup` to list them, then add `--apply`.
+
+### Collaborating in any project
+
+Open your target Git project in your controller. Invoke `$zmaharness` in Codex Desktop or `/zmaharness` in Claude Code, or simply assign development work. When a T1–T5 trigger matches, the controller runs read-only `python -B -m mah route` (checking the Git repo, local config, Worker login/quota, and model selection) and shows a **[zMAHarness Collaboration Proposal]** card.
+
+- **Decline**: the controller continues on its own and does not ask again for the same issue.
+- **Continue collaborating**: pick the recommended or alternate model, or type overrides for model/effort/scope. The controller dispatches, independently checks the result, and decides what to adopt.
+
+| Review mode | When to use |
+| --- | --- |
+| **Context-Bundle** | 1–2 core files fit in full inside the default 32 KB task limit, including uncommitted changes. |
+| **Disposable Worktree** | Multiple or larger files, or tracing related files. Project AI settings (`.claude/`, `AGENTS.md`, etc.) are automatically excluded; see [detailed rules](docs/OPERATIONS_AND_LIMITS.md#路徑沙盒與進階設定). |
+
+### Trust model for consent
+
+- **In-conversation approval (`codex_prompt`, default)**: after the author agrees in chat, the controller runs `python -B -m mah grant approve --via codex_prompt`. The CLI verifies the card hash, scope, and count, but cannot stop a controller that ignores the Skill.
+- **Terminal approval (`manual_cli`)**: set `approval.mode = "manual_cli"` in `harness.local.toml` to require the author to type an interactive confirmation code in a terminal for every approval and final writeback/rejection decision. The original single-Worker joint card covers one local integration. No separate integration card approval is needed. The author still decides whether to apply or reject the result.
+
+### Other ways to collaborate
+
+| Workflow | Purpose | Guide |
+| --- | --- | --- |
+| Relay (`mah relay`) | One AI's own work, continued by another AI when it stops halfway | [relay.md](.agents/skills/zmaharness/references/relay.md) |
+| Read-only review / research / delegated implementation | Single-shot read-only analysis or delegated Claude implementation (T4 enabled by default, T5 explicit) | [SKILL.md](.agents/skills/zmaharness/SKILL.md) · [dispatch.md](.agents/skills/zmaharness/references/dispatch.md) |
+| Joint development (`mah joint`) | Controller + 1 Worker; accepts both `--controller` and `--controller-id` | [joint.md](.agents/skills/zmaharness/references/joint.md) |
+| Team development (`mah team`) | Controller + 2 Workers (`worker-1`, `worker-2`) with rounds and discussion | [team.md](.agents/skills/zmaharness/references/team.md) |
+| Controller handoff | Lease transfer for joint or team tasks that already dispatched a Worker | [handoff.md](.agents/skills/zmaharness/references/handoff.md) |
+| Conversation import | Offline quarantine and item-by-item author approval for historical references | [import.md](.agents/skills/zmaharness/references/import.md) |
+
+**Splitting work is usually neither faster nor cheaper.** Writing code is often not what takes the most time. Writing instructions, collecting results, integrating and verifying use up the time gained by working in parallel, and every Worker has to read the project again, which costs more quota. If the controller can finish in a few minutes, let it.
+
+**Ask before delegating.** `mah team suggest` estimates whether splitting the work saves time and who could take it. It only reads the model catalog, local settings and stored quota records. It starts nothing, uses no network, and never issues, approves or dispatches a card. `unknown` quota does not mean quota is available. Add `--worker <model>` to consider only that model.
+
+```powershell
+python -B -m mah team suggest --controller claude --parts 3 --solo-minutes 40 --parallel-minutes 15
+```
+
+**Include a whole folder.** `mah team prepare` and `mah joint prepare` accept a repeatable `--shared-dir`; `mah team prepare` also accepts `--acceptance-only-dir`, whose files Workers cannot see. Only Git-tracked files are expanded, each one is listed on the card and frozen with it. Files that cannot be shared are skipped and reported in `left_out` with a `reason` (`private`, `ignored`, `secret`, `not_text` or `unsafe`). A file listed one by one is still refused, and the error names the file and the reason.
+
+#### Joint development walkthrough
+
+This walkthrough uses the built-in offline double `fake` in place of a Worker and takes 5–10 minutes, without network calls, model accounts, or Docker.
 
 Create a temporary folder and synthetic Git repository `demo-repo` outside existing Git projects:
 
@@ -144,74 +256,6 @@ Inspect the full report `text`, `report_sha256`, and `patch_path` while `demo-re
 python -B -m mah joint apply --task-id demo-1 --report-sha256 <report_sha256> --decision-ref final:demo-yes --reason "Author reviewed and accepted"
 ```
 
-## Daily workflow
-
-### Relay: one AI stops halfway, another finishes
-
-When a quota suddenly runs out, open another AI and tell it to take over. It runs one line from `mah relay list` and sees the goal, the changed files, the last test result and the next step. The previous AI does nothing. Work happens in a separate copy, so your project does not change until you say "accept and apply". A relay dispatches no Worker and calls no model.
-
-```powershell
-[Console]::OutputEncoding = [Text.Encoding]::UTF8
-mkdir C:\temp\mah-relay | Out-Null; Set-Location C:\temp\mah-relay; mkdir demo\src, demo\checks | Out-Null
-'VALUE = 1' | Set-Content demo\src\app.py -Encoding ascii
-'import sys; sys.exit("VALUE = 2" not in open("src/app.py").read())' | Set-Content demo\checks\check.py -Encoding ascii
-git -C demo init -q; git -C demo add .; git -C demo commit -qm init
-'Change VALUE to 2' | Set-Content task.md -Encoding ascii
-'[{"test_id": "value", "argv": ["python", "-B", "checks/check.py"]}]' | Set-Content plan.json -Encoding ascii
-
-# The first AI starts, then stops halfway
-$a = python -B -m mah relay start --task-id relay-1 --repo demo --task-file task.md --plan-file plan.json --dir src --controller claude | ConvertFrom-Json
-'VALUE = 2' | Set-Content "$($a.workspace)\src\app.py" -Encoding ascii
-
-# The second AI takes over from the list, verifies and reports
-python -B -m mah relay list
-$b = python -B -m mah relay takeover --task-id relay-1 --from-turn 1 --controller codex | ConvertFrom-Json
-python -B -m mah relay verify --task-id relay-1 --lease $b.lease
-$r = python -B -m mah relay report --task-id relay-1 --lease $b.lease | ConvertFrom-Json
-$r.text
-
-# Run this only after you have read the report and said "accept and apply"
-Invoke-Expression $r.decision_steps.apply
-```
-
-You can keep editing the project meanwhile. The relay stops and lists what changed, and when you say so the AI goes on from the current content without overwriting your edits. Deleting and renaming files are not supported yet. See the [relay guide](.agents/skills/zmaharness/references/relay.md) (Chinese) for every step. Command messages and the report are in Chinese.
-
-### Collaborating in any project
-
-Open your target Git project in your controller. Invoke `$zmaharness` in Codex Desktop or `/zmaharness` in Claude Code, or simply assign development work. When a T1–T5 trigger matches, the controller runs read-only `python -B -m mah route` (checking the Git repo, local config, Worker login/quota, and model selection) and shows a **[zMAHarness Collaboration Proposal]** card.
-
-- **Decline**: the controller continues on its own and does not ask again for the same issue.
-- **Continue collaborating**: pick the recommended or alternate model, or type overrides for model/effort/scope. The controller dispatches, independently checks the result, and decides what to adopt.
-
-| Review mode | When to use |
-| --- | --- |
-| **Context-Bundle** | 1–2 core files fit in full inside the default 32 KB task limit, including uncommitted changes. |
-| **Disposable Worktree** | Multiple or larger files, or tracing related files. Project AI settings (`.claude/`, `AGENTS.md`, etc.) are automatically excluded; see [detailed rules](docs/OPERATIONS_AND_LIMITS.md#路徑沙盒與進階設定). |
-
-### Trust model for consent
-
-- **In-conversation approval (`codex_prompt`, default)**: after the author agrees in chat, the controller runs `python -B -m mah grant approve --via codex_prompt`. The CLI verifies the card hash, scope, and count, but cannot stop a controller that ignores the Skill.
-- **Terminal approval (`manual_cli`)**: set `approval.mode = "manual_cli"` in `harness.local.toml` to require the author to type an interactive confirmation code in a terminal for every approval and final writeback/rejection decision. The original single-Worker joint card covers one local integration. No separate integration card approval is needed. The author still decides whether to apply or reject the result.
-
-### Implementation & multi-worker workflows
-
-| Workflow | Purpose | Guide |
-| --- | --- | --- |
-| Read-only review / research / delegated implementation | Single-shot read-only analysis or delegated Claude implementation (T4 enabled by default, T5 explicit) | [SKILL.md](.agents/skills/zmaharness/SKILL.md) · [dispatch.md](.agents/skills/zmaharness/references/dispatch.md) |
-| Joint development (`mah joint`) | Controller + 1 Worker; accepts both `--controller` and `--controller-id` | [joint.md](.agents/skills/zmaharness/references/joint.md) |
-| Team development (`mah team`) | Controller + 2 Workers (`worker-1`, `worker-2`) with rounds and discussion | [team.md](.agents/skills/zmaharness/references/team.md) |
-| Relay (`mah relay`) | One AI's own work, continued by another AI when it stops halfway | [relay.md](.agents/skills/zmaharness/references/relay.md) |
-| Controller handoff | Lease transfer for joint or team tasks that already dispatched a Worker | [handoff.md](.agents/skills/zmaharness/references/handoff.md) |
-| Conversation import | Offline quarantine and item-by-item author approval for historical references | [import.md](.agents/skills/zmaharness/references/import.md) |
-
-**Ask before delegating.** `mah team suggest` estimates whether splitting the work saves time and who could take it. It only reads the model catalog, local settings and stored quota records. It starts nothing, uses no network, and never issues, approves or dispatches a card. `unknown` quota does not mean quota is available. Add `--worker <model>` to consider only that model.
-
-```powershell
-python -B -m mah team suggest --controller claude --parts 3 --solo-minutes 40 --parallel-minutes 15
-```
-
-**Include a whole folder.** `mah team prepare` and `mah joint prepare` accept a repeatable `--shared-dir`; `mah team prepare` also accepts `--acceptance-only-dir`, whose files Workers cannot see. Only Git-tracked files are expanded, each one is listed on the card and frozen with it. Files that cannot be shared are skipped and reported in `left_out` with a `reason` (`private`, `ignored`, `secret`, `not_text` or `unsafe`). A file listed one by one is still refused, and the error names the file and the reason.
-
 Detailed specifications (model catalog and quota cache, cleanup retention rules and reason codes, isolated self-tests, masking limits, report/audit details, and live acceptance records including WSL2 Ubuntu 26.04):
 - [Operations, Limits, and Acceptance Records](docs/OPERATIONS_AND_LIMITS.md)
 - [Adapters and Run Audit](docs/ADAPTERS.md)
@@ -225,6 +269,7 @@ Detailed specifications (model catalog and quota cache, cleanup retention rules 
 - **`mah cleanup --older-than-days 0` refused**: CLI `--older-than-days` requires an integer `>= 1`. To disable `--apply` cleanup, set `privacy.retain_run_dirs_days = 0` in `harness.local.toml`. See [cleanup rules](docs/OPERATIONS_AND_LIMITS.md#舊資料清理規則).
 - **Stuck Run (dispatches blocked with exit code 13)**: run `python -B -m mah resolve <run_id> --mark-failed --reason "<reason>"`; do not manually delete receipt files.
 - **`codex-exec` refused with exit code 17 (system Codex configuration)**: remove/rename self-created files under `C:\ProgramData\OpenAI\Codex\`, or use another Worker on company-managed machines.
+- **Codex cannot write to the working copy after taking over**: see [the relay guide](.agents/skills/zmaharness/references/relay.md#codex-不能寫入副本) (Chinese).
 - **Codex sandbox / `ZMAHARNESS_HOME` refused**: dispatch must run outside the sandbox; `ZMAHARNESS_HOME` must be an absolute path outside any Git repo or cloud-synced folder (such as OneDrive). See [sandbox and path rules](docs/OPERATIONS_AND_LIMITS.md#路徑沙盒與進階設定).
 - **Skill or `agy` not found**: restart the controller or start a new chat before invoking `$zmaharness` / `/zmaharness`; set `agy_command` in `harness.local.toml` for custom `agy` locations.
 - **PowerShell script execution blocked**: after verifying source and policy, run `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\setup.ps1` (same for `doctor.ps1`).

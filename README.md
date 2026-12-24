@@ -2,9 +2,37 @@ English | [README.en.md](README.en.md)
 
 # zMAHarness
 
-zMAHarness 是一套 Skill 加上本機 CLI 工具，讓你的 AI Agent（Codex Desktop、Claude Code 或 Antigravity）在**作者**明確同意後，呼叫其他模型進行唯讀審查、第二意見、研究，或是在隔離副本進行委派實作、共同開發與團隊開發；最後一律由主控獨立驗收，並由作者決定是否寫回專案。
+一個 AI 做到一半沒額度，換另一個 AI 接著做。工作不會斷，專案也不會壞。
 
-zMAHarness 採用 **Single-Agent First** 工作流：主控平常自行完成任務，只有在獨立協作有明確收益時才出示卡片、等你同意後才派工，絕不靜默改動你的專案。完整名詞、各 Worker 驗收狀態、遮蔽與清理等進階規格見 [操作規格、上限與驗收紀錄](docs/OPERATIONS_AND_LIMITS.md)。
+zMAHarness 是一套 Skill 加上本機 CLI 工具，可以搭配 Codex、Claude Code 和 Antigravity 使用。最主要的功能是**接力**，全程在你的電腦上進行，不呼叫模型，也不連網。
+
+## 接力
+
+### 會遇到的問題
+
+- 額度突然用完，AI 停在一半，來不及交代做到哪裡。
+- 新的 AI 不知道改了什麼、哪些測過，只能從頭看或重做。
+- 兩個 AI 先後改同一個專案，後來的可能蓋掉前面的，也可能蓋掉你自己的修改。
+
+### 三個步驟
+
+1. **開始**　把工作交給第一個 AI 時說「用接力做這件事」。它在獨立的工作副本裡做，每做完一段就記下測試結果。
+2. **接手**　它停掉時，打開另一個 AI 說「接手」。新的 AI 執行一行指令，就看得到目標、改了哪些檔案、最後測試結果和下一步。前一個 AI 不用做任何事，工作可以一直換手下去。
+3. **採納**　做完後會先獨立驗收，再給你一個畫面看得完的報告。你說「採納並套用」才寫回專案，說「拒絕」就什麼都不改。
+
+### 為什麼不會弄壞專案
+
+- **採納前專案不變**　所有修改都在工作副本裡。寫回前會再逐一確認檔案，有變動就停下，不覆寫。
+- **換手後只有一位有效**　前一個 AI 的接力指令會被擋下。它再改自己的舊副本，也不會影響新的副本。
+- **你可以繼續改專案**　接力會停下並列出你改了什麼。你說要繼續，AI 就從專案現在的內容接著做。兩邊改到同一個檔案時不會自動合併，少了你的修改會列出來問你。
+- **寫回中斷可以復原**　只撤回這次寫入而且沒被改過的檔案。你後來改過的檔案不會動，由你決定怎麼結束，原始內容的備份會留著。
+- **不該寫回的會擋下**　範圍外的修改、連結、私人檔案和疑似密碼都不能寫回，會指出是哪個檔案。
+
+目前的限制：只能在同一台電腦上換手，不支援刪除和改名，被 `.gitignore` 排除的新檔案不能寫回。接力擋得住舊的 AI 執行接力指令，但擋不住它直接去改專案檔案，遇到時會在寫回前停下。
+
+想先試試看，安裝後照[第一個離線範例](#第一個離線範例)貼兩段指令就好。完整步驟見[接力指南](.agents/skills/zmaharness/references/relay.md)。
+
+其他功能見[不同的協作方式](#不同的協作方式)，包含請別的模型做唯讀審查，以及分工給其他模型一起開發。名詞、上限和驗收狀態見[操作規格、上限與驗收紀錄](docs/OPERATIONS_AND_LIMITS.md)。
 
 ## 第一次使用
 
@@ -62,7 +90,109 @@ python -B -m mah where
 
 ### 第一個離線範例
 
-以下範例全程離線，使用內建替身 `fake`，約 5～10 分鐘即可走完「出卡 → 核准 → 共同開發 → 整合 → 獨立驗收 → 產生報告」並看到第一份交付報告，不碰任何網路或真實模型。
+這個範例走完一次接力，不需要任何模型帳號，也不連網，大約 1 分鐘。所有檔案都是範例自己建立的，放在 `C:\temp` 底下的新資料夾。先整段貼上：
+
+```powershell
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$id = Get-Date -Format 'MMddHHmmss'
+mkdir "C:\temp\relay-$id\demo\src", "C:\temp\relay-$id\demo\checks" | Out-Null; Set-Location "C:\temp\relay-$id"
+'VALUE = 1' | Set-Content demo\src\app.py -Encoding ascii
+'import sys; sys.exit("VALUE = 2" not in open("src/app.py").read())' | Set-Content demo\checks\check.py -Encoding ascii
+git -C demo init -q; git -C demo add .; git -C demo -c user.name=demo -c user.email=demo@example.com commit -qm init
+'Change VALUE to 2' | Set-Content task.md -Encoding ascii
+'[{"test_id": "value", "argv": ["python", "-B", "checks/check.py"]}]' | Set-Content plan.json -Encoding ascii
+
+# 第一個 AI 開始，在工作副本改到一半就停掉
+$a = python -B -m mah relay start --task-id "relay-$id" --repo demo --task-file task.md --plan-file plan.json --dir src --controller claude | ConvertFrom-Json
+'VALUE = 2' | Set-Content "$($a.workspace)\src\app.py" -Encoding ascii
+
+# 第二個 AI 接手，看得到目標和已經改了什麼
+$b = python -B -m mah relay takeover --task-id "relay-$id" --from-turn 1 --controller codex | ConvertFrom-Json
+"目標　$($b.goal)"; "已經改了　$($b.changes.items.path)"; "下一步　$($b.message)"
+
+# 獨立驗收，再出報告
+python -B -m mah relay verify --task-id "relay-$id" --lease $b.lease | Out-Null
+$r = python -B -m mah relay report --task-id "relay-$id" --lease $b.lease | ConvertFrom-Json
+$r.text; "專案現在還是　$(Get-Content demo\src\app.py)"
+```
+
+畫面上會出現報告，而專案還是原本的內容。看過報告，決定採納才貼這一段：
+
+```powershell
+Invoke-Expression $r.decision_steps.apply | Out-Null
+"寫回後變成　$(Get-Content demo\src\app.py)"
+```
+
+實際使用時不用自己打這些指令。跟 AI 說「用接力做這件事」和「接手」，它會照[接力指南](.agents/skills/zmaharness/references/relay.md)執行，並把報告給你看。
+
+## 日常流程
+
+### 接力
+
+- 額度快用完，或工作可能要換 AI 時，跟 AI 說「用接力做這件事」。專案改到一半也能開始，先前的修改會分開列出並保留。
+- 前一個 AI 停掉後，打開另一個 AI 說「接手」。
+- 由 Codex 接手時，它要寫入專案外面的工作副本，第一次會問你能不能寫。允許就好，不想每次都問可以照[這裡](.agents/skills/zmaharness/references/relay.md#codex-不能寫入副本)設定。
+- 用完的副本不會自動刪除。執行 `python -B -m mah cleanup` 看清單，確認後加 `--apply`。
+
+### 在任意專案協作
+
+安裝後，用選定的主控開啟目標 Git 專案。在 Codex Desktop 輸入 `$zmaharness`、在 Claude Code 輸入 `/zmaharness`，或直接交辦開發工作；符合 T1～T5 觸發條件時，主控會先執行一次唯讀的 `python -B -m mah route`（檢查 Git 專案、本機設定、Worker 登入與額度並選模），再於對話顯示 **【zMAHarness 協作建議】** 卡片。
+
+- **不同意**：主控立即自行繼續原任務，同一問題不再追問。
+- **繼續協作**：選擇建議模型、備選模型，或手打覆寫模型／effort／範圍。主控完成派工後會獨立查核並決定是否採納。
+
+| 審查模式 | 適用情況 |
+| --- | --- |
+| **Context-Bundle** | 1～2 個核心檔案能完整封裝在預設 32 KB 的任務上限內，可審查未提交的完整檔案。 |
+| **Disposable Worktree** | 跨檔、大檔或需要追查關聯檔案。快照自動排除專案 AI 設定檔（`.claude/`、`AGENTS.md` 等，見 [詳細規則](docs/OPERATIONS_AND_LIMITS.md#路徑沙盒與進階設定)）。 |
+
+### 同意的信任模型
+
+- **對話核准（`codex_prompt`，預設）**：作者在對話中同意後，由主控執行 `python -B -m mah grant approve --via codex_prompt` 記錄核准。此紀錄由主控寫入，CLI 驗證卡片雜湊、範圍與次數，但無法阻止不遵守 Skill 的主控自行寫入。
+- **終端機核准（`manual_cli`）**：需要硬性保證時，在本機 TOML 設 `approval.mode = "manual_cli"`，之後每張卡（及共同開發／團隊最終採納拒絕）都須由作者在互動終端機親自輸入確認碼。單一 Worker 共同開發的原卡已包含一次本機整合，無須再核准整合卡。最終採納或拒絕仍由作者決定。
+
+### 不同的協作方式
+
+| 流程 | 用途 | 操作說明 |
+| --- | --- | --- |
+| 接力（`mah relay`） | 一個 AI 自己做的工作，做到一半換另一個接著做 | [接力指南](.agents/skills/zmaharness/references/relay.md) |
+| 唯讀審查／研究／委派實作 | 單次唯讀審查或委派 Claude 實作 | [協作規範](.agents/skills/zmaharness/SKILL.md) · [派工與驗收](.agents/skills/zmaharness/references/dispatch.md) |
+| 共同開發（`mah joint`） | 主控與 1 位 Worker 分工，同時支援 `--controller` 與 `--controller-id` | [共同開發指南](.agents/skills/zmaharness/references/joint.md) |
+| 團隊開發（`mah team`） | 主控與 2 位 Worker（`worker-1`、`worker-2`）多輪協作與討論 | [團隊開發指南](.agents/skills/zmaharness/references/team.md) |
+| 主控交接 | 已派出 Worker 的共同開發或團隊，換主控時交接租約 | [主控交接指南](.agents/skills/zmaharness/references/handoff.md) |
+| 歷史對話匯入 | 離線檢疫並逐項核准要帶入的歷史參考 | [對話匯入指南](.agents/skills/zmaharness/references/import.md) |
+
+**分工通常不會比較快，也不會比較省。** 寫程式往往不是最花時間的部分。寫指示、收件、整合和驗收的時間，會抵掉同時進行省下的時間，而且每位 Worker 都要重新讀專案，額度用得更多。主控自己幾分鐘就能做完的工作，直接做就好。想確認時先用下面的指令估算。
+
+#### 派工前先問值不值得
+
+`mah team suggest` 依你估的時間，建議由主控自己做還是分給 Worker、派誰。只讀模型目錄、本機設定和已存的額度紀錄，不啟動程式、不連網，也不建卡、不核准、不派工。
+
+```powershell
+python -B -m mah team suggest --controller claude --parts 3 --solo-minutes 40 --parallel-minutes 15
+```
+
+- `--parts` 是可獨立進行的份數，含主控自己那份。交接（`--overhead-minutes`）和驗收（`--verify-minutes`）預設各 5 分鐘。
+- 看 `action`：`controller` 是主控自己做，`propose` 是建議派工，`clarify` 是名稱認不得，要先問清楚。理由在 `reasons`，每位 Worker 的提醒在 `notices`。
+- `quota` 是 `unknown` 代表沒有可用的額度紀錄，不代表還有額度。
+- 作者指定模型時加 `--worker sonnet`，只會考慮那個模型，不會換成別的。也可用 `--effort` 指定思考程度。
+
+#### 整個資料夾一次列入
+
+`mah team prepare` 和 `mah joint prepare` 可用 `--shared-dir` 列入整個唯讀資料夾，不必逐檔寫 `--shared-file`。團隊另有 `--acceptance-only-dir`，裡面的檔案 Worker 看不到。兩個參數都可重複，也能和逐一列出的參數一起用。例如把下面共同開發範例的出卡指令改成：
+
+```powershell
+python -B -m mah joint prepare --task-id demo-2 --repo demo-repo --task-file task.md --plan-file plan.json --controller-file app.py --worker-file helper.py --shared-dir .
+```
+
+- 只列入 Git 已追蹤的檔案，含子資料夾。展開後逐一寫在卡片上並凍結，之後新增的檔案不會混進來。
+- 已分給某人或已逐一列出的檔案不會重複。同一個檔案同時在兩種資料夾裡時，算驗收專用，Worker 看不到。
+- 不能分享的檔案會略過，列在輸出的 `left_out`。`reason` 有 `private`（私人或 AI 設定）、`ignored`（被 `.gitignore` 排除）、`secret`（看起來含密碼或金鑰）、`not_text`（不是 UTF-8 文字）和 `unsafe`（連結、子模組、過大或路徑不安全）。核准前請先看過這份清單。
+- 資料夾不存在、不在專案內、其實是檔案，或沒有可列入的檔案時，會停下並寫出名稱。逐一列出的檔案不能分享時照樣拒絕，錯誤會寫出是哪個檔案和原因。
+
+#### 共同開發的離線範例
+
+以下範例全程離線，用內建的替身 `fake` 代替 Worker，走完「出卡 → 核准 → 共同開發 → 整合 → 獨立驗收 → 報告」，約 5～10 分鐘。
 
 先在專案外建立一個暫存資料夾與合成 Git 專案 `demo-repo`：
 
@@ -144,92 +274,6 @@ python -B -m mah joint report --task-id demo-1
 python -B -m mah joint apply --task-id demo-1 --report-sha256 <report_sha256> --decision-ref final:demo-yes --reason 作者確認報告並採納
 ```
 
-## 日常流程
-
-### 接力：一個 AI 做到一半，換另一個接著做
-
-額度突然歸零時，打開另一個 AI 說「接手」就好。它執行 `mah relay list` 裡的那一行，就看得到目標、改了哪些檔案、最後測試結果和下一步，舊的 AI 不用做任何事。工作在獨立副本進行，你說「採納並套用」之前，專案不會改變。接力不派工，也不呼叫模型。
-
-```powershell
-[Console]::OutputEncoding = [Text.Encoding]::UTF8
-mkdir C:\temp\mah-relay | Out-Null; Set-Location C:\temp\mah-relay; mkdir demo\src, demo\checks | Out-Null
-'VALUE = 1' | Set-Content demo\src\app.py -Encoding ascii
-'import sys; sys.exit("VALUE = 2" not in open("src/app.py").read())' | Set-Content demo\checks\check.py -Encoding ascii
-git -C demo init -q; git -C demo add .; git -C demo commit -qm init
-'Change VALUE to 2' | Set-Content task.md -Encoding ascii
-'[{"test_id": "value", "argv": ["python", "-B", "checks/check.py"]}]' | Set-Content plan.json -Encoding ascii
-
-# 第一個 AI 開始，改到一半就停掉
-$a = python -B -m mah relay start --task-id relay-1 --repo demo --task-file task.md --plan-file plan.json --dir src --controller claude | ConvertFrom-Json
-'VALUE = 2' | Set-Content "$($a.workspace)\src\app.py" -Encoding ascii
-
-# 第二個 AI 從清單接手，驗收並出報告
-python -B -m mah relay list
-$b = python -B -m mah relay takeover --task-id relay-1 --from-turn 1 --controller codex | ConvertFrom-Json
-python -B -m mah relay verify --task-id relay-1 --lease $b.lease
-$r = python -B -m mah relay report --task-id relay-1 --lease $b.lease | ConvertFrom-Json
-$r.text
-
-# 你看過報告，說「採納並套用」後才執行
-Invoke-Expression $r.decision_steps.apply
-```
-
-過程中你改了專案也沒關係。它會停下來列出變動，你說要繼續，AI 就換到專案現在的內容接著做，你的修改不會被蓋掉。這一版不支援刪除和改名。完整步驟見 [接力指南](.agents/skills/zmaharness/references/relay.md)。
-
-### 在任意專案協作
-
-安裝後，用選定的主控開啟目標 Git 專案。在 Codex Desktop 輸入 `$zmaharness`、在 Claude Code 輸入 `/zmaharness`，或直接交辦開發工作；符合 T1～T5 觸發條件時，主控會先執行一次唯讀的 `python -B -m mah route`（檢查 Git 專案、本機設定、Worker 登入與額度並選模），再於對話顯示 **【zMAHarness 協作建議】** 卡片。
-
-- **不同意**：主控立即自行繼續原任務，同一問題不再追問。
-- **繼續協作**：選擇建議模型、備選模型，或手打覆寫模型／effort／範圍。主控完成派工後會獨立查核並決定是否採納。
-
-| 審查模式 | 適用情況 |
-| --- | --- |
-| **Context-Bundle** | 1～2 個核心檔案能完整封裝在預設 32 KB 的任務上限內，可審查未提交的完整檔案。 |
-| **Disposable Worktree** | 跨檔、大檔或需要追查關聯檔案。快照自動排除專案 AI 設定檔（`.claude/`、`AGENTS.md` 等，見 [詳細規則](docs/OPERATIONS_AND_LIMITS.md#路徑沙盒與進階設定)）。 |
-
-### 同意的信任模型
-
-- **對話核准（`codex_prompt`，預設）**：作者在對話中同意後，由主控執行 `python -B -m mah grant approve --via codex_prompt` 記錄核准。此紀錄由主控寫入，CLI 驗證卡片雜湊、範圍與次數，但無法阻止不遵守 Skill 的主控自行寫入。
-- **終端機核准（`manual_cli`）**：需要硬性保證時，在本機 TOML 設 `approval.mode = "manual_cli"`，之後每張卡（及共同開發／團隊最終採納拒絕）都須由作者在互動終端機親自輸入確認碼。單一 Worker 共同開發的原卡已包含一次本機整合，無須再核准整合卡。最終採納或拒絕仍由作者決定。
-
-### 實作與多工流程
-
-| 流程 | 用途 | 操作說明 |
-| --- | --- | --- |
-| 唯讀審查／研究／委派實作 | 單次唯讀審查或委派 Claude 實作 | [協作規範](.agents/skills/zmaharness/SKILL.md) · [派工與驗收](.agents/skills/zmaharness/references/dispatch.md) |
-| 共同開發（`mah joint`） | 主控與 1 位 Worker 分工，同時支援 `--controller` 與 `--controller-id` | [共同開發指南](.agents/skills/zmaharness/references/joint.md) |
-| 團隊開發（`mah team`） | 主控與 2 位 Worker（`worker-1`、`worker-2`）多輪協作與討論 | [團隊開發指南](.agents/skills/zmaharness/references/team.md) |
-| 接力（`mah relay`） | 一個 AI 自己做的工作，做到一半換另一個接著做 | [接力指南](.agents/skills/zmaharness/references/relay.md) |
-| 主控交接 | 已派出 Worker 的共同開發或團隊，換主控時交接租約 | [主控交接指南](.agents/skills/zmaharness/references/handoff.md) |
-| 歷史對話匯入 | 離線檢疫並逐項核准要帶入的歷史參考 | [對話匯入指南](.agents/skills/zmaharness/references/import.md) |
-
-#### 派工前先問值不值得
-
-`mah team suggest` 依你估的時間，建議由主控自己做還是分給 Worker、派誰。只讀模型目錄、本機設定和已存的額度紀錄，不啟動程式、不連網，也不建卡、不核准、不派工。
-
-```powershell
-python -B -m mah team suggest --controller claude --parts 3 --solo-minutes 40 --parallel-minutes 15
-```
-
-- `--parts` 是可獨立進行的份數，含主控自己那份。交接（`--overhead-minutes`）和驗收（`--verify-minutes`）預設各 5 分鐘。
-- 看 `action`：`controller` 是主控自己做，`propose` 是建議派工，`clarify` 是名稱認不得，要先問清楚。理由在 `reasons`，每位 Worker 的提醒在 `notices`。
-- `quota` 是 `unknown` 代表沒有可用的額度紀錄，不代表還有額度。
-- 作者指定模型時加 `--worker sonnet`，只會考慮那個模型，不會換成別的。也可用 `--effort` 指定思考程度。
-
-#### 整個資料夾一次列入
-
-`mah team prepare` 和 `mah joint prepare` 可用 `--shared-dir` 列入整個唯讀資料夾，不必逐檔寫 `--shared-file`。團隊另有 `--acceptance-only-dir`，裡面的檔案 Worker 看不到。兩個參數都可重複，也能和逐一列出的參數一起用。例如把第一次使用的出卡指令改成：
-
-```powershell
-python -B -m mah joint prepare --task-id demo-2 --repo demo-repo --task-file task.md --plan-file plan.json --controller-file app.py --worker-file helper.py --shared-dir .
-```
-
-- 只列入 Git 已追蹤的檔案，含子資料夾。展開後逐一寫在卡片上並凍結，之後新增的檔案不會混進來。
-- 已分給某人或已逐一列出的檔案不會重複。同一個檔案同時在兩種資料夾裡時，算驗收專用，Worker 看不到。
-- 不能分享的檔案會略過，列在輸出的 `left_out`。`reason` 有 `private`（私人或 AI 設定）、`ignored`（被 `.gitignore` 排除）、`secret`（看起來含密碼或金鑰）、`not_text`（不是 UTF-8 文字）和 `unsafe`（連結、子模組、過大或路徑不安全）。核准前請先看過這份清單。
-- 資料夾不存在、不在專案內、其實是檔案，或沒有可列入的檔案時，會停下並寫出名稱。逐一列出的檔案不能分享時照樣拒絕，錯誤會寫出是哪個檔案和原因。
-
 進階規格（模型目錄與額度快取、清理保留規則與中英文代碼、隔離自測、遮蔽上限、報告與稽核細節）見：
 - [操作規格、上限與驗收紀錄](docs/OPERATIONS_AND_LIMITS.md)
 - [Adapter 與派工稽核說明](docs/ADAPTERS.md)
@@ -243,6 +287,7 @@ python -B -m mah joint prepare --task-id demo-2 --repo demo-repo --task-file tas
 - **`mah cleanup --older-than-days 0` 被拒絕**：指令列 `--older-than-days` 只接受 1 以上的正整數；若要停用 `--apply` 清理，請在 `harness.local.toml` 設定 `privacy.retain_run_dirs_days = 0`。詳見 [舊資料清理規則](docs/OPERATIONS_AND_LIMITS.md#舊資料清理規則)。
 - **Run 卡住（所有派工被結束碼 13 擋住）**：執行 `python -B -m mah resolve <run_id> --mark-failed --reason "<原因>"` 結束它（勿手動刪除收據檔）。
 - **`codex-exec` 以結束碼 17 拒絕並提到 system Codex configuration**：偵測到系統層 Codex 設定檔或機碼（`C:\ProgramData\OpenAI\Codex\` 或 `HKLM\SOFTWARE\Policies\OpenAI\Codex`），無法以 `--ignore-user-config` 排除；自建檔請移除或改名，公司管控環境請改用其他 Worker。
+- **Codex 接手後不能寫入工作副本**：見[Codex 不能寫入副本](.agents/skills/zmaharness/references/relay.md#codex-不能寫入副本)。
 - **Codex 沙盒或 `ZMAHARNESS_HOME` 被拒**：Codex 沙盒內派工須請求沙盒外執行；`ZMAHARNESS_HOME` 須為絕對路徑，且不可位於任何 Git 專案或雲端同步資料夾（如 OneDrive）內。詳見 [路徑、沙盒與進階設定](docs/OPERATIONS_AND_LIMITS.md#路徑沙盒與進階設定)。
 - **找不到 Skill 或 `agy`**：重開主控或開新對話再輸入 `$zmaharness`／`/zmaharness`；自訂 `agy` 路徑可填在 `harness.local.toml` 的 `agy_command`。
 - **PowerShell 無法執行腳本**：確認來源與執行原則後，可對單次程序執行 `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\setup.ps1`（`doctor.ps1` 亦同）。

@@ -1,9 +1,21 @@
 ---
 name: zmaharness
-description: 當任務符合 T1～T5 且協作有明確收益時，用 zMAHarness 提議唯讀分析或符合條件的委派實作，依作者的對話決定派工、獨立驗收並繼續原任務。作者說「接手」「換你做」或「額度快沒了」時，用接力換 AI 接著做。
+description: 作者說「接手」「換你做」「用接力」或「額度快沒了」時，用 zMAHarness 的接力換 AI 接著做。另外，當任務符合 T1～T5 且協作有明確收益時，提議唯讀分析或符合條件的委派實作，依作者的對話決定派工、獨立驗收並繼續原任務。
 ---
 
 # zMAHarness 協作
+
+## 接力
+
+作者說「接手」「換你做」時，先當成接力處理：
+
+1. 執行 `python -B -m mah relay list`。清單上有作者說的工作，就讀[接力](references/relay.md)，執行那一列的 `takeover_command`。
+2. 清單上沒有，才查 `python -B -m mah team list` 和 `python -B -m mah joint list`。那裡的任務已經派出 Worker，改看[主控交接](references/handoff.md)。
+3. 三份清單都沒有，就告訴作者沒有可以接手的紀錄。不要猜，也不要自己開始新的工作。
+
+作者說「用接力」「額度快沒了」，或明說這件工作可能中途換 AI 時，照[接力](references/relay.md)開始。接力不派工、不呼叫模型，不出協作卡。平常的小工作直接做完，不主動推銷接力。
+
+## 什麼時候提議協作
 
 Codex、Claude Code 與 Antigravity 都可擔任主控 Agent。主控 Agent（日常預設 Codex Sol High）平常直接完成原任務。一般工作不預載 Harness，也不為了提議協作主動查額度。
 只有符合下列條件且有實際收益，才提出一次協作建議。門檻沿用本機 TOML 的 `[triggers]`。
@@ -15,11 +27,6 @@ Codex、Claude Code 與 Antigravity 都可擔任主控 Agent。主控 Agent（�
 | T3 | 預計讀取達 `t3_read_files` 或 `t3_read_kb`，預期產出很小 |
 | T4 | 既有 Codex 額度快照達 `t4_codex_used_percent`，且有低成本驗收方法。委派實作只在 `mah route --task delegate_implement` 回傳 `t4.eligible: true` 時提議 |
 | T5 | 作者主動要求協作（含 Antigravity），或呼叫 `$zmaharness`（Codex）/`/zmaharness`（Claude Code） |
-
-## 接力
-
-作者說「接手」「換你做」「額度快沒了」，或明說這件工作可能中途換 AI 時，讀 [接力](references/relay.md) 並照著做。要接手就先執行 `python -B -m mah relay list`。接力不派工、不呼叫模型，不出協作卡。
-已經派出 Worker 的共同開發或團隊任務改看 [主控交接](references/handoff.md)。平常的小工作直接做完，不主動推銷接力。
 
 ## 出卡前檢查與選模
 
@@ -146,7 +153,7 @@ T4 與 T5 可用 `mah route --task delegate_implement --mode worktree` 檢查具
 
 不要主動提議共同開發。作者明確要求試用時，依 [共同開發](references/joint.md) 操作，預設使用離線替身。只有作者明確要求真實 Worker、看過列明範圍、Adapter、模型、effort 與 CLI 版本的完整卡片，並核准這一次派工後，才能使用 `claude-print` 或提案式的 `codex-exec`。
 
-主控與一位 Worker 各改自己負責的檔案。mah 在本機確定性整合，不呼叫模型，通過安全閘門和獨立驗收後出一份報告。作者對這份報告明確說「採納並套用」才寫回。提案式 Worker 上限、副本稽核與換對話交接規則見 [共同開發](references/joint.md) 與 [主控交接](references/handoff.md)；不得為恢復進度而重派。
+主控與一位 Worker 各改自己負責的檔案。mah 在本機確定性整合，不呼叫模型，通過安全閘門和獨立驗收後出一份報告。作者對這份報告明確說「採納並套用」才寫回。提案式 Worker 上限與副本稽核見 [共同開發](references/joint.md)；不得為恢復進度而重派。
 
 單一 Worker 和團隊都一樣，對話模式（`codex_prompt`）下由主控負責確認作者真的說了「採納並套用」，程式只記錄主控送出的決定。沉默、只同意派工、要求修改都不算採納，不確定就再問一次。作者要由程式把關時，改用終端確認模式（`manual_cli`），採納與拒絕都要作者在互動終端親手輸入確認碼。
 使用真實 Worker 時，主控如果用同一家服務，額度也會共用。卡片會寫明這句，提議時也要告訴作者。
@@ -155,7 +162,7 @@ T4 與 T5 可用 `mah route --task delegate_implement --mode worktree` 檢查具
 
 主控與一位 Worker 分工時用 `mah joint`。只有作者明確要求主控和兩位 Worker（固定代號 `worker-1`、`worker-2`）組隊開發時，才依 [團隊開發](references/team.md) 用 `mah team` 管理輪次、討論、整合與寫回。
 
-實測每派一輪連收件約多 1 分鐘、約 0.08 美元；主控幾分鐘內能做完的工作就不派。是否可同時執行以已核准團隊卡為準，選用隔離自測前先核對 [隔離自測設定與限制](references/team.md#選用隔離自測)（未列 `dev_tests` 不需要 Docker）。每種留言 `kind` 的必填欄位與 JSON 範例見 [團隊範例與留言格式](references/team.md#2-主控發言派工與收件)。
+分工通常不會比較快，也不會比較省，每位 Worker 都要重新讀專案。主控幾分鐘內能做完的工作就不派，不確定時先用 `mah team suggest` 估算。是否可同時執行以已核准團隊卡為準，選用隔離自測前先核對 [隔離自測設定與限制](references/team.md#選用隔離自測)（未列 `dev_tests` 不需要 Docker）。每種留言 `kind` 的必填欄位與 JSON 範例見 [團隊範例與留言格式](references/team.md#2-主控發言派工與收件)。
 
 ## 輕量主控
 

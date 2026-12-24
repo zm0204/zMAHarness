@@ -70,7 +70,7 @@ class DocsStructureAndQuickstartTests(unittest.TestCase):
         self.assertIn("references/team.md", skill)
 
     def test_readme_quickstart_offline_walkthrough_produces_first_report(self):
-        for filename, marker in (("README.md", "### 第一個離線範例"), ("README.en.md", "### First offline walkthrough")):
+        for filename, marker in (("README.md", "### 共同開發的離線範例"), ("README.en.md", "### Joint development walkthrough")):
             with self.subTest(doc=filename):
                 text = (REPO / filename).read_text(encoding="utf-8")
                 section = text.split(marker, 1)[1].split("\n## ", 1)[0]
