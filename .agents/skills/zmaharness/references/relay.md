@@ -25,12 +25,34 @@
    | `existing_changes` | 接力開始前專案就有的未提交修改，不算這次的工作 |
    | `workspace`、`lease` | 你的新副本，和之後每個指令都要帶的租約 |
 
-4. 只在 `workspace` 裡修改。不要改專案，也不要改前一位的副本。如果你的沙盒不能寫入這個位置，先請作者允許。
+4. 只在 `workspace` 裡修改。不要改專案，也不要改前一位的副本。沙盒不能寫入這個位置時，先請作者允許。Codex 看下面的[說明](#codex-不能寫入副本)，Antigravity 用 `run_command` 的 `BypassSandbox: true`，由作者單次核准。
 
 回覆說「已經由某某接走」時，那一位才是現在負責的人。停下來告訴作者，作者仍要你接手，才執行回覆裡新的 `takeover_command`。
 回覆說「正在驗收」或「正在寫回」時，等它結束再執行同一行。
 
 如果你自己的指令被擋，並說現在由別人負責，就停止修改。你的舊副本不會再被採用。
+
+### Codex 不能寫入副本
+
+Codex 預設只能寫入開啟時的專案和暫存資料夾，寫其他地方要先問作者（[官方說明](https://learn.chatgpt.com/docs/agent-approvals-security)）。副本和 mah 的紀錄都在狀態資料夾，回覆的 `codex_write_access` 有完整路徑。
+
+- **最簡單**　Codex 詢問時，請作者允許。桌面版和 CLI 都一樣，不用改設定。
+- **CLI 不想每次都問**　重新開啟時加上這個資料夾，用 `/status` 可以確認（[官方說明](https://learn.chatgpt.com/docs/developer-commands?surface=cli)）。
+
+  ```text
+  codex --add-dir "<狀態資料夾>"
+  ```
+
+- **桌面版不想每次都問**　由作者自己在 Codex 的 `config.toml` 加上下面這段，再開新對話。CLI 也讀同一份設定（[設定項目](https://learn.chatgpt.com/docs/config-file/config-reference)）。設定裡已經有 `default_permissions` 時不能混用，改照[權限設定](https://learn.chatgpt.com/docs/permissions)把資料夾加進 `workspace_roots`。
+
+  ```toml
+  sandbox_mode = "workspace-write"
+
+  [sandbox_workspace_write]
+  writable_roots = ['<狀態資料夾>']
+  ```
+
+有使用者回報 Windows 加了 `writable_roots` 仍會詢問（[尚未結案的回報](https://github.com/openai/codex/issues/23552)），遇到時照樣請作者允許。不要為了這件事改用不受限制的完整存取，也不要替作者改 Codex 的設定。
 
 ## 開始一個可以換手的工作
 

@@ -80,6 +80,17 @@ def _base(manager, view):
     return _folder(manager, view.task_id) / ("base" if view.number == 1 else f"base-{view.number}")
 
 
+def _codex_note(manager, name):
+    """Codex may only write inside the project it was opened in, and neither the copy nor the ledger is there."""
+    if not name.casefold().startswith("codex"):
+        return {}
+    state = manager.database.parent
+    return dict(codex_write_access=(
+        f"副本和 mah 的紀錄都在 {state}，不在 Codex 開啟的專案裡。Codex 詢問能不能寫入時，請作者允許。不想每次都問，"
+        f"CLI 重新開啟時加 --add-dir \"{state}\"，桌面版照接力說明的「Codex 不能寫入副本」把這個資料夾加進設定。"
+        "不要因此改用不受限制的完整存取"))
+
+
 def takeover_command(view):
     return f"mah relay takeover --task-id {view.task_id} --from-turn {view.turn}"
 
@@ -351,7 +362,8 @@ def start(manager, repo, *, task_id, controller, task, files=(), folders=(), pla
         existing_changes=_clip(record["existing"]), left_out=_clip(left_out), notices=notices,
         message="專案在作者採納前不會改變。只在 workspace 裡修改，改完一段就執行 next_step 記下測試結果。"
                 "換 AI 時，把 takeover_command 整行給下一位",
-        takeover_command=takeover_command(view), next_step="mah relay test" + _flags(task_id, lease))
+        takeover_command=takeover_command(view), next_step="mah relay test" + _flags(task_id, lease),
+        **_codex_note(manager, controller))
 
 
 def _limit(value, default, maximum, name):
@@ -782,7 +794,7 @@ def takeover(manager, task_id, *, from_turn, controller=None):
     if left:
         out["not_carried_over"] = _clip(left)
     out["taken_from"] = observed.controller
-    return out
+    return out | _codex_note(manager, name)
 
 
 @contextmanager

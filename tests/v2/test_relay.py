@@ -184,6 +184,14 @@ class RelayFlowTests(RelayCase):
         with self.assertRaises(Exception), transaction(self.state / "ledger.sqlite3") as db:
             db.execute("DELETE FROM relay_events")
 
+    def test_codex_is_told_which_folder_it_must_be_allowed_to_write(self):
+        self.assertNotIn("codex_write_access", self.begin())
+        note = self.take(1, "codex")["codex_write_access"]
+        self.assertIn(f'--add-dir "{self.state}"', note)
+        self.assertTrue(self.copy.is_relative_to(self.state))
+        self.assertIn("請作者允許", note)
+        self.assertNotIn("codex_write_access", self.take(2, "claude"))
+
     def test_a_stale_takeover_line_names_the_winner(self):
         self.begin()
         self.take(1, "bravo")
