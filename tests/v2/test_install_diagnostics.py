@@ -42,6 +42,20 @@ class InstallDiagnosticsTests(unittest.TestCase):
         self.assertIn(str(home / "harness.local.toml"), joined)
         self.assertIn("Copy-Item" if os.name == "nt" else "cp ", joined)
 
+    def test_where_deduplicates_paths_and_respects_disabled_user_site(self):
+        from mah.config import where_report
+
+        package = REPO / "mah"
+        with (patch("site.getusersitepackages", return_value=str(self.root)),
+              patch("sys.flags", no_user_site=1),
+              patch("mah.__path__", [str(package), str(package / ".." / "mah")]) as paths):
+            self.assertFalse(where_report(None)["copy_mismatch"])
+            paths.append(str(self.root / "mah"))
+            other = where_report(None)
+            self.assertTrue(other["copy_mismatch"])
+            self.assertNotIn("python -s", other["warning"])
+            self.assertEqual(other["warning"].count(str(package)), 1)
+
     def test_where_reports_loaded_copy_and_detects_pth_mismatch(self):
         home = self.root / "mah-home"
         home.mkdir()

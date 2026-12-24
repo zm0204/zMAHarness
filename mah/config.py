@@ -244,13 +244,14 @@ def where_report(config_path=None):
     except Exception:
         pass
 
-    pkg_paths = [str(Path(p).resolve()) for p in getattr(_mah_pkg, "__path__", [package_path])]
+    pkg_paths = dict.fromkeys(Path(p).resolve() for p in getattr(_mah_pkg, "__path__", [package_path]))
+    advice = ("請檢查 PYTHONPATH 和目前目錄，避免混用不同副本。" if sys.flags.no_user_site else
+              "請改用 python -s -B -m mah 搭配 PYTHONPATH，避免混用不同副本。")
     mismatch = False
     warnings = []
     if len(pkg_paths) > 1:
         mismatch = True
-        warnings.append("偵測到多個 mah 目錄同時被載入：" + "、".join(pkg_paths)
-                        + "。請改用 python -s -B -m mah 搭配 PYTHONPATH，避免混用不同副本。")
+        warnings.append("偵測到多個 mah 目錄同時被載入：" + "、".join(map(str, pkg_paths)) + "。" + advice)
     if pth_target:
         try:
             same = Path(pth_target).resolve() == repo_root
@@ -260,8 +261,7 @@ def where_report(config_path=None):
             mismatch = True
             warnings.append(
                 f"目前載入的副本（{repo_root}）與 zmaharness.pth 註冊的副本（{pth_target}）不同。"
-                "若要獨立測試指定副本，請改用 python -s -B -m mah 搭配 PYTHONPATH；"
-                "若要切換預設副本，請於該副本重新執行 setup.ps1。"
+                + advice + "若要切換預設副本，請於該副本重新執行 setup.ps1。"
             )
 
     result = {
