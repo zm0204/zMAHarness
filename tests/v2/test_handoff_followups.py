@@ -220,7 +220,8 @@ class FencedTests(HandoffCase):
                 result = self.call(*args, code=10)
                 self.assertIn("現在由 second 負責", result["error"])
                 self.assertIn("Controller fenced", result["error"])
-                self.assertIn("second", result["next_step"])
+                self.assertIn("second", result["message"])
+                self.assertEqual(result["next_step"], "mah team list")
                 self.assertNotIn("takeover", json.dumps(result))
                 self.assertNotIn(sent["lease"], json.dumps(result))
         with redirect_stderr(io.StringIO()) as err:

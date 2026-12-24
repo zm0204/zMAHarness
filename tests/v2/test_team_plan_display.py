@@ -124,10 +124,13 @@ class TeamCommandTests(unittest.TestCase):
         team, = json.loads(self.cli("joint", "list"))["tasks"]
         self.assertEqual((team["task_id"], team["kind"], team["next"]), ("menu", "team", "team_only"))
         for args in (("status",), ("status", "--controller", "fixture"), ("takeover", "--controller", "fixture")):
-            self.assertEqual(json.loads(self.cli("joint", *args, "--task-id", "menu")), team)
+            view = json.loads(self.cli("joint", *args, "--task-id", "menu"))
+            self.assertEqual({k: view[k] for k in team}, team)
+            self.assertIn("team status --task-id menu", view["next_step"])
         for action in ("apply", "reject"):
+            extra = ("--report-sha256", "0" * 64) if action == "apply" else ()
             error = self.cli("joint", action, "--task-id", "menu", "--decision-ref", "fixture",
-                             "--reason", "測試", expect=10)
+                             "--reason", "測試", *extra, expect=10)
             self.assertIn("團隊任務", error)
         self.assertFalse((self.ledger.database.parent / "joint-locks").exists())
 

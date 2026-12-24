@@ -87,7 +87,10 @@ class JointRecoveryTests(unittest.TestCase):
         pending = safe_apply.status(self.service, self.rid)
         self.assertEqual(pending["phase"], phase)
         with patch.object(safe_apply, "_install", side_effect=AssertionError("Unexpected install")):
-            self.assertEqual(self.apply(self.report["report_sha256"]), pending | {"next": "recover_apply"})
+            applied = self.apply(self.report["report_sha256"])
+            expected = pending | {"next": "recover_apply"}
+            self.assertEqual({k: applied[k] for k in expected}, expected)
+            self.assertIn("joint recover", applied["next_step"])
             self.assertEqual(self.case.manager.database.read_bytes(), before)
             self.assertEqual((self.case.repo / "src/api.py").read_bytes(), b"api = 2\n")
             self.assertEqual(self.command("recover")["phase"], "rolled_back")

@@ -210,7 +210,7 @@ class StoppedTeamTests(ManagedTeam):
                          ("worker-1", 1, "worker_failed", run))
         for phrase in ("worker-1 第 1 輪", worker_result.REASONS["worker_failed"], f"audit {run}",
                        f"grant close {self.grant['grant_id']}"):
-            self.assertIn(phrase, state["next_step"])
+            self.assertIn(phrase, state["message"])
         self.assertEqual((state["usage"]["total_tokens"], state["usage"]["cost_usd"], state["usage"]["runs"]),
                          (642, 0.1, 2))
         # Nothing from the failed round reaches the discussion, another round or an integration.
@@ -226,8 +226,8 @@ class StoppedTeamTests(ManagedTeam):
         self.joint.cli("grant", "close", self.grant["grant_id"])
         closed = self.command("status")
         self.assertEqual(closed["stop_reason"], "closed")
-        self.assertIn(worker_result.REASONS["worker_failed"], closed["next_step"])
-        self.assertNotIn("grant close", closed["next_step"])
+        self.assertIn(worker_result.REASONS["worker_failed"], closed["message"])
+        self.assertNotIn("grant close", closed["message"])
 
     def test_retained_output_is_removed_with_the_finished_task(self):
         self.start()

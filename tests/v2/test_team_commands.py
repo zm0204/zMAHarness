@@ -229,8 +229,10 @@ class TeamCommandTests(TeamCase):
             for value in (None, "0" * 64, latest[:12], old):
                 with self.subTest(action=action, value=value):
                     args = () if value is None else ("--report-sha256", value)
-                    result = self.call(action, *args, *DECISION, code=10)
-                    self.assertIn(latest, dump(result))
+                    expected = 2 if action == "apply" and value is None else 10
+                    result = self.call(action, *args, *DECISION, code=expected)
+                    if expected == 10:
+                        self.assertIn(latest, dump(result))
                     self.assertEqual(self.call("status")["stage"], "awaiting_decision")
                     self.assert_project()
         self.call("reject", "--report-sha256", latest, *DECISION)

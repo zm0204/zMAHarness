@@ -117,7 +117,9 @@ class WorkerSettingsTests(unittest.TestCase):
             second = self.command("report")
             self.assertNotEqual(first["report_sha256"], second["report_sha256"])
             self.command("apply", *decide, "--report-sha256", first["report_sha256"], expect=10)
-            self.command("apply", *decide, expect=10)
+            with self.assertRaises(SystemExit) as missing_sha:
+                self.command("apply", *decide)
+            self.assertEqual(missing_sha.exception.code, 2)
             case.assert_source()
             self.command("apply", *decide, "--report-sha256", second["report_sha256"])
             case.assert_source(applied=True)

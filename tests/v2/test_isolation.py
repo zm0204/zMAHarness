@@ -310,7 +310,7 @@ class IsolationTests(unittest.TestCase):
 
     def test_ready_image_is_read_only_and_quick(self):
         self.fails("not_prepared", self.ready)
-        self.call.assert_not_called()
+        self.assertEqual([args[:2] for args in self.engine.calls], [["version", "--format"]])
         self.assertFalse(self.state.exists())
         record, _, _ = self.setup_image()
         self.engine.calls.clear()

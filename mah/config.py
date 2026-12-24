@@ -1,8 +1,12 @@
 """Load the local Harness settings using the Python standard library."""
+import ast
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import shlex
+import site
+import sys
 import tomllib
 
 from .adapters.api_providers import parse_providers
@@ -169,6 +173,119 @@ def _local_path(path, name):
     return path
 
 
+def example_config_path():
+    return Path(__file__).resolve().parent.parent / "harness.local.example.toml"
+
+
+def missing_config_hint(target_path):
+    template = example_config_path()
+    target = Path(target_path)
+    if os.name == "nt":
+        q_src = "'" + str(template).replace("'", "''") + "'"
+        q_dst = "'" + str(target).replace("'", "''") + "'"
+        copy_cmd = f"Copy-Item -LiteralPath {q_src} -Destination {q_dst}"
+    else:
+        copy_cmd = f"cp {shlex.quote(str(template))} {shlex.quote(str(target))}"
+    return f"範本位置：{template}。可先複製範本：{copy_cmd}"
+
+
+def _pth_target(pth_path):
+    try:
+        text = pth_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not text:
+        return None
+    match = re.search(r"\bp\s*=\s*('(?:\\.|[^'])*'|\"(?:\\.|[^\"])*\")", text)
+    if match:
+        try:
+            value = ast.literal_eval(match.group(1))
+            if isinstance(value, str) and value:
+                return value
+        except (SyntaxError, ValueError):
+            pass
+    first = text.splitlines()[0].strip()
+    return first if first and not first.startswith("import ") else None
+
+
+def where_report(config_path=None):
+    """Read-only offline summary of which zMAHarness copy, Python, and config are active."""
+    import mah as _mah_pkg
+
+    entry_path = (Path(__file__).resolve().parent / "__main__.py").resolve()
+    package_path = entry_path.parent
+    repo_root = package_path.parent
+    example = example_config_path()
+
+    config_error = None
+    if config_path is not None:
+        resolved_cfg = Path(config_path).expanduser().resolve()
+        config_source = "--config"
+    else:
+        try:
+            info = path_report()
+            resolved_cfg = default_config_path().expanduser().resolve()
+            config_source = info["source"]
+            if info["legacy_config"] and resolved_cfg == Path(info["legacy_config"]).expanduser().resolve():
+                config_source = "legacy"
+        except ConfigError as exc:
+            resolved_cfg = None
+            config_source = "error"
+            config_error = str(exc)
+
+    config_found = bool(resolved_cfg and resolved_cfg.is_file())
+    pth_path = None
+    pth_target = None
+    try:
+        candidate = Path(site.getusersitepackages()) / "zmaharness.pth"
+        if candidate.is_file():
+            pth_path = str(candidate)
+            pth_target = _pth_target(candidate)
+    except Exception:
+        pass
+
+    pkg_paths = [str(Path(p).resolve()) for p in getattr(_mah_pkg, "__path__", [package_path])]
+    mismatch = False
+    warnings = []
+    if len(pkg_paths) > 1:
+        mismatch = True
+        warnings.append("偵測到多個 mah 目錄同時被載入：" + "、".join(pkg_paths)
+                        + "。請改用 python -s -B -m mah 搭配 PYTHONPATH，避免混用不同副本。")
+    if pth_target:
+        try:
+            same = Path(pth_target).resolve() == repo_root
+        except OSError:
+            same = False
+        if not same:
+            mismatch = True
+            warnings.append(
+                f"目前載入的副本（{repo_root}）與 zmaharness.pth 註冊的副本（{pth_target}）不同。"
+                "若要獨立測試指定副本，請改用 python -s -B -m mah 搭配 PYTHONPATH；"
+                "若要切換預設副本，請於該副本重新執行 setup.ps1。"
+            )
+
+    result = {
+        "repo_root": str(repo_root),
+        "package_path": str(package_path),
+        "entry_path": str(entry_path),
+        "python": sys.executable,
+        "config_path": str(resolved_cfg) if resolved_cfg is not None else None,
+        "config_found": config_found,
+        "config_source": config_source,
+        "example_config_path": str(example),
+        "user_site_pth": pth_path,
+        "user_site_target": pth_target,
+        "copy_mismatch": mismatch,
+    }
+    if config_error:
+        result["config_error"] = config_error
+    elif not config_found and resolved_cfg is not None:
+        result["missing_config_hint"] = missing_config_hint(resolved_cfg)
+    if warnings:
+        result["warning"] = " ".join(warnings)
+    return result
+
+
 def load_config(path=None):
     config_path = (Path(path) if path is not None else default_config_path()).expanduser().resolve()
     try:
@@ -176,7 +293,7 @@ def load_config(path=None):
             supplied = tomllib.load(file)
     except FileNotFoundError:
         if path is not None:
-            raise ConfigError("找不到指定的 TOML 設定檔") from None
+            raise ConfigError(f"找不到指定的 TOML 設定檔：{config_path}。{missing_config_hint(config_path)}") from None
         supplied = {}
     except (OSError, ValueError) as exc:
         raise ConfigError("無法讀取設定檔，請檢查 UTF-8 與 TOML 語法") from exc

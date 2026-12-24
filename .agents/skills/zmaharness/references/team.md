@@ -36,7 +36,7 @@
 ]
 ```
 
-每位可排 1 到 3 輪，總數受本機上限限制。`depends` 指向須先驗收的 Worker，不能循環。只有作者明確同意真實 Worker，才把對應的 `adapter` 改為 `claude-print` 或 `codex-exec`，並填入核准的 `model` 和 `effort`。可設 `timeout_seconds`，真實 Worker 預設 180 秒。出卡會檢查真實 CLI 版本，卡片核准後不得換模型或擴大範圍。
+`workers.json` 須包含兩筆物件，`participant` 固定填 `"worker-1"` 與 `"worker-2"`（不可自訂名稱）。每位可排 1 到 3 輪，總數受本機上限限制。`depends` 指向須先驗收的 Worker，不能循環。只有作者明確同意真實 Worker，才把對應的 `adapter` 改為 `claude-print` 或 `codex-exec`，並填入核准的 `model` 和 `effort`。可設 `timeout_seconds`，真實 Worker 預設 180 秒。出卡會檢查真實 CLI 版本，卡片核准後不得換模型或擴大範圍。
 
 ### 選擇真實 Worker
 
