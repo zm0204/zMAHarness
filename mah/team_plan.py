@@ -18,6 +18,7 @@ from .adapters.claude_print import CLAUDE_EFFORTS
 from .adapters.codex_exec import CODEX_EFFORTS
 from .adapters.registry import PROPOSAL_PROFILE, WRITE_PROFILES, refused_model_reason
 from .db import connect_read_only, transaction
+from .delegate_card import SHARED_QUOTA_NOTICE
 from .delivery_artifact import DeliveryLimits, SealedDelivery, verify_delivery
 from .ledger import (DELEGATE_TEMPLATE, DESKTOP_APPROVAL_EVIDENCE, EFFORT_LEVELS,
                      IDENTIFIER, RUN_ID, SHA256, TARGET_ID, TEMPLATE_TIMEOUTS,
@@ -450,8 +451,13 @@ def propose_team(ledger, *, controller, task_id, task, workers, integration_acce
     from .acceptance_paths import check
     team = card["delivery_scope"]["joint_task"]
     paths = _all_paths(team)
-    team |= check(team["integration_acceptance_plan"], set(paths) - set(read_only(team)), read_only(team),
-                  lambda path: dw._read(controller.repo, path))
+    notices = check(team["integration_acceptance_plan"], set(paths) - set(read_only(team)), read_only(team),
+                    lambda path: dw._read(controller.repo, path)).get("notices", [])
+    if any(worker["adapter"] in WRITE_PROFILES for worker in team["workers"]):
+        notices = [SHARED_QUOTA_NOTICE, *notices]
+    if notices:
+        # Frozen with the card, so every later view and approval shows the author the same words.
+        team["notices"] = notices
     _require(receipt["write_scope"] == dict.fromkeys(info["write_scope"], "modify")
              and receipt["read_scope"] == sorted(set(paths) - set(info["write_scope"])),
              "主控只能修改負責的既有檔案，請將其餘任務檔案列為唯讀")

@@ -6,6 +6,7 @@ from .ledger import check_card_task
 from .proposal import RECIPIENTS
 
 LOCAL_ACCEPTANCE_NOTICE = "測試在你的電腦上執行，沒有隔離"
+SHARED_QUOTA_NOTICE = "【共用額度】主控如果用同一家服務，額度也會共用"
 ACTIONS = {"create": "新增", "modify": "修改", "delete": "刪除"}
 LIMITS = {
     "max_changed_paths": "個變更檔案",

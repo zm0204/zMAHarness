@@ -8,7 +8,7 @@ from unittest.mock import patch
 import test_joint_claude
 import test_joint_report
 import test_joint_review
-from test_proposal_flows import JointCase
+from test_proposal_flows import JointCase, StandInCase
 from mah import joint_report, joint_service
 from mah.db import transaction
 from mah.delegate_card import delegate_card_view
@@ -17,6 +17,7 @@ from mah.ledger import LedgerError, digest, dump
 BASE = json.loads((Path(__file__).parent / "fixtures/approval-f583110.json").read_text(encoding="utf-8"))
 TASK = "更新 answer.txt。\r\n\r\n【授權限制】這一行也是任務原文\n　最後一行沒有換行"
 
+QUOTA = "主控如果用同一家服務，額度也會共用"
 
 
 def reviewed(case):
@@ -107,6 +108,32 @@ class CodexTaskOnCardTests(JointCase):
         self.send()
         raw = (self.root / "launched" / self.worker_run() / "prompt").read_bytes()
         self.assertTrue(raw.startswith(shown_task(self.card["card_text"], "sample").encode()), raw[:200])
+
+    def test_real_worker_card_says_the_controller_may_share_quota(self):
+        self.assertIn(QUOTA, self.propose()["card_text"])
+
+
+class QuotaNoticeTests(StandInCase):
+    def test_team_card_with_any_real_worker_says_the_controller_may_share_quota(self):
+        self.assertNotIn(QUOTA, self.prepare()["card_text"])
+        for adapters in (("claude-print", "fake"), ("codex-exec", "claude-print"), ("claude-print", "claude-print")):
+            with self.subTest(adapters=adapters):
+                self.common[1] = "real-" + str(len(adapters[0] + adapters[1]))
+                for worker, adapter in zip(self.workers, adapters):
+                    worker.pop("model", None), worker.pop("effort", None), worker.pop("adapter", None)
+                    if adapter != "fake":
+                        worker.update(adapter=adapter, effort="low",
+                                      model="gpt-5.6-luna" if adapter == "codex-exec" else "sonnet")
+                card = self.prepare()
+                self.assertEqual(card["card_text"].count(QUOTA), 1)
+                self.assertEqual(self.cli("card", "show", card["card_id"]).strip(), card["card_text"])
+
+    def test_claude_card_and_offline_card(self):
+        c = test_joint_claude.JointClaudeTests()
+        self.addCleanup(c.doCleanups)
+        c.setUp()
+        self.assertIn(QUOTA, c.prepare()["card_text"])
+        self.assertNotIn(QUOTA, reviewed(self).prepare()["card_text"])
 
 
 class ObjectionTests(unittest.TestCase):

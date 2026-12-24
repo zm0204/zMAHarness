@@ -29,7 +29,7 @@ from . import candidate_review, collaboration, delegate_workspace as dw, import_
 from . import import_echo, joint_report, safe_apply
 from .adapters.registry import PROPOSAL_PROFILE, WRITE_PROFILES
 from .atomic_io import atomic_write
-from .delegate_card import delegate_card_text, delegate_card_view
+from .delegate_card import SHARED_QUOTA_NOTICE, delegate_card_text, delegate_card_view
 from .delegate_prepare import check_t5_cooldown, check_write_version, write_adapter
 from .db import connect_read_only
 from .delivery_artifact import DeliveryLimits, check_state_path, _modes, _authorization as artifact_authorization
@@ -142,6 +142,7 @@ def prepare(manager, storage, repo, *, task_id, task, controller_files, worker_f
         _require(len(task) + extra <= limit, "任務與參考資料合計超過任務輸入上限，請縮短任務或減少引用", 16)
         target["imports"] = imports
     if worker_adapter in WRITE_PROFILES:
+        notices = [SHARED_QUOTA_NOTICE, *notices]
         _require(config is not None and worker_model is not None and worker_effort is not None,
                  f"{worker_adapter} 需要本機設定、--worker-model 及 --worker-effort", 2)
         _require(valid_id(IDENTIFIER, task_id) and type(ttl_minutes) is int
