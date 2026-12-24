@@ -138,9 +138,7 @@ class JointReviewTests(unittest.TestCase):
 
     def test_first_report_requires_exact_hash_and_cannot_extend_expired_approval(self):
         report = self.report()
-        with self.assertRaises(SystemExit) as missing_sha:
-            self.decide("apply")
-        self.assertEqual(missing_sha.exception.code, 2)
+        self.decide("apply", expect=2)
         self.decide("apply", {"report_sha256": "0" * 64}, expect=10)
         self.f.now += timedelta(hours=6)
         self.command("joint", "report", "--task-id", "review", expect=10)
