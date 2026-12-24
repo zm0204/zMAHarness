@@ -408,6 +408,30 @@ def recover(manager, storage, task_id, *, controller=None, lease=None, allow_ter
         raise LedgerError(10, str(exc)) from exc
 
 
+def settle(manager, storage, task_id, *, state_sha256, decision_ref, reason, controller=None, lease=None,
+           approved_via="codex_prompt", confirm=None):
+    """The author ends a writeback that recovery could not undo. The fence is the one of recover."""
+    from . import joint_recovery, safe_apply, settle as settling
+    from .delivery_service import DeliveryService
+
+    try:
+        with _writer(manager, task_id):
+            with transaction(manager.database) as db:
+                head, _, saved = _journal(db, task_id)
+                if head:
+                    _present(head, controller, lease)
+                else:
+                    require(lease is None, "Unknown controller lease")
+                run_id = _check_task(db, storage, task_id).get("integration_run_id")
+                require(run_id, "Nothing to recover")
+                joint_recovery.settling(manager, storage, task_id, saved, run_id)
+            settling.settle(DeliveryService(manager), run_id, task_id=task_id, state_sha256=state_sha256,
+                            decision_ref=decision_ref, reason=reason, approved_via=approved_via, confirm=confirm)
+            return safe_apply.status(DeliveryService(manager), run_id)
+    except HandoffError as exc:
+        raise LedgerError(10, str(exc)) from exc
+
+
 def _command(manager, storage, args, invoke):
     action = args.action
     if action == "list":
@@ -448,6 +472,8 @@ def _command(manager, storage, args, invoke):
     if action == "recover":
         require(confirmation is None, "Unexpected controller confirmation")
         return recover(manager, storage, tid, controller=args.controller, lease=args.lease)
+    if action == "settle":  # Like recover, it checks the current controller itself.
+        return invoke()
     if action == "status" and not (args.controller or args.lease):
         with closing(connect_read_only(manager.database)) as db:
             db.execute("BEGIN")

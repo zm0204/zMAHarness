@@ -3,6 +3,7 @@
     start -> (edit the copy) -> test -> verify -> report -> apply | reject
                     takeover at any point, without the previous AI
                     rebase when the author changed the project meanwhile and wants to go on
+                    recover after an interrupted writeback, settle when later edits stop that
 
 Nothing is dispatched and no model is called, so there is no card to approve. The project stays unchanged
 until the author adopts the report. Sealing, checks, independent acceptance, the recorded decision,
@@ -19,7 +20,8 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 from . import (acceptance_paths, collaboration, delegate_workspace as dw, delivery_artifact as artifact, joint_service,
-               relay_copy as copies, relay_ledger as journal, relay_merge as merge, safe_apply, scope_files)
+               relay_copy as copies, relay_ledger as journal, relay_merge as merge, safe_apply, scope_files,
+               settle as settling)
 from .atomic_io import atomic_write
 from .db import connect_read_only
 from .delivery_ledger import TERMINAL_EVIDENCE, joint_expiry, previous_decision
@@ -41,7 +43,7 @@ WRITING = ("accepted", "recover")
 LABELS = {
     None: "進行中", "interrupted": "驗收中斷", "failed": "驗收沒過", "verified": "等作者決定", "expired": "驗收已過期",
     "superseded": "進行中", "accepted": "已採納，還沒開始寫回", "recover": "寫回中斷", "undone": "寫回已撤回",
-    "applied": "已寫回", "rejected": "作者已拒絕",
+    "settled": "寫回已由作者結束", "applied": "已寫回", "rejected": "作者已拒絕",
 }
 
 
@@ -514,7 +516,8 @@ def _submission(manager, view):
         applied = out["applied"] = safe_apply.status(service, run_id)
         phase = applied and applied["phase"]
         out["phase"] = ("applied" if phase == "applied" else "undone" if phase in ("aborted", "rolled_back")
-                        else "recover" if phase else "undone" if expired else "accepted")
+                        else "settled" if phase == settling.PHASE else "recover" if phase
+                        else "undone" if expired else "accepted")
     elif delivery and delivery["accepted"] == "rejected":
         out["phase"] = "rejected"
     elif run["state"] in ("FAILED", "FAILED_PRE_SUBMIT", "CANCELLED", "ABANDONED"):
@@ -572,9 +575,6 @@ def _advice(view, lease, submission, result, last, moved, arrived=()):
     if phase in WRITING:
         done = ("寫回中途停下，先撤回這次寫入的部分" if phase == "recover" else
                 "作者已採納，但還沒開始寫回，可以接續。不要再問一次作者")
-        conflicts = (submission["applied"] or {}).get("conflicts")
-        if conflicts:
-            done = f"有檔案在寫回後又被改過，沒有動它們，請作者先處理 {_names(conflicts)}，再執行一次"
         return done, "mah relay recover" + flags
     if moved:
         return (f"專案在接力開始後有變動（{_names(moved)}），現在不能驗收或寫回。把變動告訴作者，"
@@ -621,6 +621,18 @@ def progress(manager, view, lease=None):
         out["changes"] = _clip(view.submitted["changes"])
         out["message"], out["next_step"] = _advice(view, lease, submission, None, None, None)
         return out
+    if phase == "settled":
+        ended = submission["applied"][settling.PHASE]
+        out["last_writeback"] = {name: ended[name] for name in ("reason", "backup_folder", "files")}
+    stuck = _unsettled(manager, view, lease, submission, out) if phase == "recover" else None
+    if stuck and "note" in stuck:  # The project or its backup is not what it was, so nothing else can be compared.
+        out.update(message=settling.advice(stuck), next_step="mah relay recover" + _flags(view.task_id, lease),
+                   takeover_command=takeover_command(view))
+        if mine:
+            out.update(lease=lease, workspace=str(_copy(manager, view)))
+        else:
+            out["next_step"] = "mah relay status" + _flags(view.task_id)
+        return out
     baseline = _baseline(manager, view)
     result = _inspect(manager, view, baseline)
     last = _last_test(view, result)
@@ -640,6 +652,10 @@ def progress(manager, view, lease=None):
     if submission and phase in ("verified", "expired"):
         out["acceptance_valid_until"] = display_time(submission["expires_at"])
     message, command = _advice(view, lease, submission, result, last, moved, arrived)
+    if stuck:
+        message = settling.advice(stuck)
+    elif phase == "settled":
+        message = f"上次寫回由作者決定用專案當時的樣子結束，備份在 {ended['backup_folder']}。{message}"
     if result.ignored:
         message += f"。注意，{_ignored_text(result.ignored)}"
     if mine:
@@ -660,6 +676,15 @@ def progress(manager, view, lease=None):
     if phase not in FINISHED:
         out["takeover_command"] = takeover_command(view)
     return out
+
+
+def _unsettled(manager, view, lease, submission, out):
+    """Files that recovery had to leave alone, and the command that only the author can ask for."""
+    state = settling.attach(out, DeliveryService(manager), submission["run_id"],
+                            "mah relay settle" + _flags(view.task_id, lease), view.task_id)
+    if state and not view.holds(lease):
+        del out["decision_steps"]
+    return state
 
 
 def _late_edits(manager, view):
@@ -1363,7 +1388,9 @@ def _replayed(manager, view, submission, decision, ref, reason, report_sha256):
 
 def _written(manager, view, lease):
     out = progress(manager, journal.load(manager.database, view.task_id), lease)
-    return {k: out[k] for k in ("task_id", "state", "project", "changes", "message", "next_step") if k in out}
+    return {k: out[k] for k in ("task_id", "state", "project", "changes", "last_writeback", "unfinished_writeback",
+                                "changed_project_files", "rebase_command", "message", "next_step", "decision_steps")
+            if k in out}
 
 
 def apply(manager, task_id, lease, *, report_sha256, decision_ref, reason, mode="codex_prompt", confirm=None):
@@ -1415,6 +1442,22 @@ def recover(manager, task_id, lease):
         return _written(manager, view, lease)
 
 
+def settle(manager, task_id, lease, *, state_sha256, decision_ref, reason, mode="codex_prompt", confirm=None):
+    """The author ends an interrupted writeback with the project as it is. The task then goes on from there."""
+    with _holding(manager, task_id, lease, "結束中斷的寫回") as view:
+        submission = _submission(manager, view)
+        _require(submission and submission["phase"] in ("recover", "settled"), "沒有中斷的寫回，不需要結束",
+                 next_step="mah relay status" + _flags(view.task_id, lease))
+        settling.settle(DeliveryService(manager), submission["run_id"], task_id=view.task_id, state_sha256=state_sha256,
+                        decision_ref=decision_ref, reason=reason, approved_via=mode, confirm=confirm)
+        try:  # The decision is recorded. A project that is gone must not make it look refused.
+            return _written(manager, view, lease)
+        except (LedgerError, OSError, ValueError) as exc:
+            return dict(task_id=view.task_id, state=LABELS["settled"], project=view.start["repo"],
+                        message=f"已照作者的決定結束這次寫回，同一個專案可以繼續其他工作。這個任務要接著做時還有問題，{exc}",
+                        next_step="mah relay status" + _flags(view.task_id, lease))
+
+
 # ---- Command line ------------------------------------------------------------------------------------
 def add_commands(groups):
     text = "接力。一個 AI 做到一半，換另一個 AI 接著做。不派工，也不呼叫模型"
@@ -1464,6 +1507,10 @@ def add_commands(groups):
         decide.add_argument("--decision-ref", required=True, help="這次作者決定的唯一代號")
         decide.add_argument("--reason", required=True, help="作者的回覆或理由")
     action("recover", "寫回中斷後復原，或接續還沒開始的寫回")
+    end = action("settle", "復原遇到後來改過的檔案時，作者決定用專案現在的樣子結束這次寫回。只記錄，不改任何檔案")
+    end.add_argument("--state-sha256", required=True, help="作者看過的狀態，照 decision_steps 填")
+    end.add_argument("--decision-ref", required=True, help="這次作者決定的唯一代號，final: 開頭")
+    end.add_argument("--reason", required=True, help="作者的回覆")
 
 
 READ_ONLY = ("list", "status")
@@ -1502,6 +1549,9 @@ def command(manager, args, *, mode="codex_prompt", confirm=None):
         return report(manager, args.task_id, args.lease), 0
     if name == "recover":
         return recover(manager, args.task_id, args.lease), 0
+    if name == "settle":
+        return settle(manager, args.task_id, args.lease, state_sha256=args.state_sha256, decision_ref=args.decision_ref,
+                      reason=args.reason, mode=mode, confirm=confirm), 0
     decision = dict(report_sha256=args.report_sha256, decision_ref=args.decision_ref, reason=args.reason, mode=mode,
                     confirm=confirm)
     return (apply if name == "apply" else reject)(manager, args.task_id, args.lease, **decision), 0

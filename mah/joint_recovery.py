@@ -60,6 +60,29 @@ def _journal(service, run_id, result):
         previous = phase
 
 
+def _bound(manager, state, task_id, saved, service, run_id, result):
+    record = observation._task_record(manager, state, task_id, saved)
+    binding = observation._integration_binding(manager, state, record)
+    require(binding, "Missing integration Run for recovery")
+    _, scope, run = binding
+    require(run["state"] == "SUCCEEDED" and run["acceptance_status"] == "ACCEPTED"
+            and run["repo_root"] == path_identity(record.repo), "Foreign recovery target")
+    _journal(service, run_id, result)
+    return record, scope
+
+
+def settling(manager, storage, task_id, saved, run_id):
+    """The Run whose end the author may decide must be this task's own unfinished writeback.
+
+    The backup is not required here. When it is damaged, this decision is the only way left.
+    """
+    service = DeliveryService(manager)
+    result = safe_apply.status(service, run_id)
+    require(result, "No pending writeback")
+    if result["phase"] in ("applying", "recovery_required"):
+        _bound(manager, joint_service._load(storage, task_id), task_id, saved, service, run_id, result)
+
+
 def _pending(manager, storage, task_id, saved):
     """Caller holds the joint writer and ledger transaction, having already checked the lease."""
     state = joint_service._load(storage, task_id)
@@ -70,13 +93,7 @@ def _pending(manager, storage, task_id, saved):
     result = safe_apply.status(service, run_id)
     if not result or result["phase"] not in safe_apply._PENDING:
         return None
-    record = observation._task_record(manager, state, task_id, saved)
-    binding = observation._integration_binding(manager, state, record)
-    require(binding, "Missing integration Run for recovery")
-    _, scope, run = binding
-    require(run["state"] == "SUCCEEDED" and run["acceptance_status"] == "ACCEPTED"
-            and run["repo_root"] == path_identity(record.repo), "Foreign recovery target")
-    _journal(service, run_id, result)
+    record, scope = _bound(manager, state, task_id, saved, service, run_id, result)
     if result["phase"] != "preparing":
         plan = safe_apply.verify_backup(service, run_id)
         require(safe_apply._target(plan) == record.repo and result["started"] <= len(plan["files"])

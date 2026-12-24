@@ -399,7 +399,7 @@ def guard(manager, parent, action, decision=None):
             packet.require((action == "reject") == (phase == "rejected"), "Inconsistent decision")
             parent["decision_replay"] = integration["run_id"]
             return
-        allowed = {"recover_apply": ("recover",), "accept": ("accept", "reject"), "reject": ("reject",),
+        allowed = {"recover_apply": ("recover", "settle"), "accept": ("accept", "reject"), "reject": ("reject",),
                    "report": ("report", "show-report", "reject"), "await_user_decision": ("apply", "reject"),
                    "integrate": ("integrate",)}
         if action not in allowed.get(phase, ()):
@@ -488,7 +488,8 @@ def _observe(manager, db, parent, *, transferring):
         else:
             current = service._guidance(manager, parent, controller, state, rows, board,
                                         db=db, now=now, checkpoint=checkpoint, review=review)
-        fields = ("next", "next_step", "stage", "decision_steps", "unchanged_controller_files", "closeout")
+        fields = ("next", "next_step", "stage", "decision_steps", "unfinished_writeback", "unchanged_controller_files",
+                  "closeout")
         guidance = {k: current[k] for k in fields if k in current}
         guidance.update(team_dev_tests.pending(db, parent, rows, service._flags(team["task_id"], controller, parent["head"])))
         if current["stage"] == "stopped":

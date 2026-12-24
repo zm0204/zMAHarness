@@ -230,6 +230,35 @@ class TeamProgressTests(unittest.TestCase):
             self.unchanged()
         self.assertEqual(self.decisions(), ["accept_and_apply"])
 
+    def test_author_ends_a_writeback_that_cannot_be_undone(self):
+        with patch.object(safe_apply, "_rollback", side_effect=KeyboardInterrupt):
+            self.interrupt_after(safe_apply, "_install", self.decision)
+        name, = (name for name, value in self.source().items() if value != b"base\n")
+        target = self.case.repo / name
+        target.unlink()
+        target.write_bytes(b"author\n")
+        shown = self.call("recover", code=30)
+        row, = shown["unfinished_writeback"]["files"]
+        self.assertEqual((row["path"], Path(row["original"]).read_bytes()), (name, b"base\n"))
+        self.assertEqual(self.status("write_pending", shown, "recover")["decision_steps"], shown["decision_steps"])
+        target.write_bytes(b"author again\n")
+        settle = shlex.split(shown["decision_steps"]["settle"].split(" team ")[1])
+        before = self.db.read_bytes()
+        self.assertIn("又有變動", self.case.cli("team", *settle, code=20)["error"])
+        self.assertEqual(self.db.read_bytes(), before)
+        settle = shlex.split(self.call("status")["decision_steps"]["settle"].split(" team ")[1])
+        left_out = settle.index("--reason")
+        self.case.cli("team", *settle[:left_out], code=2)
+        project = self.source()
+        done = self.case.cli("team", *settle)
+        self.assertEqual((done["stage"], done["phase"], done["next"]), ("rolled_back", "settled", "writeback_stopped"))
+        self.assertIn("備份在", done["message"])
+        self.assertEqual(self.source(), project)
+        self.assertEqual(self.case.cli("team", *settle)["phase"], "settled")
+        self.status("rolled_back", self.call("recover"))
+        self.assertEqual(self.source(), project)
+        self.assertEqual(self.decisions(), ["accept_and_apply"])
+
     def test_unstarted_write_expires_without_installation(self):
         with patch.object(safe_apply, "apply_accepted", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             self.decision()

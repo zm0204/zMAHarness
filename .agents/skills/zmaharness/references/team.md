@@ -328,7 +328,7 @@ python -B -m mah team status --task-id sample --controller-id lead
 | `acceptance_expired` | 要採納才需要依序重驗同一候選、出新報告並請作者重看。拒絕時沿用目前驗收對應的最新雜湊，沒有適用報告就省略 |
 | `pending_report` | 驗收通過，可用 `report` 出報告。若作者已決定拒絕，可省略雜湊直接拒絕 |
 | `awaiting_decision` | 核對最新 `report_sha256` 與 `expires_at`，確認已交付完整內容，等作者明確決定再 `apply` 或 `reject`。若專案檔案、HEAD 或 index 已變動，這份報告不能採納。作者可以拒絕，或將專案還原到出卡時的內容後再查 `status`。若無法核對，先檢查專案路徑、權限和 Git 狀態。若確認期間重驗或換版，須重新確認 |
-| `write_pending` | 已採納但未完成，執行 `python -B -m mah team recover --task-id sample --controller-id lead`。尚未開始且有效時接續，部分寫入時撤回。若有 `conflicts`，先保留備份並請作者核對，再復原 |
+| `write_pending` | 已採納但未完成，執行 `python -B -m mah team recover --task-id sample --controller-id lead`。尚未開始且有效時接續，部分寫入時撤回。若有 `conflicts`，先保留備份並請作者核對，再復原。回覆附上 `unfinished_writeback` 時，把 `text` 給作者看，作者明確說用專案現在的樣子結束，才執行 `decision_steps` 的 `settle` |
 | `rolled_back`、`write_expired` | 寫回已撤回或首次寫入前到期。任務已結束，若要繼續請重新出卡 |
 | `completed`、`rejected` | 已完成寫回或已拒絕，停止 |
 | `gate_blocked` | 閘門阻擋，查整合 Run 的原因並告知作者，不寫回 |

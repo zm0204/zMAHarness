@@ -355,7 +355,7 @@ def _writeback_step(accepted, applied):
     if accepted == "accepted":
         if applied and applied["phase"] == "aborted" and applied.get("failure") == "acceptance_expired":
             return "expired_unapplied"
-        if not applied or applied["phase"] in ("aborted", "rolled_back"):
+        if not applied or applied["phase"] in ("aborted", "rolled_back", "settled"):
             return "writeback_stopped"
         return "done" if applied["phase"] == "applied" else "recover_apply"
 

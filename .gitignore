@@ -468,3 +468,5 @@
 !/tests/v2/test_relay_interrupt.py
 !/tests/v2/test_relay_merge.py
 !/tests/v2/test_relay_rebase.py
+!/mah/settle.py
+!/tests/v2/test_settle.py

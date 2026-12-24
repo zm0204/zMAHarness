@@ -235,6 +235,8 @@ def _assess(db, database, tid, team, cards, now):
             if run["state_reason"] == "write_release_denied":
                 _denied(db, run, auth)
             write = safe_apply._status(db, rid)
+            # The project may no longer hold what the backup has, so nobody but the author may remove it.
+            require(not write or write["phase"] != "settled", "writeback_settled")
             require(not write or write["phase"] in ("applied", "rolled_back", "aborted"), "writeback_pending")
             integrated = bool(link.get("integrated"))
             record["runs"].append(dict(run_id=rid, state=run["state"], acceptance_status=run["acceptance_status"],

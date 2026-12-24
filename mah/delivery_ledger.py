@@ -92,7 +92,7 @@ def require_unused_ref(db, ref):
     used = db.execute("""SELECT 1 FROM delivery_events WHERE kind='decision'
                          AND json_extract(payload_json,'$.decision_ref')=?
                          UNION ALL
-                         SELECT 1 FROM run_events WHERE to_state='REJECTED' AND actor='user'
+                         SELECT 1 FROM run_events WHERE actor='user'
                          AND json_extract(detail_json,'$.decision.decision_ref')=? LIMIT 1""",
                       (ref, ref)).fetchone()
     _require(not used, USED_REF)

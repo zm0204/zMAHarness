@@ -14,7 +14,7 @@ import re
 from uuid import uuid4
 
 from . import delegate_workspace as dw, delivery_artifact as artifact, joint_report, joint_service
-from . import import_echo, joint_recovery, safe_apply, team_dev_tests, team_discussion, team_plan, team_stage, worker_result
+from . import import_echo, joint_recovery, safe_apply, settle as settling, team_dev_tests, team_discussion, team_plan, team_stage, worker_result
 from .adapters.registry import WRITE_PROFILES
 from .db import connect_read_only
 from .delivery_ledger import (CLOCK_ERROR, ENDED, TEAM_ONLY, TERMINAL_EVIDENCE, JointConfirmation,
@@ -595,6 +595,33 @@ def reject(manager, storage, team_grant_id, *, decision_ref, reason, report_sha2
     return _decide(manager, storage, team_grant_id, "reject", decision_ref, reason, report_sha256, approved_via, confirm, flags)
 
 
+def _writeback(service, team_grant_id, run_id, result):
+    run, scope, snapshot, _ = service.context(run_id)
+    joint = scope["joint_task"]
+    _require(joint["kind"] == "integration" and joint["joint_grant_id"] == team_grant_id
+             and run["state"] == "SUCCEEDED" and run["acceptance_status"] == "ACCEPTED", TEAM_ONLY)
+    joint_recovery._journal(service, run_id, result)
+    return joint, scope, snapshot
+
+
+@_checked
+def settle(manager, storage, team_grant_id, *, state_sha256, decision_ref, reason, approved_via="codex_prompt",
+           confirm=None):
+    """The author ends a writeback that recovery could not undo, with the project as it is now."""
+    run_id = _run_id(manager, team_grant_id)
+    service = DeliveryService(manager)
+    result = safe_apply.status(service, run_id)
+    _require(result, "沒有中斷的寫回，不需要結束", 10)
+    if settling.pending(result):
+        joint, _, _ = _writeback(service, team_grant_id, run_id, result)
+        with closing(connect_read_only(manager.database)) as db:
+            _check_ref(db, team_plan._parent(db, team_grant_id), decision_ref)
+        return settling.settle(service, run_id, task_id=joint["task_id"], state_sha256=state_sha256,
+                               decision_ref=decision_ref, reason=reason, approved_via=approved_via, confirm=confirm)
+    return settling.settle(service, run_id, task_id="", state_sha256=state_sha256, decision_ref=decision_ref,
+                           reason=reason, approved_via=approved_via)
+
+
 @_checked
 def recover(manager, storage, team_grant_id):
     """Resume a committed decision before writing, or undo a partially installed plan."""
@@ -603,11 +630,7 @@ def recover(manager, storage, team_grant_id):
     result = safe_apply.status(service, run_id)
     if not result or result["phase"] not in safe_apply._PENDING:
         return result
-    run, scope, snapshot, _ = service.context(run_id)
-    joint = scope["joint_task"]
-    _require(joint["kind"] == "integration" and joint["joint_grant_id"] == team_grant_id
-             and run["state"] == "SUCCEEDED" and run["acceptance_status"] == "ACCEPTED", TEAM_ONLY)
-    joint_recovery._journal(service, run_id, result)
+    joint, scope, snapshot = _writeback(service, team_grant_id, run_id, result)
     if result["phase"] != "preparing":
         # Rollback must remain possible even if the approval expired or the report went missing.
         plan = safe_apply.verify_backup(service, run_id)

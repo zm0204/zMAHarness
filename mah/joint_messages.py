@@ -340,6 +340,8 @@ def project_state(manager, storage, task_id, action):
         return "寫回已經開始但沒有完成，可能已經改到一部分專案檔案"
     if current == "applied":
         return "這份成果先前已經寫回專案"
+    if current == "settled":
+        return "這次寫回已由作者決定結束，專案檔案沒有再變動"
     return "專案檔案已經復原" if current == "rolled_back" else "專案沒有被改動"
 
 

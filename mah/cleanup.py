@@ -52,6 +52,7 @@ REASON_LABELS = {
     "run_not_finished": "派工尚未結束，仍在執行或等待收尾",
     "acceptance_pending": "派工已完成，但尚未驗收或記錄決定",
     "writeback_pending": "專案寫回尚未完成，或正在等待復原",
+    "writeback_settled": "作者決定用專案當時的樣子結束寫回，寫回前的備份只有這一份，不會自動刪除",
     "delivery_pending": "交付檢查尚未完成，或正等待驗收與決定",
     "not_expired": "尚未超過保留天數",
     "link_refused": "目錄本身是符號連結或接合點，基於安全不予刪除",
@@ -486,6 +487,7 @@ class Cleanup:
                 self.load_awaiting(db)
                 from . import delegate_workspace as dw
                 from .delivery_ledger import _events, project
+                from .safe_apply import _ENDED
                 writer_busy = self.apply and _writer_lock_busy(self.manager.database)
                 safe_apply_root = self.manager.database.parent / 'safe-apply'
                 for run in runs:
@@ -517,7 +519,7 @@ class Cleanup:
                             break
                     if (writer_busy or sa_corrupt or sa_phase in {'preparing', 'applying', 'recovery_required'}
                             or (os.path.lexists(safe_apply_root / run['run_id'])
-                                and sa_phase not in {'applied', 'rolled_back', 'aborted'})):
+                                and sa_phase not in _ENDED)):
                         self.writeback_pending.add(run['run_id'])
                     delivery = db.execute('SELECT delivery_id FROM deliveries WHERE run_id=?', (run['run_id'],)).fetchone()
                     if delivery:
@@ -530,7 +532,7 @@ class Cleanup:
                         last_decision = next((e['payload'] for e in reversed(history) if e['kind'] == 'decision'), None)
                         if (view['validity'] == 'valid' and isinstance(last_decision, dict)
                                 and last_decision.get('decision') == 'accept_and_apply'
-                                and sa_phase not in {'applied', 'rolled_back', 'aborted'}):
+                                and sa_phase not in _ENDED):
                             expires = last_decision.get('expires_at')
                             try:
                                 unexpired = isinstance(expires, str) and self.now < datetime.fromisoformat(expires)

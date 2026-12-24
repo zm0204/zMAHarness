@@ -10,6 +10,7 @@ the target volume, outside Git, Worker and Run cleanup. After interruption
 call recover(service, run_id). It only undoes outstanding work. verify_backup
 checks the original bytes independently of the delivery's retention period.
 verify_result also checks the live paths against the recorded outcome.
+When later edits stop recovery, only the author can end the attempt (settle).
 
 Windows and Linux, local filesystems. Assumes trusted controller storage and
 stable directory ancestors during each OS call, like directory-v1. Handles
@@ -765,6 +766,7 @@ def _rollback(service, folder, result, failure):
 
 
 _PENDING = {'preparing', 'applying', 'recovery_required'}
+_ENDED = {'applied', 'rolled_back', 'aborted', 'settled'}  # settled: the author ended it with the project as it was
 
 
 def recover(service, run_id, *, recovery_sha256=None):

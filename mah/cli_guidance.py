@@ -313,6 +313,17 @@ def normalize_joint(result, args=None, database=None):
         result.setdefault("message", "作者已拒絕，未寫回。若要修改請換新任務代號重新出卡")
         return result
 
+    if action == "recover" and "unfinished_writeback" in result:
+        result.setdefault("next", "recover_apply")
+        result["next_step"] = f"mah joint recover{flags}"
+        return result
+
+    if action == "settle":
+        result["next_step"] = f"mah joint status{flags}"
+        result.setdefault("next", "writeback_stopped")
+        result.setdefault("message", "已照作者的決定結束這次寫回，專案沒有再變動。請核對專案，需繼續時換新任務代號重新出卡")
+        return result
+
     if action == "recover":
         result["next_step"] = f"mah joint status{flags}"
         result.setdefault("message", "請查看復原後的任務狀態")

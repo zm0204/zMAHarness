@@ -71,6 +71,8 @@ def _timeline(card, grant, run_events, delivery_events):
         previous, target = event["from_state"], event["to_state"]
         message = f"{step}狀態 {previous} → {target}" if previous else f"建立{step}，狀態 {target}"
         reason = detail.get("reason")
+        if (detail.get("decision") or {}).get("decision") == "settle_writeback" and event["actor"] == "user":
+            message, reason = "不再撤回，用專案當時的樣子結束這次寫回", detail["decision"]["reason"]
         if detail.get("acceptance_to"):
             message = f"更新驗收狀態為 {detail['acceptance_to']}"
         if reason:

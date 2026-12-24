@@ -2,6 +2,7 @@
 import argparse
 from contextlib import redirect_stdout
 from datetime import datetime
+from functools import partial
 from hashlib import sha256
 import json
 import os
@@ -42,7 +43,7 @@ def _team_commands(groups):
     team = groups.add_parser("team", help="團隊開發與輪次驗收").add_subparsers(dest="action", required=True)
 
     def action(name, help_text):
-        exact = name in ("cleanup-containers", "decide", "integrate", "handoff", "apply", "reject", "recover")
+        exact = name in ("cleanup-containers", "decide", "integrate", "handoff", "apply", "reject", "recover", "settle")
         cmd = team.add_parser(name, help=help_text, description=help_text, allow_abbrev=not exact)
         cmd.add_argument("--task-id", required=True, help="團隊卡的任務代號")
         cmd.add_argument("--controller-id", required=True, help="目前的主控代號")
@@ -122,6 +123,16 @@ def _team_commands(groups):
         decision.add_argument("--decision-ref", required=True, help="本次作者決定的唯一代號，例如 final:reply-1")
         decision.add_argument("--reason", required=True, help="記錄作者給的決定理由")
     action("recover", "接續已採納但尚未開始的寫回，或撤回中斷的部分寫入")
+    _settle_options(action("settle", _SETTLE_HELP))
+
+
+_SETTLE_HELP = "撤回遇到後來改過的檔案時，作者決定用專案現在的樣子結束這次寫回。只記錄，不改任何檔案"
+
+
+def _settle_options(command):
+    command.add_argument("--state-sha256", required=True, help="作者看過的狀態，照 decision_steps 填")
+    command.add_argument("--decision-ref", required=True, help="這次作者決定的唯一代號，final: 開頭")
+    command.add_argument("--reason", required=True, help="作者的回覆")
 
 
 class _CommandParser(argparse.ArgumentParser):
@@ -204,6 +215,9 @@ def parser():
         decide.add_argument("--report-sha256", required=(action == "apply"),
                             help="作者看過的最新報告完整 SHA-256" +
                             ("（必填）" if action == "apply" else "（目前驗收有報告時必填）"))
+    joint_settle = joint.add_parser("settle", help=_SETTLE_HELP, description=_SETTLE_HELP, allow_abbrev=False)
+    joint_settle.add_argument("--task-id", required=True, help="出卡時的共同開發任務代號")
+    _settle_options(joint_settle)
     from .joint_handoff import add_commands
     add_commands(joint)
     for name, sub in joint.choices.items():
@@ -613,9 +627,11 @@ def _confirm_joint(action, task_id, repo, report, *, label="共同開發"):
     print(f"【{label}】{task_id}\n【專案】{repo}")
     if report:
         print(report["text"])
-        print("報告 SHA-256 " + report["report_sha256"])
+        print(("狀態" if action == "settle" else "報告") + " SHA-256 " + report["report_sha256"])
     if action == "apply":
         _confirm("確認採納這份報告並寫回專案", "APPLY", task_id)
+    elif action == "settle":
+        _confirm("確認不再撤回，用專案現在的樣子結束這次寫回", "SETTLE", task_id)
     else:
         _confirm("確認拒絕這項交付、不寫回專案", "REJECT", task_id)
     return "interactive_terminal_confirmation"
@@ -630,7 +646,7 @@ def _relay_output(result, config, args):
     path = os.path.abspath(args.config) if args.config is not None else None
     for row in (result, result.get("decision_steps", {}), *result.get("tasks", [])):
         for key in ("next_step", "takeover_command", "rebase_command", "merged_command", "agreed_command", "apply",
-                    "reject"):
+                    "reject", "settle"):
             if isinstance(row.get(key), str):
                 row[key] = _command_hint(row[key], path)
     output(result)
@@ -903,12 +919,19 @@ def team_command(manager, config, args):
                       confirm=_confirm_joint)
     if args.action == "recover":
         return service.recover(manager, **common)
+    if args.action == "settle":
+        return service.settle(manager, **common, **_settle_answer(config, args, "團隊"))
     if args.action in ("post", "decide"):
         decision = args.action == "decide"
         return service.post(manager, **common, request_id=args.decision_ref if decision else args.request_id,
                             body=_team_json(args.body_file), decision=decision,
                             manual=config.values["approval"]["mode"] == "manual_cli", confirm=_confirm_decision)
     raise LedgerError(2, "請選擇團隊指令")
+
+
+def _settle_answer(config, args, label):
+    return dict(state_sha256=args.state_sha256, decision_ref=args.decision_ref, reason=args.reason,
+                approved_via=config.values["approval"]["mode"], confirm=partial(_confirm_joint, label=label))
 
 
 def _command_hint(text, config_path):
@@ -943,7 +966,7 @@ def _team_output(result, config_path, *, args=None, group=None, database=None):
                     row[key] = _command_hint(row[key], config_path)
 
         format_hints(result, ("next_step", "message", "show_card", "next_instruction", "error"))
-        format_hints(result.get("decision_steps", {}), ("apply", "reject"))
+        format_hints(result.get("decision_steps", {}), ("apply", "reject", "settle"))
         for item in [*result.get("closeout", []), *result.get("pending_containers", []), *result.get("tasks", [])]:
             format_hints(item, ("next_step", "message"))
         for worker in result.get("workers", {}).values():
@@ -1024,8 +1047,30 @@ def _team_error(args, exc, manager):
 def joint_command(manager, config, args):
     from .joint_handoff import command
 
-    return command(manager, config.database.parent / "joint", args,
-                   lambda: _joint_action(manager, config, args))
+    result = command(manager, config.database.parent / "joint", args,
+                     lambda: _joint_action(manager, config, args))
+    if isinstance(result, dict) and args.action in ("status", "takeover", "recover", "apply"):
+        _joint_unfinished(manager, result, args)
+    return result
+
+
+def _joint_unfinished(manager, result, args):
+    """Show what recovery left alone, but only next to a state that this caller may act on."""
+    from .delivery_service import DeliveryService
+    from .settle import PHASE, advice, attach, ended, pending
+
+    write = result.get("applied") or result
+    if write.get("phase") == PHASE:
+        result["message"] = ended(write)
+        return
+    run_id = (result.get("integration") or {}).get("run_id") or write.get("run_id")
+    if not run_id or not (pending(write) if "phase" in write else result.get("next") == "recover_apply"):
+        return
+    controller, lease = result.get("controller") or args.controller, result.get("lease") or args.lease
+    flags = f" --task-id {args.task_id}" + (f" --controller {controller} --lease {lease}" if lease else "")
+    state = attach(result, DeliveryService(manager), run_id, "mah joint settle" + flags, args.task_id)
+    if state:
+        result["message"] = advice(state)
 
 
 def _joint_action(manager, config, args):
@@ -1074,6 +1119,11 @@ def _joint_action(manager, config, args):
         else:
             result = js.reject(manager, storage, task_id, report_sha256=args.report_sha256,
                                controller=args.controller, lease=args.lease, **decision)
+    elif args.action == "settle":
+        from .joint_handoff import settle
+
+        result = settle(manager, storage, task_id, controller=args.controller, lease=args.lease,
+                        **_settle_answer(config, args, "共同開發"))
     else:
         result = js.recover(manager, task_id, storage)
     return json.loads(json.dumps(result, ensure_ascii=False, default=str))

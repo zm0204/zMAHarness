@@ -220,7 +220,7 @@ def _snapshot(packet, anchor, live, now):
     require(digest(live["baseline_sha256"]) and live["baseline_sha256"] == packet["baseline_sha256"],
             "source_drift")
     require(type(live["safe_apply"]) is str
-            and live["safe_apply"] in _RECOVERY | {"idle", "rolled_back", "aborted", "applied"},
+            and live["safe_apply"] in _RECOVERY | {"idle", "rolled_back", "aborted", "applied", "settled"},
             "unknown_writeback")
     sequence(live["workers"])
     sequence(live["grants"])
@@ -448,7 +448,7 @@ def reconcile_takeover(raw: bytes, snapshot: dict, *, current: ControllerLease,
         steps = set(plans.values())
         integrated = any(w["delivery"] == "integrated" for w in workers.values())
         if ((writeback == "applied" and (not integrated or "integrate" in steps))
-                or (writeback in {"rolled_back", "aborted"} and (integrated or "integrate" in steps))):
+                or (writeback in {"rolled_back", "aborted", "settled"} and (integrated or "integrate" in steps))):
             reasons.add("writeback_conflict")
             stop = "reconcile"
         if stop or "reconcile" in steps:

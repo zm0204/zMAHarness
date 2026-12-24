@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from . import candidate_review, collaboration, delegate_workspace as dw, delivery_artifact, delivery_ledger
 from . import import_context, joint_report, joint_service, run_manager, safe_apply, shared_discussion, team_delivery
+from . import settle as settle_view
 from . import isolated_staging, task_archive, team_dev_tests, team_discussion, team_handoff, team_plan, team_posts, team_stage
 from . import import_echo, proposal, retention_files, worker_result
 from .adapters.registry import PROPOSAL_PROFILE, WRITE_PROFILES
@@ -291,7 +292,7 @@ def progress(manager, task_id, controller_id):
     """Return the same instructions for an action, its retry and a read-only query."""
     current = status(manager, task_id, controller_id)
     fields = ("stage", "next_step", "message", "grant_id", "report_sha256", "expires_at", "blockers",
-              "stop_reason", "decision_steps", "next", "unchanged_controller_files")
+              "stop_reason", "decision_steps", "unfinished_writeback", "next", "unchanged_controller_files")
     return {key: current[key] for key in fields if key in current}
 
 
@@ -650,11 +651,17 @@ def _delivery_progress(manager, parent, state, discussion, flags, *, db, now):
             pending = dict(stage="write_pending", writeback=write, next_step="mah team recover" + flags)
             if write.get("conflicts"):
                 pending["message"] = "撤回遇到衝突，請作者保留備份並核對下列項目後再復原。" + "、".join(write["conflicts"])
+            open_question = settle_view.attach(pending, DeliveryService(manager), run_id, "mah team settle" + flags,
+                                               parent["team"]["task_id"])
+            if open_question:
+                pending["message"] = settle_view.advice(open_question)
             return pending
         if phase == "applied":
             return dict(stage="completed", writeback=write, next_step="寫回完成。請作者檢查工作目錄，尚未自動提交")
         if phase == "aborted" and write.get("failure") == "acceptance_expired":
             return dict(stage="write_expired", writeback=write, next_step="首次寫入前已到期，未寫回。請作者重新出卡")
+        if phase == settle_view.PHASE:
+            return dict(stage="rolled_back", writeback=write, next_step=settle_view.ended(write))
         _require(phase in ("aborted", "rolled_back"), "寫回狀態不明，請保留帳本與備份並停止操作", 20)
         outcome = "寫回已撤回" if phase == "rolled_back" else "寫回已中止，未寫入"
         return dict(stage="rolled_back", writeback=write, next_step=f"{outcome}。請核對專案，需繼續時重新出卡")
@@ -1248,18 +1255,20 @@ def report(manager, task_id, controller_id, *, self_tests=None, lease=None):
             blockers=document["receipt"]["blockers"])
 
 
-_FINISH = dict(apply="寫回", reject="記錄拒絕", recover="復原寫回")
+_FINISH = dict(apply="寫回", reject="記錄拒絕", recover="復原寫回", settle="結束中斷的寫回")
 
 
 def _finish(manager, task_id, controller_id, action, *, lease=None, **kwargs):
     with team_handoff.command_lock(manager, task_id, _FINISH[action]):
-        parent = _parent(manager, task_id, controller_id, lease=lease, action=action, decision=kwargs)
+        parent = _parent(manager, task_id, controller_id, lease=lease, action=action,
+                         decision=None if action == "settle" else kwargs)
         replay = parent.get("decision_replay")
         if replay:
             service = DeliveryService(manager)
             result = safe_apply.status(service, replay) if action == "apply" else service.result(replay)
         else:
-            operation = {"apply": team_delivery.apply, "reject": team_delivery.reject, "recover": team_delivery.recover}
+            operation = {"apply": team_delivery.apply, "reject": team_delivery.reject, "recover": team_delivery.recover,
+                         "settle": team_delivery.settle}
             if action == "reject":
                 kwargs["flags"] = _flags(task_id, controller_id, parent["head"])
             result = operation[action](manager, _root(manager, task_id), parent["grant_id"], **kwargs)
@@ -1279,6 +1288,10 @@ def reject(manager, task_id, controller_id, **decision):
 
 def recover(manager, task_id, controller_id, *, lease=None):
     return _finish(manager, task_id, controller_id, "recover", lease=lease)
+
+
+def settle(manager, task_id, controller_id, **decision):
+    return _finish(manager, task_id, controller_id, "settle", **decision)
 
 
 def _check_body(body, decision):

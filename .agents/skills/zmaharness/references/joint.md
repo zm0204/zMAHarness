@@ -149,7 +149,7 @@ Worker 的說明、備註、風險、留言和失敗診斷若原樣回引完整�
 | `report` | 產生報告 |
 | `clock_error` | 先校正系統時間，再查詢狀態 |
 | `await_user_decision` | 報告已產生。確認使用者收到完整內容後，等「採納並套用」或拒絕 |
-| `recover_apply` | 已採納但寫回沒完成，執行 `python -B -m mah joint recover --task-id <任務識別碼>` |
+| `recover_apply` | 已採納但寫回沒完成，執行 `python -B -m mah joint recover --task-id <任務識別碼>`。回覆附上 `unfinished_writeback` 時，代表有檔案在寫入後又被改過，沒有動它們。把 `text` 給作者看，作者明確說用專案現在的樣子結束，才執行 `decision_steps` 的 `settle` |
 | `expired_unapplied` | 首次寫回前驗收已到期。未寫回，任務已結束。若要繼續須重新出卡 |
 | `writeback_stopped` | 寫回已中止或完整復原。先檢查原因，勿重送決定。若舊決定缺少確認紀錄，須重新出卡 |
 | `done`／`rejected` | 已寫回／已拒絕 |
