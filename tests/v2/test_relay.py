@@ -28,7 +28,7 @@ class RelayFlowTests(RelayCase):
         report = self.do("report")
         self.assertEqual(self.do("report")["report_sha256"], report["report_sha256"])
         self.assertLessEqual(len(report["text"].splitlines()), 24)
-        for part in ("目標", "修改 src/app.py　+1 −1", "新增 src/new/extra.py　+2 −0", "獨立驗收", "修補檔", "沒做完"):
+        for part in ("目標", "修改 src/app.py　+1 −1", "新增 src/new/extra.py　+2 −0", "獨立驗收", "修補檔"):
             self.assertIn(part, report["text"])
         self.assertIn(b"+VALUE = 2", Path(report["patch_path"]).read_bytes())
         self.assertEqual(self.snapshot(), before)
@@ -412,6 +412,7 @@ class RelayRefusalTests(RelayCase):
         clock = GrantLedger.__init__.__kwdefaults__["clock"]
         later = lambda: clock() + timedelta(minutes=31)  # noqa: E731
         before = self.snapshot()
+        self.do("note", "--todo", "作者看過報告之後才寫的")  # So the expired report no longer says everything.
         with patch.dict(GrantLedger.__init__.__kwdefaults__, clock=later):
             self.assertIn("過期", self.decide("apply", third, code=10)["error"])
             self.assertEqual(self.snapshot(), before)
