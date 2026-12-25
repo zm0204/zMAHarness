@@ -107,6 +107,16 @@ python -B -m mah relay note --task-id <代號> --lease <租約> --done "..." --t
 
 驗收後副本、專案或報告有任何變動，舊報告就不能採納。
 
+## 作者說不做了
+
+作者明確說這件工作不要了，才執行下面這行，並把 `--reason` 換成作者的原話。沉默、換 AI 或暫停都不算。
+
+```text
+python -B -m mah relay abandon --task-id <代號> --lease <租約> --decision-ref final:<全新代號> --reason "作者說不做了"
+```
+
+專案不會改變，副本留在原地。結束後不能恢復，也不能再接手或採納先前的報告，要繼續就另開新的接力。已經採納但寫回還沒完成時，先執行 `relay recover`。設定是 `manual_cli` 時，把那一行交給作者在自己的終端機執行。
+
 ## 作者在過程中改了專案
 
 指令會停下，寫出變動了哪些檔案，並附上 `rebase_command`。這不是可以自己照貼的 `next_step`。先把變動告訴作者，作者說要繼續才執行，並把 `--reason` 換成作者的原話。
