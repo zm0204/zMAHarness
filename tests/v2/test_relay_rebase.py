@@ -139,6 +139,7 @@ class RebaseTests(RebaseCase):
         text = self.finish()
         self.assertIn("修改 src/app.py　+1 −1", text)
         self.assertIn("兩邊都改過　src/app.py", text)
+        self.assertIn("你的修改都還在　src/app.py", text)
         self.assertEqual((self.repo / "src/app.py").read_bytes(), BOTH + b"MORE = 1\n")
 
     def test_only_the_author_can_give_up_an_edit_and_the_report_says_so(self):
@@ -158,6 +159,9 @@ class RebaseTests(RebaseCase):
         self.assertIn("　src/app.py　你加上的，合併後沒有　VALUE = 3（換起點時專案的第 1 行）", text)
         self.assertNotIn("照你的回覆", text)
         self.assertNotIn("someone@example.com", text)
+        # It is named once, not again as something the author never heard of.
+        self.assertEqual(text.count("VALUE = 3"), 1)
+        self.assertEqual(text.count("沒有保留"), 1)
 
     def test_many_given_up_edits_fit_on_one_screen_with_a_complete_list(self):
         names = [f"src/part{n}.py" for n in range(7)]

@@ -9,6 +9,7 @@ Nothing is dispatched and no model is called, so there is no card to approve. Th
 until the author adopts the report. Sealing, checks, independent acceptance, the recorded decision,
 writeback and rollback are the existing delivery flow: one local Run per acceptance attempt.
 """
+from collections import Counter
 from contextlib import closing, contextmanager
 from datetime import timedelta
 from hashlib import sha1, sha256
@@ -1004,14 +1005,14 @@ def _one_line(text):
     return "".join(c if c.isprintable() else " " for c in clean)
 
 
-def _place(row):
+def _place(row, project="換起點時專案", start="原本起點"):
     """Where the author finds a line. The text alone is not enough when it occurs more than once."""
     def near(text):
         return "檔案的開頭或結尾" if text is None else f"「{_short(_one_line(text), 60)}」"
 
     if row["number"] is None:
         return ""
-    text = f"{'換起點時專案' if row['side'] == 'project' else '原本起點'}的第 {row['number']} 行"
+    text = f"{project if row['side'] == 'project' else start}的第 {row['number']} 行"
     if row["near"] != (None, None):
         text += f"，在{near(row['near'][0])}和{near(row['near'][1])}之間"
     return text + (f"，現在在副本的第 {row['copy']} 行" if row["copy"] else "")
@@ -1106,6 +1107,7 @@ def rebase(manager, task_id, lease, *, reason, merged=None, agreed=None):
                 baseline_sha256=sha256(record).hexdigest(), previous=dict(
                     copy=view.copy, sha256=before, left=len(left)),
                 merged=sorted(row["path"] for row in conflicts), given_up_count=len(given_up),
+                given_up_marks=[_mark(row["path"], row["line"]) for row in given_up],
                 given_up=given_up[:GIVEN_UP], given_up_file=saved))
         except (LedgerError, OSError, ValueError, subprocess.SubprocessError):
             copies.remove(copy)
@@ -1128,6 +1130,101 @@ def rebase(manager, task_id, lease, *, reason, merged=None, agreed=None):
     return out
 
 
+# ---- What becomes of the author's own edits ----------------------------------------------------------
+def _mark(path, line):
+    return dw._digest([path, line])[:16]
+
+
+def _edits_in(start, project, mine, modes):
+    """The author's edits from the last commit to the project that mine does not certainly hold, or None: no edits."""
+    if start and b"\r" not in start and project.count(b"\r\n") == project.count(b"\n"):
+        start = start.replace(b"\n", b"\r\n")  # Git itself writes these endings when it checks a file out.
+    before, now, after = modes
+    changed_mode = before is not None and before != now
+    if start == project and not changed_mode:
+        return None
+    rows = [] if start == project else merge.not_kept(start, project, mine)
+    return rows + ([merge.edit("（執行權限）", "你改過，合併後不一樣")] if changed_mode and after != now else [])
+
+
+def _author_edits(manager, view, baseline, result):
+    """(kept, lost, unknown) for the files that would be written: where the author's own edits are afterwards.
+
+    Such an edit is anything that the project has now and the last commit before the relay had not: work that
+    was not committed at the start, and everything that came in with a new starting point. The contents decide,
+    not the names. What cannot be compared is unknown, never kept.
+    """
+    first, repo = _baseline(manager, view, 1)["source"]["files"], dw._directory(view.start["repo"])
+    limit, base = dw.SnapshotLimits().max_file_bytes, _base(manager, view)
+    kept, lost, unknown = [], {}, []
+    for path in result.changed:
+        if path not in baseline["files"]:  # The project has nothing at a new name.
+            continue
+        head = (first.get(path) or {}).get("head")
+        if head and (head["sha256"], head["mode"]) == (baseline["files"][path]["sha256"], baseline["modes"][path]):
+            continue  # The author never changed it.
+        try:
+            project = dw._read(base, path)
+            _require(project is not None and dw._entry(project) == baseline["files"][path], "起點的副本被改過", code=20)
+            start = None
+            if head:
+                with dw._Blobs(*dw._git_command(repo, "cat-file", "--batch")) as objects:
+                    start = objects.read(head["oid"], limit)
+            rows = _edits_in(start, project, result.blobs[path],
+                             (head and head["mode"], baseline["modes"][path], result.modes[path]))
+        except (LedgerError, OSError, subprocess.SubprocessError):
+            unknown.append(path)
+            continue
+        if rows:
+            rows = [row for row in rows if row["line"] != merge.BLANK] or rows  # Empty lines go with their text.
+            lost[path] = [dict(path=path, line=_one_line(row["line"]), what=row["what"].replace("合併後", "採納後"),
+                               where=_place(row, "專案現在", "開始前最後一次提交")) for row in rows]
+        elif rows is not None:
+            kept.append(path)
+    return kept, lost, unknown
+
+
+def _lost_lines(rows, limit):
+    """A few of the edits, one line each."""
+    lines = []
+    for row in rows[:limit]:
+        place = row["where"].partition("，")[0]
+        lines.append(f"　{scope_files._shown(row['path'])}　{row['what']}　{row['line'] if len(row['line']) <= 60 else row['line'][:60] + '…'}"
+                     + (f"（{place}）" if place else ""))
+    return lines
+
+
+def _own_edits(manager, view, baseline, result, limit):
+    """(report lines, edits that adopting removes). Edits that the author gave up before are not named twice."""
+    kept, lost, unknown = _author_edits(manager, view, baseline, result)
+    agreed = Counter(mark for item in view.rebases for mark in item.get("given_up_marks", ()))
+    rows = []
+    for row in (row for path in sorted(lost) for row in lost[path]):
+        mark = _mark(row["path"], row["line"])
+        if agreed[mark]:
+            agreed[mark] -= 1
+        else:
+            rows.append(row)
+    lines = []
+    if rows:
+        counts = Counter(row["path"] for row in rows)
+        places = "、".join(f"{scope_files._shown(path)} {count} 處" for path, count in list(counts.items())[:5])
+        places += f" 等 {len(counts)} 個檔案" if len(counts) > 5 else ""
+        text = "\n".join([f"接力 {view.task_id}　採納後，你先前改過的這些內容會從專案消失、變回原樣，或無法確認還在", ""] + [
+            line for row in rows for line in (row["path"], f"　{row['what']}　{row['where']}".rstrip("　"), f"　{row['line']}", "")])
+        saved = _folder(manager, view.task_id) / f"not-kept-{sha256(text.encode()).hexdigest()[:12]}.txt"
+        atomic_write(saved, text.encode("utf-8"))
+        lines.append(f"採納後會消失　你先前改過的 {len(rows)} 處內容會從專案消失、變回原樣，或無法確認還在（{places}）。不是你要的就不要採納")
+        lines += _lost_lines(rows, limit)
+        more = f"另有 {len(rows) - limit} 處，" if len(rows) > limit else ""
+        lines.append(f"　{more}全部在 {saved}")
+    if unknown:
+        lines.append(f"無法確認　{_names(unknown, 5)} 裡你先前的修改還在不在，採納前請看修補檔")
+    if kept:
+        lines.append(f"這些檔案你先前改過，採納後你的修改都還在　{_names(kept, 5)}")
+    return lines, rows
+
+
 def _acceptance_changes(manager, view, baseline):
     """(label, files) behind the frozen plan that differ from the ones at the very start."""
     folder, start, used, unknown = _folder(manager, view.task_id), view.start, set(), False
@@ -1145,7 +1242,7 @@ def _acceptance_changes(manager, view, baseline):
         and (unknown or path in used or path.startswith(beside))]
 
 
-def _rebase_lines(manager, view, baseline, rows):
+def _rebase_lines(manager, view, baseline, rows, limit):
     """What the author has to know about a changed starting point, or nothing."""
     if not view.rebases:
         return []
@@ -1155,17 +1252,14 @@ def _rebase_lines(manager, view, baseline, rows):
     changed = {row["path"] for row in rows}
     both = sorted({path for item in view.rebases for path in item["merged"]} & changed)
     if both:
-        lines.append(f"兩邊都改過　{_names(both, 5)}，AI 已合併。上面的行數是和專案現在的內容比，請看修補檔")
+        lines.append(f"兩邊都改過　{_names(both, 5)}。上面的行數是和專案現在的內容比，請看修補檔")
     given = [item for item in reversed(view.rebases) if item.get("given_up_count")]
     if given:
         total = sum(item["given_up_count"] for item in given)
         reasons = "、".join(f"「{_short(item['reason'], 60)}」" for item in given[:2]) + ("等" if len(given) > 2 else "")
         lines.append(f"沒有保留或無法確認　你改過的 {total} 處內容。AI 回報你同意，填的理由是{reasons}，程式無法確認。沒同意過就不要採納")
-        rows = [row for item in given for row in item["given_up"]][:GIVEN_UP]
-        for row in rows:
-            place = row["where"].partition("，")[0]
-            lines.append(f"　{scope_files._shown(row['path'])}　{row['what']}　{row['line'] if len(row['line']) <= 60 else row['line'][:60] + '…'}"
-                         + (f"（{place}）" if place else ""))
+        rows = [row for item in given for row in item["given_up"]][:limit]
+        lines += _lost_lines(rows, limit)
         more = f"另有 {total - len(rows)} 處，" if total > len(rows) else ""
         lines.append(f"　{more}全部在 {_folder(manager, view.task_id) / given[0]['given_up_file']}")
     label, tests = _acceptance_changes(manager, view, baseline)
@@ -1280,12 +1374,12 @@ def _short(text, limit):
     return text if len(text) <= limit else text[:limit] + "…"
 
 
-def _report_text(view, submission, rows, patch, existing, warnings):
+def _report_text(view, submission, rows, patch, existing, warnings, *, short):
     start = view.start
     added, deleted = sum(r["added_lines"] for r in rows), sum(r["deleted_lines"] for r in rows)
     lines = [f"【接力報告】{view.task_id}", f"目標　{_short(start['goal'], 160)}",
              f"變更　{len(rows)} 個檔案，+{added} −{deleted}"]
-    shown = 5 if any(item.get("given_up_count") for item in view.rebases) else 10  # Keep it on one screen.
+    shown = 5 if short else 10  # Keep it on one screen.
     for row in rows[:shown]:
         mark = {"only": "，只有換行格式改變", "likely": "，整份都變了，可能是換行格式改變"}.get(row.get("line_endings"), "")
         lines.append(f"　{'新增' if row['action'] == 'create' else '修改'} {scope_files._shown(row['path'])}"
@@ -1342,14 +1436,13 @@ def report(manager, task_id, lease):
                  == {c["path"]: (c["action"], c["added_lines"], c["deleted_lines"]) for c in receipt["changes"]},
                  "變更清單和封存內容不符，已停下", code=20)
         patch = sealed.path / "artifact.patch"
-        merged = {path for item in view.rebases for path in item["merged"]}
-        overlap = [row["path"] for row in baseline["existing"] if row["path"] in {r["path"] for r in rows} - merged]
-        warnings = _rebase_lines(manager, view, baseline, rows)
-        if overlap:
-            warnings.append(f"這些檔案{'換起點' if view.rebases else '開始'}前就改過，寫回後會同時保留兩邊的修改　{_names(overlap, 5)}")
+        given_up = any(item.get("given_up_count") for item in view.rebases)
+        own, not_kept = _own_edits(manager, view, baseline, result, GIVEN_UP - given_up)
+        warnings = _rebase_lines(manager, view, baseline, rows, GIVEN_UP - bool(not_kept)) + own
         if result.ignored:
             warnings.append(f"沒有寫回　{_names(result.ignored, 5)}，被專案的 .gitignore 排除")
-        text = _report_text(view, submission, rows, patch, baseline["existing"], warnings)
+        text = _report_text(view, submission, rows, patch, baseline["existing"], warnings,
+                            short=given_up or bool(not_kept))
         document = dict(format="relay-report-v1", task_id=view.task_id, run_id=run_id, project=view.start["repo"],
                         goal_sha256=sha256(view.start["goal"].encode()).hexdigest(), changes=rows,
                         receipt_sha256=sealed.receipt_sha256, patch_sha256=receipt["patch_sha256"],
@@ -1365,8 +1458,11 @@ def report(manager, task_id, lease):
                 controller=view.controller))
             view = journal.load(manager.database, task_id)
     return dict(task_id=view.task_id, text=text, report_sha256=sha, patch_path=str(patch),
-                message="把 text 全文給作者看。作者明確說「採納並套用」才執行 decision_steps 的 apply，說「拒絕」才執行 reject。"
-                        "沉默或要求修改都不算採納",
+                **(dict(not_kept=_clip(not_kept)) if not_kept else {}),
+                message=("作者先前改過的內容有些不在這次的成果裡，列在 not_kept。不是任務要你刪的，就補回副本再重新驗收。"
+                         if not_kept else "")
+                        + "把 text 全文給作者看。作者明確說「採納並套用」才執行 decision_steps 的 apply，說「拒絕」才執行 reject。"
+                          "沉默或要求修改都不算採納",
                 next_step="mah relay report" + _flags(view.task_id, lease),
                 decision_steps=_decision_steps(view, lease, submission))
 

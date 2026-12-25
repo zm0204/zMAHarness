@@ -239,6 +239,8 @@ class RelayFlowTests(RelayCase):
         self.assertIn("修改 src/app.py　+1 −1", report["text"])
         self.assertIn("修改 src/half.py　+1 −0", report["text"])
         self.assertIn("開始前已有　5 個檔案", report["text"])
+        self.assertIn("你的修改都還在　src/app.py、src/half.py", report["text"])
+        self.assertNotIn("not_kept", report)
         self.decide("apply", report)
         self.assertEqual((self.repo / "src/app.py").read_bytes(), b"VALUE = 2\nBEFORE = True\n")
         self.assertEqual((self.repo / "src/half.py").read_bytes(), b"HALF = 1\nDONE = 1\n")

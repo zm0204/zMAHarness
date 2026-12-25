@@ -19,6 +19,7 @@ from .ledger import LedgerError
 
 MISSING, UNSURE = "你加上的，合併後沒有", "你加上的，無法確認還在原本的位置"
 BACK, UNSURE_GONE = "你刪掉的，合併後還在", "你刪掉的，無法確認已經刪掉"
+BLANK = "（空白行）"
 _HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.M)
 _ENDINGS = {b"\n": "LF", b"\r\n": "CRLF", b"\r": "CR"}
 
@@ -252,6 +253,6 @@ class _Check:
                 before = next((show(lines[k]) for k in range(n - 1, -1, -1) if lines[k].strip()), None)
                 after = next((show(lines[k]) for k in range(n + 1, len(lines)) if lines[k].strip()), None)
                 text = lines[n].decode("utf-8", "replace").rstrip()  # Indentation may be the whole edit.
-                rows.append(edit(text or "（空白行）", what, side=side, number=n + 1, near=(before, after),
+                rows.append(edit(text or BLANK, what, side=side, number=n + 1, near=(before, after),
                                  copy=None if copy is None else copy + 1))
         return rows
