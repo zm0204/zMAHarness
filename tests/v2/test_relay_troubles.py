@@ -1,4 +1,5 @@
 """The project, the copy or the state folder is not in its usual state. Taking over still works or says why not."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -7,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from mah import relay, relay_copy
-from relay_fixture import CHECK, RelayCase
+from relay_fixture import CHECK, FAKE_SECRET, RelayCase
 from test_settle import SettleCase
 
 
@@ -72,6 +73,43 @@ class TestResultTests(RelayCase):
         self.copy = relay._copy(self.manager, self.view())
         self.do("test")
         self.assertEqual(list((self.state / "relay/pair-demo/tests").glob("*/copy")), [])
+
+
+class SecretTests(RelayCase):
+    """The same rule as for notes, wherever text is kept and shown again."""
+
+    def test_a_plan_with_a_secret_is_refused_before_anything_starts(self):
+        for test in (dict(test_id="unit", argv=[sys.executable, "-B", "tests/check.py", FAKE_SECRET]),
+                     dict(test_id="unit", argv=[sys.executable, "-B", "tests/check.py", "api_key='" + "x" * 24 + "'"])):
+            self.plan.write_text(json.dumps([test]), encoding="utf-8")
+            refused = self.begin(code=2)
+            self.assertIn("驗收計畫看起來含有密碼或金鑰", refused["error"])
+            self.assertNotIn(test["argv"][-1], json.dumps(refused))
+        self.assertEqual(self.mah("list")["tasks"], [])
+
+    def test_a_reason_with_a_secret_is_never_recorded(self):
+        self.begin()
+        report, before = self.to_report(), self.snapshot()
+        for action in ("apply", "reject"):
+            for given in (dict(reason=f"ok {FAKE_SECRET}", ref="final:1"), dict(reason="ok", ref="final:" + FAKE_SECRET)):
+                with self.subTest(action=action, **given):
+                    refused = self.do(action, "--report-sha256", report["report_sha256"], "--decision-ref", given["ref"],
+                                      "--reason", given["reason"], code=2)
+                    self.assertIn("看起來含有密碼或金鑰，沒有記下", refused["error"])
+                    self.assertNotIn(FAKE_SECRET, json.dumps(refused))
+        self.assertEqual(self.do("status")["state"], "等作者決定")
+        self.assertEqual(self.snapshot(), before)
+        self.assertNotIn(FAKE_SECRET.encode(), (self.state / "ledger.sqlite3").read_bytes())
+        self.assertEqual(self.decide("apply", report)["state"], "已寫回")
+
+
+class SettleSecretTests(SettleCase):
+    def test_the_answer_that_ends_a_writeback(self):
+        shown = self.stuck()
+        for extra in (("--reason", f"ok {FAKE_SECRET}"), ("--decision-ref", "final:" + FAKE_SECRET)):
+            refused = self.answer(shown, *extra, code=2)
+            self.assertIn("看起來含有密碼或金鑰，沒有記下", refused["error"])
+        self.assertEqual(self.do("status")["state"], "寫回中斷")
 
 
 if __name__ == "__main__":

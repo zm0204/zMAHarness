@@ -60,6 +60,11 @@ def _require(condition, message, **options):
         raise RelayError(message, **options)
 
 
+def _no_secret(what, *texts, then="沒有記下"):
+    """Everything that is kept in the ledger and shown again follows the same rule."""
+    _require(not any(dw.SECRET_TEXT.search(text) for text in texts), f"{what}看起來含有密碼或金鑰，{then}", code=2)
+
+
 # ---- Places and small helpers ------------------------------------------------------------------------
 def _storage(manager):
     return dw._outside(manager.database.parent / "relay")
@@ -314,7 +319,7 @@ def start(manager, repo, *, task_id, controller, task, files=(), folders=(), pla
     ), ceiling=ceiling)
     check_write_task(task, TASK_BYTES)
     goal = task.decode("utf-8-sig").strip()
-    _require(not dw.SECRET_TEXT.search(goal), "任務原文看起來含有密碼或金鑰，請拿掉後再開始", code=2)
+    _no_secret("任務原文", goal, then="請拿掉後再開始")
     repo = dw._directory(repo)
     top = Path(dw._git(repo, "rev-parse", "--show-toplevel").decode("utf-8").strip() or repo).resolve()
     _require(top == repo, f"--repo 要指向 Git 專案的根目錄 {top}", code=2)
@@ -326,6 +331,8 @@ def start(manager, repo, *, task_id, controller, task, files=(), folders=(), pla
     if reference is not None:
         reference = [scope_files._folder(repo, _relative(repo, value) or ".") for value in reference]
     plan = joint_service.normalize_plan(plan)
+    _no_secret("驗收計畫", *(text for test in plan for text in (test["test_id"], test["cwd_relative"], *test["argv"])),
+               then="請改由測試程式自己讀取，再開始")
     _require_clean_runner(plan)
 
     with _locked(manager, task_id, f"開始（{controller}）"):
@@ -836,7 +843,7 @@ def note(manager, task_id, lease, *, done=(), todo=(), questions=()):
     for items in values.values():
         _require(len(items) <= 20 and all(item.strip() and len(item) <= 500 for item in items),
                  "每一類最多 20 則，每則 1～500 個字", code=2)
-        _require(not any(dw.SECRET_TEXT.search(item) for item in items), "筆記看起來含有密碼或金鑰，沒有記下", code=2)
+        _no_secret("筆記", *items)
     with _holding(manager, task_id, lease, "記筆記") as view:
         _require_open(manager, view, lease)
         journal.append(manager.ledger, view.task_id, lease, "noted", values | dict(controller=view.controller))
@@ -1084,7 +1091,7 @@ def rebase(manager, task_id, lease, *, reason, merged=None, agreed=None):
     point, the working copy and every older proof together, so an interrupted run changes nothing.
     """
     _require(0 < len(reason.strip()) <= 500, "請用 --reason 附上作者的回覆，最多 500 個字", code=2)
-    _require(not dw.SECRET_TEXT.search(reason), "作者的回覆看起來含有密碼或金鑰，沒有記下", code=2)
+    _no_secret("作者的回覆", reason)
     with _holding(manager, task_id, lease, "換到新的起點") as view:
         submission = _require_open(manager, view, lease)
         old, start = _baseline(manager, view), view.start
@@ -1537,6 +1544,7 @@ def _written(manager, view, lease):
 
 def apply(manager, task_id, lease, *, report_sha256, decision_ref, reason, mode="codex_prompt", confirm=None):
     _require(valid_id(SHA256, report_sha256), "請用 --report-sha256 指定作者看過的完整報告雜湊")
+    _no_secret("作者的回覆", reason, decision_ref)
     with _holding(manager, task_id, lease, "寫回") as view:
         submission = _submission(manager, view)
         if _replayed(manager, view, submission, "accept_and_apply", decision_ref, reason, report_sha256):
@@ -1553,6 +1561,7 @@ def apply(manager, task_id, lease, *, report_sha256, decision_ref, reason, mode=
 
 def reject(manager, task_id, lease, *, decision_ref, reason, report_sha256=None, mode="codex_prompt", confirm=None):
     """The author's refusal ends the task. Nothing is written, and the copy stays on disk."""
+    _no_secret("作者的回覆", reason, decision_ref)
     with _holding(manager, task_id, lease, "記錄拒絕") as view:
         submission = _submission(manager, view)
         if _replayed(manager, view, submission, "reject", decision_ref, reason, None):
@@ -1586,6 +1595,7 @@ def recover(manager, task_id, lease):
 
 def settle(manager, task_id, lease, *, state_sha256, decision_ref, reason, mode="codex_prompt", confirm=None):
     """The author ends an interrupted writeback with the project as it is. The task then goes on from there."""
+    _no_secret("作者的回覆", reason, decision_ref)
     with _holding(manager, task_id, lease, "結束中斷的寫回") as view:
         submission = _submission(manager, view)
         _require(submission and submission["phase"] in ("recover", "settled"), "沒有中斷的寫回，不需要結束",
