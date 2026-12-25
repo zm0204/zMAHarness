@@ -20,9 +20,9 @@ import subprocess
 from time import monotonic, sleep
 from uuid import uuid4
 
-from . import (acceptance_paths, collaboration, delegate_workspace as dw, delivery_artifact as artifact, joint_service,
-               relay_copy as copies, relay_ledger as journal, relay_merge as merge, safe_apply, scope_files,
-               settle as settling)
+from . import (acceptance_paths, collaboration, delegate_workspace as dw, delivery_artifact as artifact, file_access,
+               joint_service, relay_copy as copies, relay_ledger as journal, relay_merge as merge, safe_apply,
+               scope_files, settle as settling)
 from .atomic_io import atomic_write
 from .db import connect_read_only
 from .delivery_ledger import TERMINAL_EVIDENCE, joint_expiry, previous_decision
@@ -70,6 +70,13 @@ def _folder(manager, task_id):
 
 def _copy(manager, view):
     return _folder(manager, view.task_id) / "copies" / view.copy
+
+
+def _copies(manager, view):
+    """Where a new copy is made. A task from an older version may still shut out the sandbox account."""
+    for place in (_storage(manager), _folder(manager, view.task_id), _folder(manager, view.task_id) / "copies"):
+        file_access.folder(place)
+    return place
 
 
 def _flags(task_id, lease=None):
@@ -311,7 +318,7 @@ def start(manager, repo, *, task_id, controller, task, files=(), folders=(), pla
     top = Path(dw._git(repo, "rev-parse", "--show-toplevel").decode("utf-8").strip() or repo).resolve()
     _require(top == repo, f"--repo 要指向 Git 專案的根目錄 {top}", code=2)
     storage = _storage(manager)
-    storage.mkdir(mode=0o700, exist_ok=True)
+    file_access.folder(storage)
     _require(dw._identity(storage)[0] == dw._identity(repo)[0],
              "狀態資料夾和專案不在同一個磁碟，之後無法安全寫回。請把設定檔 [paths] 的 state_dir 改到專案所在的磁碟", code=2)
     files, folders = _scope(repo, files, folders)
@@ -335,7 +342,7 @@ def start(manager, repo, *, task_id, controller, task, files=(), folders=(), pla
         baseline = dw.canonical(record)
         folder, staging = _folder(manager, task_id), storage / (".new-" + task_id)
         copies.remove(staging)
-        staging.mkdir(mode=0o700)
+        file_access.folder(staging)
         for place in (staging / "base", staging / "copies" / "turn-1"):
             place.mkdir(parents=True)
             copies.write(place, blobs, record["modes"])
@@ -766,7 +773,7 @@ def takeover(manager, task_id, *, from_turn, controller=None):
         _require(phase not in FINISHED, f"這個任務已經結束（{LABELS.get(phase)}），不需要接手",
                  next_step=f"mah relay status --task-id {view.task_id}")
         turn = view.turn + 1
-        folder = _folder(manager, view.task_id) / "copies"
+        folder = _copies(manager, view)
         target, staging = folder / f"turn-{turn}", folder / ".new"
         # Neither name was ever recorded for a holder, so both can only be left by an interrupted takeover.
         copies.remove(staging)
@@ -1074,7 +1081,7 @@ def rebase(manager, task_id, lease, *, reason, merged=None, agreed=None):
         _require(new["source"] != old["source"], "專案和現在的起點一樣，不需要換。這次沒有改變任何東西",
                  next_step="mah relay status" + _flags(view.task_id, lease))
         number, folder, current = view.number + 1, _folder(manager, view.task_id), _copy(manager, view)
-        base, copy = folder / f"base-{number}", folder / "copies" / f"base-{number}"
+        base, copy = folder / f"base-{number}", _copies(manager, view) / f"base-{number}"
         copies.remove(base)
         copies.remove(copy)
         try:

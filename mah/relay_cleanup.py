@@ -16,7 +16,7 @@ from pathlib import Path
 import re
 from uuid import uuid4
 
-from . import delegate_workspace as dw, delivery_artifact as artifact, relay, relay_copy as copies
+from . import delegate_workspace as dw, delivery_artifact as artifact, file_access, relay, relay_copy as copies
 from . import relay_ledger as journal, scope_files
 from .atomic_io import atomic_write
 from .db import connect_read_only
@@ -189,7 +189,7 @@ def _keep_reports(manager, view, folder):
         saved = [json.loads(row["payload_json"]) for row in journal._rows(db, " WHERE task=?", (journal.key(view.task_id),))
                  if row["kind"] == "reported"]
     place = folder / REPORTS
-    place.mkdir(mode=0o700, exist_ok=True)
+    file_access.folder(place)
     for item in saved:
         sha, run = item["report_sha256"], manager._directory(item["run_id"])
         if (place / f"{sha}.json").is_file():

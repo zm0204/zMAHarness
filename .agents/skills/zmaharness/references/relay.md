@@ -52,7 +52,11 @@ Codex 預設只能寫入開啟時的專案和暫存資料夾，寫其他地方�
   writable_roots = ['<狀態資料夾>']
   ```
 
-有使用者回報 Windows 加了 `writable_roots` 仍會詢問（[尚未結案的回報](https://github.com/openai/codex/issues/23552)），遇到時照樣請作者允許。不要為了這件事改用不受限制的完整存取，也不要替作者改 Codex 的設定。
+有使用者回報 Windows 加了 `writable_roots` 仍會詢問（[尚未結案的回報](https://github.com/openai/codex/issues/23552)），遇到時照樣請作者允許。
+
+副本在 Windows 上沿用狀態資料夾的權限，作者放行的沙盒帳號可以直接修改。寫回用的備份只有建立它的帳號能讀，所以執行 `apply` 和 `recover` 時仍可能要作者再允許一次。
+
+不要為了這件事改用不受限制的完整存取，也不要替作者改 Codex 的設定。
 
 ## 開始一個可以換手的工作
 

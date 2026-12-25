@@ -26,6 +26,7 @@ if os.name == "nt":
     _OWNER, _LISTS, _LIST, _LEVEL = 0x01, 0x14, 0x04, 0x10  # Which parts of a security descriptor are meant.
     _PROTECTED = 0x1000
     _OWNER_RIGHTS = bytes.fromhex("010100000000000304000000")  # S-1-3-4: rules for whoever owns the file.
+    _CLOSED_TO = {"010100000000000512000000", "01020000000000052000000020020000", _OWNER_RIGHTS.hex()}
     _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
     _get = _advapi32.GetFileSecurityW
     _get.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD))
@@ -76,6 +77,13 @@ def _rules(block, at):
 def _owner(block):
     start = int.from_bytes(block[4:8], "little")
     return block[start:start + 8 + 4 * block[start + 1]]
+
+
+def _closed(path):
+    """Whether only the system, the administrators and the owner may use it, all of them fully."""
+    rules = _rules(_raw(path, _LIST), 16) or []
+    # A rule as hex text: kind (00 allows), marks, size, rights (all of them, low byte first) and the account.
+    return len(rules) == 3 and {rule[16:] for rule in rules if (rule[:2], rule[8:16]) == ("00", "ff011f00")} == _CLOSED_TO
 
 
 def _copy_lists(source, target):
@@ -212,3 +220,30 @@ def create(path, raw, *, executable=False):
         file.write(raw)
         file.flush()
         os.fsync(file.fileno())
+
+
+# ---- Folders of mah itself ----------------------------------------------------------------------------
+def folder(path):
+    """A folder for mah's own files. Linux: only for its owner. Windows: the same as the folder that holds it.
+
+    There mode=0o700 shuts out every other account (Python 3.12.4 and later), also the sandbox account that the
+    author let into the state folder on purpose.
+    """
+    if os.name == "nt":
+        path.mkdir(exist_ok=True)
+        reopen(path)
+    else:
+        path.mkdir(mode=0o700, exist_ok=True)
+    return path
+
+
+def reopen(path):
+    """Windows: undo what an older version closed that way. Any other rules are the author's own and stay."""
+    if os.name != "nt" or not _closed(path) or _closed(path.parent):
+        return
+    usual = path.with_name("as-" + token_hex(8))
+    usual.mkdir() if path.is_dir() else usual.touch()
+    try:
+        _copy_lists(usual, path)
+    finally:
+        usual.rmdir() if path.is_dir() else usual.unlink()

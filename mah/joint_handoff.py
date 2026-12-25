@@ -61,18 +61,19 @@ def _label(path, doing=None):
 @contextmanager
 def _writer(manager, task_id, *, wait=0, doing=""):
     """Hold across validation AND service writes (which use their own SQLite connections)."""
-    from . import delegate_workspace as dw
+    from . import delegate_workspace as dw, file_access
 
     if not valid_id(IDENTIFIER, task_id):
         raise LedgerError(2, "Invalid task identifier")
     root = dw._outside(manager.database.parent / "joint-locks")
-    root.mkdir(mode=0o700, exist_ok=True)
+    file_access.folder(root)
     path = root / ("writer-" + task_id.casefold() + ".lock")
     # Older versions lock at the end of the file. Never write into the lock file itself.
     note = path.with_suffix(".holder")
     for name in (path, note):
         if os.path.lexists(name):
             dw._info(name)
+            file_access.reopen(name)
     with path.open("a+b") as handle:
         deadline = monotonic() + wait
         while True:
