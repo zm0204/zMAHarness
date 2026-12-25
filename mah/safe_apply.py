@@ -15,6 +15,9 @@ When later edits stop recovery, only the author can end the attempt (settle).
 Windows and Linux, local filesystems. Assumes trusted controller storage and
 stable directory ancestors during each OS call, like directory-v1. Handles
 process termination, not arbitrary storage failure or hostile kernel races.
+
+Only contents change. A replaced file keeps its access and a new one gets what
+its folder gives (file_access), set while it is still in the private folder.
 """
 from contextlib import closing, contextmanager
 import ctypes
@@ -28,7 +31,7 @@ import stat
 import sys
 from uuid import uuid4
 
-from . import delegate_workspace as dw, delivery_artifact as artifact
+from . import delegate_workspace as dw, delivery_artifact as artifact, file_access
 from .atomic_io import atomic_write
 from .db import connect_read_only, transaction
 from .delivery_ledger import _decision_grant, _latest_joint_report, _require
@@ -538,27 +541,48 @@ def _stage_parents(folder, repo, path, parents):
         if key in parents:
             continue
         directory = repo / parent
-        stage = None
+        stage = access = None
         if not os.path.lexists(directory):
             stage = f'dir-{len(parents)}'
+            above = _destination(folder, repo, key, dict(parents=parents))
             directory = folder / stage
-            directory.mkdir(mode=0o700)
+            with file_access.as_in(above, folder) as place:
+                (place / stage).mkdir()
+                (place / stage).rename(directory)
+            access = file_access.digest(directory)
         identity = dw._identity(dw._directory(directory))
         _require(identity[0] == dw._identity(folder)[0], 'Cross-volume target directory')
-        parents[key] = dict(stage=stage, identity=identity)
+        parents[key] = dict(stage=stage, identity=identity) | (dict(access=access) if stage else {})
 
 
-def _stage_file(folder, number, before, old_mode, new_mode, raw):
+def _destination(folder, repo, path, plan):
+    """The folder that path goes into: in the project, or still staged next to the new files."""
+    parent = Path(path).parent
+    stage = parent != Path('.') and plan['parents'][parent.as_posix()]['stage']
+    return folder / stage if stage else repo / parent
+
+
+def _stage_file(folder, number, before, old_mode, new_mode, raw, like=None):
+    """like is the file that this one replaces, or the folder that a new file goes into."""
     name = f'new-{number}'
-    atomic_write(folder / name, raw)
     if os.name == 'nt':
         _require(new_mode == (old_mode or '100644'), 'Cannot change Git executable mode on Windows')
+    if like is not None and not before:
+        with file_access.as_in(like, folder) as place:
+            file_access.create(place / name, raw, executable=new_mode == '100755')
+            (place / name).rename(folder / name)
+        _require(new_mode != '100755' or os.name == 'nt' or (folder / name).stat().st_mode & 0o111,
+                 'Unrepresentable executable mode')
     else:
+        atomic_write(folder / name, raw)
         mode = before['mode'] if before else 0o644
-        if new_mode != old_mode:
-            mode = (mode | ((mode & 0o444) >> 2)) if new_mode == '100755' else mode & ~0o111
-        (folder / name).chmod(mode)
-        _require(bool(mode & 0o111) == (new_mode == '100755'), 'Unrepresentable executable mode')
+        if os.name != 'nt':
+            if new_mode != old_mode:
+                mode = (mode | ((mode & 0o444) >> 2)) if new_mode == '100755' else mode & ~0o111
+            _require(bool(mode & 0o111) == (new_mode == '100755'), 'Unrepresentable executable mode')
+            (folder / name).chmod(mode)
+        if like is not None:
+            file_access.keep(like, folder / name, mode)
     staged = _fingerprint(folder, name)
     _require(staged and staged['sha256'] == sha256(raw).hexdigest(), 'Staging failed')
     return staged
@@ -586,13 +610,15 @@ def _prepare(folder, sealed, receipt, snapshot, source, scope=None):
         if before:
             _require(not before['mode'] & 0o7000, 'Special permission bits are unsupported')
             atomic_write(folder / f'backup-{number}', originals[path])
-        after = None
+        _stage_parents(folder, repo, path, plan['parents'])
+        after, access = None, [file_access.digest(repo / path) if before else None, None]
         if new:
             raw = dw._read(sealed.path / 'candidate', path, check_streams=True)
             _require(raw is not None and dw._entry(raw) == new, 'Candidate changed while staging')
-            after = _stage_file(folder, number, before, base.get(path), candidate[path], raw)
-        _stage_parents(folder, repo, path, plan['parents'])
-        plan['files'].append(dict(path=path, before=before, after=after))
+            after = _stage_file(folder, number, before, base.get(path), candidate[path], raw,
+                                repo / path if before else _destination(folder, repo, path, plan))
+            access[1] = file_access.digest(folder / f'new-{number}')
+        plan['files'].append(dict(path=path, before=before, after=after, access=access))
     _require(plan['files'] and len(plan['files']) == len(receipt['changes']), 'Invalid change set')
     atomic_write(folder / 'plan.json', dw.canonical(plan))
     _sync(folder)
@@ -648,6 +674,7 @@ def _parents(plan, repo, path, *, install_from=None):
                      'Staged directory changed')
             _move(staged, directory)
             _sync(directory.parent)
+            _expect_access(directory, expected.get('access'))
         _require(dw._identity(directory) == expected['identity'] and not os.path.lexists(directory / '.git'),
                  'Parent directory or Git boundary changed')
 
@@ -686,16 +713,25 @@ def _take(root, path, folder, name, expected):
         raise
 
 
+def _expect_access(path, expected):
+    # A plan of an older version has no such record. It can only be undone, never installed.
+    _require(expected is None or file_access.digest(path) == expected,
+             f'{path.name} 的存取權限剛剛有變動，或寫入後和預期不同')
+
+
 def _install(folder, plan, number):
     item = plan['files'][number]
     repo, path = _target(plan), item['path']
+    before, after = item.get('access', (None, None))
     _parents(plan, repo, path, install_from=folder)
     if item['before']:
+        _expect_access(repo / path, before)
         _take(repo, path, folder, f'old-{number}', item['before'])
     if item['after']:
         _expect(folder, f'new-{number}', item['after'])
         _parents(plan, repo, path)
         _move(folder / f'new-{number}', repo / path)
+        _expect_access(repo / path, after)
     _expect(repo, path, item['after'])
     _sync((repo / path).parent)
     _sync(folder)
@@ -833,6 +869,8 @@ def apply_accepted(service, run_id, *, approval, recovery_sha256=None):
             for number, item in enumerate(plan['files']):
                 if item['before']:
                     _expect(folder, f'old-{number}', item['before'])
+                if item['after']:
+                    _expect_access(_target(plan) / item['path'], item['access'][1])
             _backup(folder, result)
             return _record(service, result, 'applied')
         except _JointExpired as exc:
