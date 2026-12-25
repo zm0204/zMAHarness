@@ -479,3 +479,4 @@
 !/tests/v2/test_unfinished_ledger.py
 !/tests/v2/test_relay_access.py
 !/tests/v2/test_relay_own_edits.py
+!/tests/v2/test_relay_troubles.py

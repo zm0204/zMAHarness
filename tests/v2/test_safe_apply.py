@@ -323,6 +323,21 @@ else:
         self.assertFalse(self.created.exists())
         self.assertEqual(self.obsolete.read_bytes(), b'old\n')
 
+    def test_files_that_the_author_put_back_count_as_undone(self):
+        self.prepare()
+        self.crash(4)
+        # New files with the old contents, as `git checkout -- .` makes them.
+        self.answer.unlink()
+        self.answer.write_bytes(b'41\n')
+        self.obsolete.write_bytes(b'old\n')
+        result = self.recover()
+        self.assertEqual((result['phase'], result['conflicts']), ('rolled_back', []))
+        self.original()
+        self.assertEqual(sa.verify_result(self.service, self.run_id), result)
+        self.answer.write_bytes(b'something else')
+        with self.assertRaises(LedgerError):
+            sa.verify_result(self.service, self.run_id)
+
     def test_broken_backup_or_plan_never_used_for_recovery(self):
         self.prepare()
         self.crash(3)

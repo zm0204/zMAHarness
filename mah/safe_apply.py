@@ -658,7 +658,8 @@ def verify_result(service, run_id):
         for item in plan['files'][:result['started']]:
             if item[side]:
                 _parents(plan, repo, item['path'])
-            _expect(repo, item['path'], item[side])
+            if side == 'after' or not _restored(repo, item['path'], item['before']):
+                _expect(repo, item['path'], item[side])
         return result
 
 
@@ -737,11 +738,19 @@ def _install(folder, plan, number):
     _sync(folder)
 
 
+def _restored(repo, path, before):
+    """Whether the file already is what it was before the writeback, whoever put it back, for example with Git."""
+    now = before and _fingerprint(repo, path)
+    return bool(now) and now['sha256'] == before['sha256'] and bool(now['mode'] & 0o111) == bool(before['mode'] & 0o111)
+
+
 def _undo(folder, plan, number):
     item = plan['files'][number]
     repo, path = _target(plan), item['path']
     before, after = item['before'], item['after']
     old, new = f'old-{number}', f'new-{number}'
+    if _restored(repo, path, before):
+        return
     # The rename itself moves the durable progress marker. A crash may occur
     # between ANY two moves, including the two halves of this rollback.
     if before:
