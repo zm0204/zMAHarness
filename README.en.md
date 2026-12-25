@@ -2,25 +2,35 @@
 
 # zMAHarness
 
-One AI runs out of quota halfway through a task, and another AI carries on. The work continues and your project stays safe.
+Let the AI you already use get help from other models, or hand unfinished work to another AI. Work is delegated only with your consent, and you decide whether the result goes into your project.
 
-zMAHarness is a Skill plus a local CLI tool for Codex, Claude Code and Antigravity. Its main feature is the **relay**. A relay runs entirely on your computer, calls no model and uses no network.
+zMAHarness is a Skill plus a local CLI tool for Codex, Claude Code and Antigravity. The AI you are using is the controller. It normally finishes the work itself and shows you a card only when another model would help.
+
+## What it can do
+
+| What you want | Feature |
+| --- | --- |
+| Have another model look for problems or give a second opinion | Read-only review and research, which never edits files |
+| Give part of the work to another model | Delegated implementation, or shared development with 1–2 Workers |
+| Change to another AI when a quota runs out, without starting over | Relay |
+
+## Delegation
+
+1. **Proposal.** When another model would help, the controller shows a card that names the model and the files it may read and write. You can also ask for it yourself.
+2. **Consent.** Nothing is dispatched until you agree. If you decline, the controller continues on its own and does not ask again for the same issue.
+3. **Accept.** A Worker that writes code edits only a separate copy. The controller verifies the result independently and gives you a report. Only when you say "accept and apply" is it written back. If you reject it, nothing changes.
+
+The controller usually does small tasks itself. See [ways to collaborate](#ways-to-collaborate) for when splitting the work pays off.
 
 ## Relay
 
-### The problem
-
-- The quota suddenly runs out and the AI stops halfway, without a chance to say how far it got.
-- The next AI does not know what was changed or tested, so it has to read everything again or start over.
-- When two AIs edit the same project one after the other, the later one can overwrite the earlier one, or your own edits.
-
-### Three steps
+Work that one AI does on its own can be continued by another AI when it stops halfway. A relay runs on your computer, calls no model and uses no network.
 
 1. **Start.** When you give the first AI the task, tell it to use a relay. It works in a separate working copy and records a test result after each part.
 2. **Take over.** When it stops, open another AI and tell it to take over. The new AI runs one command and sees the goal, the changed files, the last test result and the next step. The previous AI does nothing, and the work can be passed on as often as needed.
-3. **Accept.** When the work is done, it is verified independently and you get a report that fits on one screen. Only when you say "accept and apply" is it written back. If you reject it, nothing changes.
+3. **Accept.** When the work is done, it is verified independently and you get a report that fits on one screen. As with delegation, you decide whether it is written back.
 
-### Why your project stays safe
+### How a relay protects your project
 
 - **Nothing changes before you accept.** All edits happen in the working copy. Every file is checked again right before writing back, and any change stops the writeback instead of being overwritten.
 - **Only one AI is in charge.** After a takeover, relay commands from the previous AI are refused. If it keeps editing its old copy, the new copy is not affected.
@@ -30,9 +40,9 @@ zMAHarness is a Skill plus a local CLI tool for Codex, Claude Code and Antigravi
 
 Current limits: a takeover works only on the same computer, deleting and renaming files is not supported, and new files excluded by `.gitignore` cannot be written back. The relay refuses commands from the previous AI, but it cannot stop that AI from editing your project files directly. It notices this before writing back and stops.
 
-To try it, install zMAHarness and paste the two blocks of the [first offline walkthrough](#first-offline-walkthrough). Every step is described in the [relay guide](.agents/skills/zmaharness/references/relay.md) (Chinese). Command messages and reports are in Chinese.
+Every step is described in the [relay guide](.agents/skills/zmaharness/references/relay.md) (Chinese).
 
-For everything else, see [other ways to collaborate](#other-ways-to-collaborate), including read-only reviews by another model and shared development with other models. Terminology, limits and acceptance records are in [Operations, Limits, and Acceptance Records](docs/OPERATIONS_AND_LIMITS.md) (in Chinese).
+To try it, install zMAHarness and paste the two blocks of the [first offline walkthrough](#first-offline-walkthrough). Command messages and reports are in Chinese. Terminology, limits and acceptance records are in [Operations, Limits, and Acceptance Records](docs/OPERATIONS_AND_LIMITS.md) (in Chinese).
 
 ## First-time setup
 
@@ -127,13 +137,6 @@ In real use you do not type these commands. Tell the AI to use a relay, or to ta
 
 ## Daily workflow
 
-### Relay
-
-- When a quota is running low, or the work may move to another AI, tell the AI to use a relay. You can start with a half-finished project. Earlier edits are listed separately and kept.
-- When the previous AI has stopped, open another AI and tell it to take over.
-- Codex has to write to the working copy outside your project, so it asks for permission the first time. Allow it, or [set it up once](.agents/skills/zmaharness/references/relay.md#codex-不能寫入副本) (Chinese).
-- Old working copies are not deleted automatically. Run `python -B -m mah cleanup` to list them, then add `--apply`.
-
 ### Collaborating in any project
 
 Open your target Git project in your controller. Invoke `$zmaharness` in Codex Desktop or `/zmaharness` in Claude Code, or simply assign development work. When a T1–T5 trigger matches, the controller runs read-only `python -B -m mah route` (checking the Git repo, local config, Worker login/quota, and model selection) and shows a **[zMAHarness Collaboration Proposal]** card.
@@ -151,14 +154,21 @@ Open your target Git project in your controller. Invoke `$zmaharness` in Codex D
 - **In-conversation approval (`codex_prompt`, default)**: after the author agrees in chat, the controller runs `python -B -m mah grant approve --via codex_prompt`. The CLI verifies the card hash, scope, and count, but cannot stop a controller that ignores the Skill.
 - **Terminal approval (`manual_cli`)**: set `approval.mode = "manual_cli"` in `harness.local.toml` to require the author to type an interactive confirmation code in a terminal for every approval and final writeback/rejection decision. The original single-Worker joint card covers one local integration. No separate integration card approval is needed. The author still decides whether to apply or reject the result.
 
-### Other ways to collaborate
+### Relay
+
+- When a quota is running low, or the work may move to another AI, tell the AI to use a relay. You can start with a half-finished project. Earlier edits are listed separately and kept.
+- When the previous AI has stopped, open another AI and tell it to take over.
+- Codex has to write to the working copy outside your project, so it asks for permission the first time. Allow it, or [set it up once](.agents/skills/zmaharness/references/relay.md#codex-不能寫入副本) (Chinese).
+- Old working copies are not deleted automatically. Run `python -B -m mah cleanup` to list them, then add `--apply`.
+
+### Ways to collaborate
 
 | Workflow | Purpose | Guide |
 | --- | --- | --- |
-| Relay (`mah relay`) | One AI's own work, continued by another AI when it stops halfway | [relay.md](.agents/skills/zmaharness/references/relay.md) |
 | Read-only review / research / delegated implementation | Single-shot read-only analysis or delegated Claude implementation (T4 enabled by default, T5 explicit) | [SKILL.md](.agents/skills/zmaharness/SKILL.md) · [dispatch.md](.agents/skills/zmaharness/references/dispatch.md) |
 | Joint development (`mah joint`) | Controller + 1 Worker; accepts both `--controller` and `--controller-id` | [joint.md](.agents/skills/zmaharness/references/joint.md) |
 | Team development (`mah team`) | Controller + 2 Workers (`worker-1`, `worker-2`) with rounds and discussion | [team.md](.agents/skills/zmaharness/references/team.md) |
+| Relay (`mah relay`) | One AI's own work, continued by another AI when it stops halfway | [relay.md](.agents/skills/zmaharness/references/relay.md) |
 | Controller handoff | Lease transfer for joint or team tasks that already dispatched a Worker | [handoff.md](.agents/skills/zmaharness/references/handoff.md) |
 | Conversation import | Offline quarantine and item-by-item author approval for historical references | [import.md](.agents/skills/zmaharness/references/import.md) |
 

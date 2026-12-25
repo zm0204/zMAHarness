@@ -56,9 +56,9 @@ class RelayDocsTests(unittest.TestCase):
     def test_english_example_in_powershell_7(self):
         self.run_example("README.en.md", "pwsh")
 
-    def test_both_readmes_begin_with_the_relay(self):
-        for name, words in (("README.md", ("接力", "會遇到的問題", "三個步驟", "為什麼不會弄壞專案")),
-                            ("README.en.md", ("Relay", "The problem", "Three steps", "Why your project stays safe"))):
+    def test_both_readmes_present_delegation_first_and_the_relay_as_one_feature(self):
+        for name, words in (("README.md", ("可以做什麼", "派工", "接力", "接力怎麼保護專案")),
+                            ("README.en.md", ("What it can do", "Delegation", "Relay", "How a relay protects your project"))):
             text = (REPO / name).read_text(encoding="utf-8")
             headings = re.findall(r"^#+ (.+)$", text, re.M)
             self.assertEqual(headings[1:5], list(words), name)

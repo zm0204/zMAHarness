@@ -2,25 +2,35 @@ English | [README.en.md](README.en.md)
 
 # zMAHarness
 
-一個 AI 做到一半沒額度，換另一個 AI 接著做。工作不會斷，專案也不會壞。
+讓你正在用的 AI 找別的模型幫忙，也能在做到一半時換另一個 AI 接手。派工要你同意，改好的內容也由你決定要不要採納。
 
-zMAHarness 是一套 Skill 加上本機 CLI 工具，可以搭配 Codex、Claude Code 和 Antigravity 使用。最主要的功能是**接力**，全程在你的電腦上進行，不呼叫模型，也不連網。
+zMAHarness 是一套 Skill 加上本機 CLI 工具，可以搭配 Codex、Claude Code 和 Antigravity 使用。你正在用的 AI 是主控，平常自己把工作做完。找別的模型有幫助時，它才出示卡片問你。
+
+## 可以做什麼
+
+| 你想做的事 | 用哪個功能 |
+| --- | --- |
+| 請別的模型看一遍、找問題，或給第二意見 | 唯讀審查與研究，只讀不改 |
+| 把一部分工作交給別的模型寫 | 委派實作，或和 1～2 位 Worker 一起開發 |
+| 額度用完或想換 AI，讓下一個接著做 | 接力 |
+
+## 派工
+
+1. **提議**　主控判斷有幫助時，出示一張卡片，寫明派給哪個模型、可以讀寫哪些檔案。你也可以主動要求。
+2. **同意**　你同意才派工。不同意就由主控自己繼續，同一個問題不再追問。
+3. **採納**　Worker 寫程式時只在獨立的副本裡改。主控獨立驗收後給你報告，你說「採納並套用」才寫回專案，說「拒絕」就什麼都不改。
+
+小工作通常由主控自己做就好，什麼時候值得分工見[不同的協作方式](#不同的協作方式)。
 
 ## 接力
 
-### 會遇到的問題
-
-- 額度突然用完，AI 停在一半，來不及交代做到哪裡。
-- 新的 AI 不知道改了什麼、哪些測過，只能從頭看或重做。
-- 兩個 AI 先後改同一個專案，後來的可能蓋掉前面的，也可能蓋掉你自己的修改。
-
-### 三個步驟
+一個 AI 自己做的工作，做到一半可以換另一個 AI 接著做。換手在你的電腦上進行，不呼叫模型，也不連網。
 
 1. **開始**　把工作交給第一個 AI 時說「用接力做這件事」。它在獨立的工作副本裡做，每做完一段就記下測試結果。
 2. **接手**　它停掉時，打開另一個 AI 說「接手」。新的 AI 執行一行指令，就看得到目標、改了哪些檔案、最後測試結果和下一步。前一個 AI 不用做任何事，工作可以一直換手下去。
-3. **採納**　做完後會先獨立驗收，再給你一個畫面看得完的報告。你說「採納並套用」才寫回專案，說「拒絕」就什麼都不改。
+3. **採納**　做完後先獨立驗收，再給你一個畫面看得完的報告，一樣由你決定要不要寫回。
 
-### 為什麼不會弄壞專案
+### 接力怎麼保護專案
 
 - **採納前專案不變**　所有修改都在工作副本裡。寫回前會再逐一確認檔案，有變動就停下，不覆寫。
 - **換手後只有一位有效**　前一個 AI 的接力指令會被擋下。它再改自己的舊副本，也不會影響新的副本。
@@ -30,9 +40,9 @@ zMAHarness 是一套 Skill 加上本機 CLI 工具，可以搭配 Codex、Claude
 
 目前的限制：只能在同一台電腦上換手，不支援刪除和改名，被 `.gitignore` 排除的新檔案不能寫回。接力擋得住舊的 AI 執行接力指令，但擋不住它直接去改專案檔案，遇到時會在寫回前停下。
 
-想先試試看，安裝後照[第一個離線範例](#第一個離線範例)貼兩段指令就好。完整步驟見[接力指南](.agents/skills/zmaharness/references/relay.md)。
+完整步驟見[接力指南](.agents/skills/zmaharness/references/relay.md)。
 
-其他功能見[不同的協作方式](#不同的協作方式)，包含請別的模型做唯讀審查，以及分工給其他模型一起開發。名詞、上限和驗收狀態見[操作規格、上限與驗收紀錄](docs/OPERATIONS_AND_LIMITS.md)。
+想先試試看，安裝後照[第一個離線範例](#第一個離線範例)貼兩段指令就好。名詞、上限和驗收狀態見[操作規格、上限與驗收紀錄](docs/OPERATIONS_AND_LIMITS.md)。
 
 ## 第一次使用
 
@@ -90,7 +100,7 @@ python -B -m mah where
 
 ### 第一個離線範例
 
-這個範例走完一次接力，不需要任何模型帳號，也不連網，大約 1 分鐘。所有檔案都是範例自己建立的，放在 `C:\temp` 底下的新資料夾。先整段貼上：
+這個範例走完一次接力，不需要任何模型帳號，也不連網，大約 1 分鐘。所有檔案都是範例自己建立的，放在 `C:\temp` 底下的新資料夾。派工的流程另有[共同開發的離線範例](#共同開發的離線範例)。先整段貼上：
 
 ```powershell
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
@@ -127,13 +137,6 @@ Invoke-Expression $r.decision_steps.apply | Out-Null
 
 ## 日常流程
 
-### 接力
-
-- 額度快用完，或工作可能要換 AI 時，跟 AI 說「用接力做這件事」。專案改到一半也能開始，先前的修改會分開列出並保留。
-- 前一個 AI 停掉後，打開另一個 AI 說「接手」。
-- 由 Codex 接手時，它要寫入專案外面的工作副本，第一次會問你能不能寫。允許就好，不想每次都問可以照[這裡](.agents/skills/zmaharness/references/relay.md#codex-不能寫入副本)設定。
-- 用完的副本不會自動刪除。執行 `python -B -m mah cleanup` 看清單，確認後加 `--apply`。
-
 ### 在任意專案協作
 
 安裝後，用選定的主控開啟目標 Git 專案。在 Codex Desktop 輸入 `$zmaharness`、在 Claude Code 輸入 `/zmaharness`，或直接交辦開發工作；符合 T1～T5 觸發條件時，主控會先執行一次唯讀的 `python -B -m mah route`（檢查 Git 專案、本機設定、Worker 登入與額度並選模），再於對話顯示 **【zMAHarness 協作建議】** 卡片。
@@ -151,14 +154,21 @@ Invoke-Expression $r.decision_steps.apply | Out-Null
 - **對話核准（`codex_prompt`，預設）**：作者在對話中同意後，由主控執行 `python -B -m mah grant approve --via codex_prompt` 記錄核准。此紀錄由主控寫入，CLI 驗證卡片雜湊、範圍與次數，但無法阻止不遵守 Skill 的主控自行寫入。
 - **終端機核准（`manual_cli`）**：需要硬性保證時，在本機 TOML 設 `approval.mode = "manual_cli"`，之後每張卡（及共同開發／團隊最終採納拒絕）都須由作者在互動終端機親自輸入確認碼。單一 Worker 共同開發的原卡已包含一次本機整合，無須再核准整合卡。最終採納或拒絕仍由作者決定。
 
+### 接力
+
+- 額度快用完，或工作可能要換 AI 時，跟 AI 說「用接力做這件事」。專案改到一半也能開始，先前的修改會分開列出並保留。
+- 前一個 AI 停掉後，打開另一個 AI 說「接手」。
+- 由 Codex 接手時，它要寫入專案外面的工作副本，第一次會問你能不能寫。允許就好，不想每次都問可以照[這裡](.agents/skills/zmaharness/references/relay.md#codex-不能寫入副本)設定。
+- 用完的副本不會自動刪除。執行 `python -B -m mah cleanup` 看清單，確認後加 `--apply`。
+
 ### 不同的協作方式
 
 | 流程 | 用途 | 操作說明 |
 | --- | --- | --- |
-| 接力（`mah relay`） | 一個 AI 自己做的工作，做到一半換另一個接著做 | [接力指南](.agents/skills/zmaharness/references/relay.md) |
 | 唯讀審查／研究／委派實作 | 單次唯讀審查或委派 Claude 實作 | [協作規範](.agents/skills/zmaharness/SKILL.md) · [派工與驗收](.agents/skills/zmaharness/references/dispatch.md) |
 | 共同開發（`mah joint`） | 主控與 1 位 Worker 分工，同時支援 `--controller` 與 `--controller-id` | [共同開發指南](.agents/skills/zmaharness/references/joint.md) |
 | 團隊開發（`mah team`） | 主控與 2 位 Worker（`worker-1`、`worker-2`）多輪協作與討論 | [團隊開發指南](.agents/skills/zmaharness/references/team.md) |
+| 接力（`mah relay`） | 一個 AI 自己做的工作，做到一半換另一個接著做 | [接力指南](.agents/skills/zmaharness/references/relay.md) |
 | 主控交接 | 已派出 Worker 的共同開發或團隊，換主控時交接租約 | [主控交接指南](.agents/skills/zmaharness/references/handoff.md) |
 | 歷史對話匯入 | 離線檢疫並逐項核准要帶入的歷史參考 | [對話匯入指南](.agents/skills/zmaharness/references/import.md) |
 
