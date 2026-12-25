@@ -142,9 +142,9 @@ class AbandonTests(RelayCase):
         self.assertFalse(self.copy.exists())
         self.assertEqual(self.do("status")["state"], ENDED)
 
-    def test_the_guide_explains_it(self):
-        guide = (REPO / ".agents/skills/zmaharness/references/relay.md").read_text(encoding="utf-8")
-        self.assertIn("relay abandon", guide)
+    def test_the_documentation_explains_it(self):
+        text = (REPO / "docs/OPERATIONS_AND_LIMITS.md").read_text(encoding="utf-8")
+        self.assertIn("relay abandon", text)
 
 
 if __name__ == "__main__":
