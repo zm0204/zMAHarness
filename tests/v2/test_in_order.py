@@ -57,6 +57,44 @@ class InOrderTests(unittest.TestCase):
                         seen.append(value)
                 self.assertEqual(seen, list(range(count - slow)))
 
+    def test_every_number_of_cores_gives_what_a_plain_loop_gives(self):
+        def collect(run, count, stop_list, stop_work):
+            """Everything that came out before the end, and the error that ended it."""
+            def items():
+                for number in range(count):
+                    if number == stop_list:
+                        raise LedgerError(20, f"list {number}")
+                    yield number
+                if stop_list == count:
+                    raise LedgerError(20, f"list {count}")
+
+            def work(number):
+                if number == stop_work:
+                    raise LedgerError(20, f"work {number}")
+                return number * 3
+            seen = []
+            try:
+                for value in run(work, items()):
+                    seen.append(value)
+            except LedgerError as exc:
+                return seen, str(exc)
+            return seen, None
+
+        def plain(function, items):
+            for item in items:
+                yield function(item)
+        for count in (0, 1, 15, 16, 17, 200):
+            places = sorted({None, 0, 1, 7, 14, 15, 16, 17, 31, 32, 33, 150, count - 1, count},
+                            key=lambda n: -1 if n is None else n)
+            places = [n for n in places if n is None or 0 <= n <= count]
+            for stop_list in places:
+                for stop_work in places:
+                    wanted = collect(plain, count, stop_list, stop_work)
+                    for workers in range(1, 9):
+                        with self.subTest(workers=workers, count=count, stop_list=stop_list, stop_work=stop_work), \
+                                patch.object(dw, "WORKERS", workers):
+                            self.assertEqual(collect(dw.in_order, count, stop_list, stop_work), wanted)
+
 
 class SameResultTests(unittest.TestCase):
     def setUp(self):

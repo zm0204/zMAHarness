@@ -109,7 +109,8 @@ def in_order(function, items):
             waiting = deque(pool.submit(function, item) for item in first)
             try:
                 while waiting:
-                    if not failure:
+                    # With two or three workers the first items alone are already more than this.
+                    if not failure and len(waiting) < 4 * WORKERS:
                         waiting.extend(pool.submit(function, item) for item in take(4 * WORKERS - len(waiting)))
                     yield waiting.popleft().result()
             finally:

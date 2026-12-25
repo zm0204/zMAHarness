@@ -7,7 +7,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from mah import relay, relay_copy, safe_apply
+from mah import delegate_workspace as dw, relay, relay_copy, safe_apply
 from mah.db import transaction
 from mah.ledger import GrantLedger, LedgerError
 from relay_fixture import CHECK, FAKE_SECRET, FILES, PLAN, RelayCase
@@ -43,6 +43,27 @@ class RelayFlowTests(RelayCase):
         self.assertIn("error", self.decide("apply", report, ref="final:2", code=10))
         self.assertIn("已經結束", self.take(1, code=10)["error"])
         self.assertEqual(self.snapshot(), expected)
+
+    def test_a_computer_with_two_or_three_cores_goes_all_the_way_to_the_writeback(self):
+        for number in range(40):  # Enough files that several are read at once at every step.
+            self.put(self.repo, f"src/many/f{number:02}.py", b"N = %d\n" % number)
+        self.git("add", "-A")
+        self.commit("many files")
+        for workers, task in ((2, "two"), (3, "three")):
+            with self.subTest(workers=workers), patch.object(dw, "WORKERS", workers):
+                before = self.snapshot()
+                self.begin(task=task)
+                self.take(1, task=task)
+                self.put(self.copy, "src/app.py", b"VALUE = 2\n")
+                for number in range(18):
+                    self.put(self.copy, f"src/many/f{number:02}.py", b"N = %d  # %d\n" % (number, workers))
+                self.do("test", task=task)
+                self.do("verify", task=task)
+                done = self.decide("apply", self.do("report", task=task), ref="final:" + task, task=task)
+                self.assertEqual(done["state"], "已寫回")
+                changed = {path for path, raw in self.snapshot().items() if before.get(path) != raw}
+                self.assertGreaterEqual(len(changed), 18)
+                self.assertEqual(self.snapshot()["src/many/f17.py"], b"N = 17  # %d\n" % workers)
 
     def test_second_ai_continues_from_files_alone_without_any_note(self):
         self.begin()
