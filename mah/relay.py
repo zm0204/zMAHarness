@@ -871,13 +871,24 @@ def _output(tests):
     return shown
 
 
+def _discard(folder):
+    """A program that the tests left running can keep the folder in use. The next test tries again."""
+    try:
+        copies.remove(folder)
+    except (OSError, LedgerError):
+        pass
+
+
 def test(manager, task_id, lease):
     """Run the acceptance plan on a fresh copy of what would be written back, and remember the result."""
     with _holding(manager, task_id, lease, "測試") as view:
         _require_open(manager, view, lease)
         baseline = _baseline(manager, view)
         result = _inspect(manager, view, baseline)
-        work = _folder(manager, view.task_id) / "tests" / uuid4().hex
+        place = _folder(manager, view.task_id) / "tests"
+        for left in place.glob("*/copy"):
+            _discard(left)
+        work = place / uuid4().hex
         (work / "logs").mkdir(parents=True)
         copy = work / "copy"
         copy.mkdir()
@@ -886,8 +897,8 @@ def test(manager, task_id, lease):
                  for path in result.entries}
         copies.write(copy, blobs, result.modes)
         tests = joint_service._run_tests(copy, view.start["plan"], work / "logs", {"files": result.entries}, result.modes)
-        copies.remove(copy)
         rows = _record_test(manager, view, lease, result, tests, independent=False)
+        _discard(copy)  # Only now: the result counts, whatever becomes of the folder.
         out = progress(manager, journal.load(manager.database, task_id), lease)
     out["tests"] = rows
     if any(row["status"] != "passed" for row in rows):
