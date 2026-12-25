@@ -162,7 +162,7 @@ T4 與 T5 可用 `mah route --task delegate_implement --mode worktree` 檢查具
 
 主控與一位 Worker 分工時用 `mah joint`。只有作者明確要求主控和兩位 Worker（固定代號 `worker-1`、`worker-2`）組隊開發時，才依 [團隊開發](references/team.md) 用 `mah team` 管理輪次、討論、整合與寫回。
 
-分工通常不會比較快，也不會比較省，每位 Worker 都要重新讀專案。主控幾分鐘內能做完的工作就不派，不確定時先用 `mah team suggest` 估算。是否可同時執行以已核准團隊卡為準，選用隔離自測前先核對 [隔離自測設定與限制](references/team.md#選用隔離自測)（未列 `dev_tests` 不需要 Docker）。每種留言 `kind` 的必填欄位與 JSON 範例見 [團隊範例與留言格式](references/team.md#2-主控發言派工與收件)。
+小工作分工通常不會比較快，也不會比較省，每位 Worker 都要重新讀專案。工作夠大、切得成互不相關而且各有測試的幾塊時才考慮。主控幾分鐘內能做完的工作就不派，不確定時先用 `mah team suggest` 估算。是否可同時執行以已核准團隊卡為準，選用隔離自測前先核對 [隔離自測設定與限制](references/team.md#選用隔離自測)（未列 `dev_tests` 不需要 Docker）。每種留言 `kind` 的必填欄位與 JSON 範例見 [團隊範例與留言格式](references/team.md#2-主控發言派工與收件)。
 
 ## 輕量主控
 

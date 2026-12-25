@@ -162,7 +162,7 @@ Open your target Git project in your controller. Invoke `$zmaharness` in Codex D
 | Controller handoff | Lease transfer for joint or team tasks that already dispatched a Worker | [handoff.md](.agents/skills/zmaharness/references/handoff.md) |
 | Conversation import | Offline quarantine and item-by-item author approval for historical references | [import.md](.agents/skills/zmaharness/references/import.md) |
 
-**Splitting work is usually neither faster nor cheaper.** Writing code is often not what takes the most time. Writing instructions, collecting results, integrating and verifying use up the time gained by working in parallel, and every Worker has to read the project again, which costs more quota. If the controller can finish in a few minutes, let it.
+**Splitting a small task is usually neither faster nor cheaper.** In a small task, writing code is often not what takes the most time. Writing instructions, collecting results, integrating and verifying use up the time gained by working in parallel, and every Worker has to read the project again, which costs more quota. If the controller can finish in a few minutes, let it. Splitting is more likely to pay off when the work is large and falls into independent parts with their own tests, and it still costs more quota.
 
 **Ask before delegating.** `mah team suggest` estimates whether splitting the work saves time and who could take it. It only reads the model catalog, local settings and stored quota records. It starts nothing, uses no network, and never issues, approves or dispatches a card. `unknown` quota does not mean quota is available. Add `--worker <model>` to consider only that model.
 
