@@ -288,6 +288,13 @@ class LinuxTests(Case):
 
 @unittest.skipUnless(WINDOWS, "Windows permissions")
 class WindowsTests(Case):
+    def test_an_error_names_the_file(self):
+        from mah import file_access
+
+        with self.assertRaises(FileNotFoundError) as caught:
+            file_access._raw(self.root / "missing.txt", 4)
+        self.assertTrue(caught.exception.filename.endswith("missing.txt"))
+
     def test_an_integrity_level_of_the_project_stays(self):
         with self.tools():
             icacls(self.repo, "/setintegritylevel", "(OI)(CI)low")

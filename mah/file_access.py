@@ -42,13 +42,18 @@ def _long(path):
     return path if path.startswith("\\\\") else "\\\\?\\" + path
 
 
+def _failed(path):
+    code = ctypes.get_last_error()
+    return OSError(None, ctypes.FormatError(code), str(path), code)
+
+
 def _raw(path, parts):
     """The security descriptor as one block of bytes, exactly as stored."""
     size = wintypes.DWORD()
     _get(_long(path), parts, None, 0, ctypes.byref(size))
     block = ctypes.create_string_buffer(size.value)
     if not size.value or not _get(_long(path), parts, block, size, ctypes.byref(size)):
-        raise ctypes.WinError(ctypes.get_last_error())
+        raise _failed(path)
     return block.raw
 
 
@@ -58,7 +63,7 @@ def _put(path, block, parts):
     # Without these requests the system drops the note that the list was inherited automatically.
     control |= (control & 0x0C00) >> 2
     if not _write(_long(path), parts, block[:2] + control.to_bytes(2, "little") + block[4:]):
-        raise ctypes.WinError(ctypes.get_last_error())
+        raise _failed(path)
 
 
 def _rules(block, at):
