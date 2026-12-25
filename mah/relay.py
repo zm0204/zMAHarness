@@ -11,6 +11,7 @@ writeback and rollback are the existing delivery flow: one local Run per accepta
 """
 from collections import Counter
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from datetime import timedelta
 from hashlib import sha1, sha256
 import json
@@ -29,6 +30,7 @@ from .db import connect_read_only
 from .delivery_ledger import TERMINAL_EVIDENCE, joint_expiry, previous_decision
 from .delivery_service import DeliveryService, digest, snapshot_scope
 from .joint_handoff import Busy, _writer
+from .joint_messages import explain, reason_of
 from .ledger import (DELEGATE_TEMPLATE, IDENTIFIER, RELAY_WRITER, SHA256, LedgerError, execution_busy, path_identity,
                      timestamp, valid_id, workspace_binding)
 from .run_manager import _publish, check_write_task
@@ -417,24 +419,63 @@ def _baseline(manager, view, number=None):
     return json.loads(raw)
 
 
-def _same_repo(view):
+@dataclass(frozen=True)
+class _Project:
+    """The author's project right now. repo is None when it is away, trees when Git cannot describe it."""
+    repo: Path | None
+    trees: tuple | None
+    trouble: str | None
+
+
+def _project(view):
+    """Look at the project. Trouble there never stops anything that only needs the copy and the records."""
     repo = Path(view.start["repo"])
-    _require(os.path.isdir(repo) and dw._identity(dw._directory(repo)) == view.start["repo_identity"],
-             f"找不到原本的專案 {repo}，或已經換成另一個資料夾", code=20)
-    return dw._directory(repo)
+    if not os.path.isdir(repo):
+        return _Project(None, None, f"找不到原本的專案 {repo}")
+    try:
+        repo = dw._directory(repo)
+        if dw._identity(repo) != view.start["repo_identity"]:
+            return _Project(None, None, f"{repo} 已經換成另一個資料夾，不是開始時的專案")
+    except (LedgerError, OSError) as exc:
+        return _Project(None, None, f"讀不到專案 {repo}（{explain(reason_of(exc))}）")
+    try:
+        return _Project(repo, dw._trees(repo), None)
+    except (LedgerError, OSError, ValueError) as exc:
+        return _Project(repo, None, _git_trouble(repo, exc))
 
 
-def _project_changes(view, baseline):
+def _git_trouble(repo, exc):
+    if "Sparse checkout" in str(exc):
+        return "專案開了 sparse checkout，這一版不支援"
+    if "stage-0 index" in str(exc):
+        try:
+            if dw._git(repo, "ls-files", "--unmerged", "-z"):
+                return "專案還有沒解完的合併衝突"
+        except LedgerError:
+            pass
+        return "專案的 Git 索引有只登記、還沒加入內容的檔案（例如執行過 git add -N），或有隱藏的項目"
+    return f"現在不能核對專案（{explain(reason_of(exc))}）"
+
+
+def _sound_project(view):
+    """The project, or a refusal that says what is wrong there."""
+    project = _project(view)
+    _require(project.trouble is None, f"{project.trouble}。專案恢復正常後再執行一次，副本和進度都還在，這次沒有改變任何東西",
+             code=20)
+    return project
+
+
+def _project_changes(view, baseline, project=None):
     """Name what moved in the project since the starting point in use. Nothing is changed or adopted here."""
-    repo, source = _same_repo(view), baseline["source"]
-    changed = []
+    project, source = project or _sound_project(view), baseline["source"]
+    repo, changed = project.repo, []
     for path, record in source["files"].items():
         found, _ = copies._raw(repo / path, dw.SnapshotLimits().max_file_bytes)
         expected = record["worktree"]
         if found is None or sha256(found[0]).hexdigest() != expected["sha256"] or (
                 copies._mode(found[1], expected["mode"]) != expected["mode"]):
             changed.append(path)
-    trees, _, _, rules = dw._trees(repo)
+    trees, _, _, rules = project.trees
     if trees["source_head"] != source["source_head"]:
         changed.append("（HEAD，有新的提交或切換分支）")
     elif any(source[name] != value for name, value in trees.items()):
@@ -482,13 +523,15 @@ def _stop_on_problems(view, lease, baseline, result, what):
         raise RelayError(f"{what}，{_problems(result.problems)}{more}", code=20, **details)
 
 
-def _inspect(manager, view, baseline):
-    """The copy as it is now, plus conflicts of new files with the project."""
-    root = _copy(manager, view)
+def _inspect(manager, view, baseline, project=None):
+    """The copy as it is now, plus conflicts of new files with the project when that can be told."""
+    root, project = _copy(manager, view), project or _project(view)
     _require(os.path.isdir(root), f"工作副本不見了 {root}", code=20)
-    repo = dw._directory(view.start["repo"])
+    repo = project.repo
     result = copies.scan(root, repo, baseline["files"], baseline["modes"], view.start["files"], view.start["folders"])
-    _, heads, index, _ = dw._trees(repo)
+    if project.trouble:
+        return result
+    _, heads, index, _ = project.trees
     for path in result.changed:
         if path not in baseline["files"]:
             tracked = path in heads or path in index
@@ -672,11 +715,12 @@ def progress(manager, view, lease=None):
         else:
             out["next_step"] = "mah relay status" + _flags(view.task_id)
         return out
-    baseline = _baseline(manager, view)
-    result = _inspect(manager, view, baseline)
+    baseline, project = _baseline(manager, view), _project(view)
+    result = _inspect(manager, view, baseline, project)
     last = _last_test(view, result)
-    moved = [] if phase in FINISHED + WRITING else _project_changes(view, baseline)
-    arrived = [] if phase in FINISHED + WRITING or moved else _arrived(view, baseline, result)
+    skip = phase in FINISHED + WRITING or project.trouble
+    moved = [] if skip else _project_changes(view, baseline, project)
+    arrived = [] if skip or moved else _arrived(view, baseline, result)
     rows = _measure(manager, view, baseline, result)
     out.update(changes=_clip(rows), last_test=last, existing_changes=_clip(baseline["existing"]),
                left_out=_clip(baseline["left_out"]), problems=[
@@ -697,6 +741,14 @@ def progress(manager, view, lease=None):
         message = f"上次寫回由作者決定用專案當時的樣子結束，備份在 {ended['backup_folder']}。{message}"
     if result.ignored:
         message += f"。注意，{_ignored_text(result.ignored)}"
+    if project.trouble:
+        out["project_problem"] = project.trouble
+        if phase not in FINISHED + WRITING:
+            message = (f"{project.trouble}。先告訴作者。副本和進度都是完整的，可以繼續在 workspace 裡做和測試，"
+                       "專案恢復正常後才能驗收和寫回")
+            command = "mah relay test" + _flags(view.task_id, lease)
+        else:
+            message += f"。另外，{project.trouble}"
     if mine:
         late = _late_edits(manager, view)
         if late:
@@ -836,9 +888,10 @@ def takeover(manager, task_id, *, from_turn, controller=None):
         copies.remove(staging)
         copies.remove(target)
         before = copies.fingerprint(_copy(manager, view))
+        repo = _project(view).repo
         try:
-            left = copies.clone(_copy(manager, view), staging, dw._directory(view.start["repo"]),
-                                view.start["files"], view.start["folders"])
+            left = copies.clone(_copy(manager, view), staging, repo, view.start["files"], view.start["folders"],
+                                known=() if repo else _baseline(manager, view)["files"])
         except LedgerError as exc:
             copies.remove(staging)
             raise RelayError(str(exc), code=exc.code, next_step=takeover_command(view)) from exc
@@ -1150,7 +1203,7 @@ def rebase(manager, task_id, lease, *, reason, merged=None, agreed=None):
     with _holding(manager, task_id, lease, "換到新的起點") as view:
         submission = _require_open(manager, view, lease)
         old, start = _baseline(manager, view), view.start
-        repo = _same_repo(view)
+        repo = _sound_project(view).repo
         blobs, new = _capture(manager, repo, start["files"], start["folders"], start.get("reference"))
         _require(new["source"] != old["source"], "專案和現在的起點一樣，不需要換。這次沒有改變任何東西",
                  next_step="mah relay status" + _flags(view.task_id, lease))
@@ -1775,8 +1828,6 @@ def _command(manager, args, mode, confirm):
 
 def failure(exc, args):
     """Every refusal also ends with one command that can be pasted as it is."""
-    from .joint_messages import explain, reason_of
-
     task_id, lease = getattr(args, "task_id", None), getattr(args, "lease", None)
     text = explain(reason_of(exc)).replace("出卡", "開始")
     out = dict(error=text)

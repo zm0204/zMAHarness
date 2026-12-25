@@ -13,7 +13,95 @@ from test_relay_rebase import RebaseCase
 from test_settle import SettleCase
 
 
+class ProjectTroubleTests(RelayCase):
+    """Only acceptance and the writeback need the project itself."""
+
+    def merge_conflict(self):
+        self.git("checkout", "-q", "-b", "other")
+        self.put(self.repo, "docs/guide.md", b"# Other\n")
+        self.git("add", "docs/guide.md")
+        self.commit("other")
+        self.git("checkout", "-q", "-")
+        self.put(self.repo, "docs/guide.md", b"# Mine\n")
+        self.git("add", "docs/guide.md")
+        self.commit("mine")
+        merge = subprocess.run(["git", "-C", self.repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "merge",
+                                "other"], capture_output=True)
+        self.assertEqual(merge.returncode, 1, merge.stdout)
+
+    def works(self, words):
+        """Taking over, looking, noting and testing. What needs the project stops and names the reason."""
+        taken = self.take(self.view().turn)
+        self.assertIn(words, taken["message"])
+        self.assertIn(words, taken["project_problem"])
+        self.assertTrue(taken["lease"])
+        self.assertEqual({row["path"] for row in taken["changes"]["items"]}, {"src/app.py", "src/new/extra.py"})
+        self.assertEqual(taken["problems"], [])
+        self.assertIn(" relay test ", taken["next_step"])
+        self.assertTrue(self.do("test")["last_test"]["passed"])
+        for shown in (self.do("status"), self.mah("status", "--task-id", "demo"), self.do("note", "--todo", "x")):
+            self.assertIn(words, shown["message"])
+        for action, extra in (("verify", ()), ("rebase", ("--reason", "go on"))):
+            refused = self.do(action, *extra, code=20)
+            self.assertIn(words, refused["error"])
+            self.assertIn(" relay status ", refused["next_step"])
+
+    def test_a_merge_with_open_conflicts(self):
+        self.begin()
+        self.edit()
+        self.merge_conflict()
+        self.works("還有沒解完的合併衝突")
+        # The ignore rules still count: generated files stay behind as always.
+        self.put(self.copy, "run.log", b"generated\n")
+        self.assertEqual(self.take(2)["not_carried_over"]["items"], ["run.log"])
+        self.git("merge", "--abort")
+        self.do("rebase", "--reason", "go on")
+        self.do("verify")
+        self.assertEqual(self.decide("apply", self.do("report"))["state"], "已寫回")
+
+    def test_a_sparse_checkout(self):
+        self.begin()
+        self.edit()
+        self.git("config", "core.sparseCheckout", "true")
+        self.works("sparse checkout")
+
+    def test_an_intended_addition(self):
+        self.begin()
+        self.edit()
+        self.put(self.repo, "docs/later.md", b"later\n")
+        self.git("add", "-N", "docs/later.md")
+        self.works("git add -N")
+
+    def test_a_project_folder_that_is_away_or_replaced(self):
+        self.begin()
+        self.edit()
+        away = self.repo.with_name("away")
+        self.repo.rename(away)
+        self.works("找不到原本的專案")
+        # Without the project nobody knows its ignore rules, so what may be work comes along.
+        self.put(self.copy, "src/result.log", b"maybe work\n")
+        self.take(2)
+        self.assertEqual((self.copy / "src/result.log").read_bytes(), b"maybe work\n")
+        self.repo.mkdir()
+        self.assertIn("已經換成另一個資料夾", self.do("status")["message"])
+        self.repo.rmdir()
+        away.rename(self.repo)
+        self.assertNotIn("project_problem", self.do("status"))
+        self.do("verify")
+        self.assertEqual(self.decide("apply", self.do("report"))["state"], "已寫回")
+
+
 class InterruptedWritebackTests(SettleCase):
+    def test_undoing_is_reported_as_done_while_the_project_is_in_trouble(self):
+        """The files were put back, so the answer must not be an error."""
+        self.interrupt()
+        self.put(self.repo, "docs/later.md", b"later\n")
+        self.git("add", "-N", "docs/later.md")
+        done = self.do("recover")
+        self.assertEqual(done["state"], "寫回已撤回")
+        self.assertIn("git add -N", done["message"])
+        self.assertEqual(self.snapshot(), self.before | {"docs/later.md": b"later\n"})
+
     def test_a_project_that_the_author_put_back_with_git_counts_as_undone(self):
         """The contents are what they were before, so there is nothing left for the author to do."""
         self.interrupt()

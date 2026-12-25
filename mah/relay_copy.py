@@ -131,7 +131,11 @@ def _walk(root):
 
 
 def scan(root, repo, base, modes, files, folders):
-    """Compare a copy with its starting content. Nothing is written and no link is followed."""
+    """Compare a copy with its starting content. Nothing is written and no link is followed.
+
+    repo is None while the project is away. Then nobody can tell which new files its rules ignore, so what is
+    in scope counts as work and the rest as generated.
+    """
     root = dw._directory(root)
     limit = dw.SnapshotLimits().max_file_bytes
     result = Scan(dict(base), dict(modes))
@@ -167,7 +171,7 @@ def scan(root, repo, base, modes, files, folders):
     unsafe = {path for path in added if _unsafe(path)}
     private = {path for path in added if dw._denied(path)}
     ask = [path for path in added if path not in unsafe and path not in private]
-    ignored = _ignored(repo, ask)
+    ignored = _ignored(repo, ask) if repo else {path for path in ask if not in_scope(path, files, folders)}
     # Names already used by the project copy, at every folder level.
     names = {}
     for path in base:
@@ -229,12 +233,14 @@ def write(root, blobs, modes):
         target.chmod(0o755 if modes[path] == "100755" else 0o644)
 
 
-def clone(source, destination, repo, files=(), folders=()):
+def clone(source, destination, repo, files=(), folders=(), *, known=()):
     """Carry the copy over exactly as it is now, wrong files included, so that the next AI can see them.
 
     Links and tool caches stay behind, and so do ignored files unless they are small, few and in scope. Return
     {name: why} for everything that was left, a word of LEFT. A file that cannot be read stops all of it: the
     next AI would take it for deleted, and the work in it would be gone without a word.
+
+    repo is None while the project is away. Then every file that is not known from the start may be ignored.
     """
     limits = dw.SnapshotLimits()
     destination.mkdir()
@@ -247,8 +253,10 @@ def clone(source, destination, repo, files=(), folders=()):
         else:
             paths.append(path)
     ask = [path for path in paths if not _unsafe(path) and not dw._denied(path)]
-    # A tracked file stays tracked even when a rule would ignore it now.
-    ignored = _ignored(repo, ask).difference(dw._trees(repo)[2])
+    # A tracked file stays tracked even when a rule would ignore it now. The names alone can be listed at any
+    # time, also in the middle of a merge.
+    ignored = (_ignored(repo, ask).difference(dw._git(repo, "ls-files", "-z").decode("utf-8").split("\0"))
+               if repo else set(paths).difference(known))
     # Work and build output look alike here, so keep a normal amount of it rather than lose somebody's work.
     keep = {path for path in ignored if in_scope(path, files, folders)}
     many = len(keep) > IGNORED_FILES
