@@ -4,6 +4,7 @@
                     takeover at any point, without the previous AI
                     rebase when the author changed the project meanwhile and wants to go on
                     recover after an interrupted writeback, settle when later edits stop that
+                    abandon when the author does not want it any more
 
 Nothing is dispatched and no model is called, so there is no card to approve. The project stays unchanged
 until the author adopts the report. Sealing, checks, independent acceptance, the recorded decision,
@@ -26,7 +27,7 @@ from . import (acceptance_paths, collaboration, delegate_workspace as dw, delive
                joint_service, relay_copy as copies, relay_ledger as journal, relay_merge as merge, safe_apply,
                scope_files, settle as settling)
 from .atomic_io import atomic_write
-from .delivery_ledger import TERMINAL_EVIDENCE, joint_expiry, previous_decision
+from .delivery_ledger import TERMINAL_EVIDENCE, joint_expiry, previous_decision, require_unused_ref
 from .delivery_service import DeliveryService, digest, snapshot_scope
 from .joint_handoff import Busy, _writer
 from .joint_messages import explain, reason_of
@@ -42,12 +43,13 @@ WRITER_SECONDS = 60
 SHOWN = 20
 NOT_KEPT = 200
 GIVEN_UP = 3
-FINISHED = ("applied", "rejected")
+FINISHED = ("applied", "rejected", "abandoned")
 WRITING = ("accepted", "recover")
 LABELS = {
     None: "進行中", "interrupted": "驗收中斷", "failed": "驗收沒過", "verified": "等作者決定", "expired": "驗收已過期",
     "superseded": "進行中", "accepted": "已採納，還沒開始寫回", "recover": "寫回中斷", "undone": "寫回已撤回",
     "settled": "寫回已由作者結束", "applied": "已寫回", "rejected": "作者已拒絕",
+    "abandoned": "作者已放棄",
 }
 
 
@@ -612,6 +614,11 @@ def _submission(manager, view):
     return out
 
 
+def _phase(view, submission):
+    """Where the task is. Giving it up ends it, whatever became of the last acceptance attempt."""
+    return "abandoned" if view.abandoned else submission and submission["phase"]
+
+
 def _file_digests(result):
     return {path: dw._digest([result.entries[path], result.modes[path]]) for path in result.changed}
 
@@ -685,7 +692,7 @@ def _advice(view, lease, submission, result, last, moved, arrived=()):
 def progress(manager, view, lease=None):
     """Everything the next AI needs, computed from files and records. Notes are only an addition."""
     start, submission = view.start, _submission(manager, view)
-    phase = submission and submission["phase"]
+    phase = _phase(view, submission)
     mine = view.holds(lease)
     out = dict(
         task_id=view.task_id, state=LABELS[phase], controller=view.controller, turn=view.turn,
@@ -704,15 +711,25 @@ def progress(manager, view, lease=None):
     if phase in FINISHED:
         kept = _kept_report(manager, view)
         out.update(dict(report_path=str(kept)) if kept else {})
+    if submission and submission["phase"] == "settled":
+        ended = submission["applied"][settling.PHASE]
+        out["last_writeback"] = {name: ended[name] for name in ("reason", "backup_folder", "files")}
+    if phase == "abandoned":  # Answered from the records alone: a broken copy or project may be why it was given up.
+        copy, end = _copy(manager, view), view.abandoned
+        out["abandoned"] = dict(at=display_time(end["ts"]), by=end["controller"], reason=end["reason"],
+                                decision_ref=end["decision_ref"])
+        out["message"] = "作者已放棄，沒有寫回，任務結束。" + (
+            "工作副本已經清理，紀錄還在" if cleaned else f"做到一半的內容還在 {copy}") + "。要繼續請另開新的接力"
+        out["next_step"] = "mah relay status" + _flags(view.task_id)
+        if not cleaned:
+            out["workspace"] = str(copy)
+        return out
     if phase == "applied" or cleaned:
         out["changes"] = _clip(view.submitted["changes"])
         out["message"], out["next_step"] = _advice(view, lease, submission, None, None, None)
         if cleaned:
             out["message"] += "。工作副本已經清理，紀錄和報告還在"
         return out
-    if phase == "settled":
-        ended = submission["applied"][settling.PHASE]
-        out["last_writeback"] = {name: ended[name] for name in ("reason", "backup_folder", "files")}
     stuck = _unsettled(manager, view, lease, submission, out) if phase == "recover" else None
     if stuck and "note" in stuck:  # The project or its backup is not what it was, so nothing else can be compared.
         out.update(message=settling.advice(stuck), next_step="mah relay recover" + _flags(view.task_id, lease),
@@ -825,8 +842,7 @@ def listing(manager, *, everything=False):
         if isinstance(view, LedgerError):
             rows.append(dict(task_id=name, state="紀錄不完整", message=str(view)))
             continue
-        submission = _submission(manager, view)
-        phase = submission and submission["phase"]
+        phase = _phase(view, _submission(manager, view))
         if phase in FINISHED and not everything:
             continue
         first = next((line for line in view.start["goal"].splitlines() if line.strip()), "")
@@ -884,8 +900,7 @@ def takeover(manager, task_id, *, from_turn, controller=None):
         if from_turn != view.turn:
             _require(from_turn < view.turn, f"現在是第 {view.turn} 棒，沒有第 {from_turn} 棒", code=2)
             raise journal.Replaced(view, race=True)
-        submission = _submission(manager, view)
-        phase = submission and submission["phase"]
+        phase = _phase(view, _submission(manager, view))
         _require(phase not in FINISHED, f"這個任務已經結束（{LABELS.get(phase)}），不需要接手",
                  next_step=f"mah relay status --task-id {view.task_id}")
         turn = view.turn + 1
@@ -931,7 +946,7 @@ def takeover(manager, task_id, *, from_turn, controller=None):
 
 
 @contextmanager
-def _holding(manager, task_id, lease, doing):
+def _holding(manager, task_id, lease, doing, *, abandoned=False):
     """Refuse a replaced controller before and after waiting for the lock, without changing anything."""
     view = journal.load(manager.database, task_id)
     if not view.holds(lease):
@@ -940,13 +955,15 @@ def _holding(manager, task_id, lease, doing):
         view = journal.load(manager.database, task_id)
         if not view.holds(lease):
             raise journal.Replaced(view)
+        if view.abandoned and not abandoned:  # No step of any kind, not even repeating an earlier decision.
+            _require_open(manager, view, lease)
         with journal.hold(view.task_id, lease):
             yield view
 
 
 def _require_open(manager, view, lease):
     submission = _submission(manager, view)
-    phase = submission and submission["phase"]
+    phase = _phase(view, submission)
     if phase in FINISHED:
         raise RelayError(f"這個任務已經結束（{LABELS[phase]}）", next_step=f"mah relay status --task-id {view.task_id}")
     if phase in WRITING:
@@ -1677,7 +1694,7 @@ def _replayed(manager, view, submission, decision, ref, reason, report_sha256):
 
 def _written(manager, view, lease):
     out = progress(manager, journal.load(manager.database, view.task_id), lease)
-    return {k: out[k] for k in ("task_id", "state", "project", "changes", "last_writeback", "unfinished_writeback",
+    return {k: out[k] for k in ("task_id", "state", "project", "workspace", "abandoned", "changes", "last_writeback", "unfinished_writeback",
                                 "changed_project_files", "rebase_command", "message", "next_step", "decision_steps")
             if k in out}
 
@@ -1712,6 +1729,29 @@ def reject(manager, task_id, lease, *, decision_ref, reason, report_sha256=None,
         document = _pinned(manager, view, submission, report_sha256) if _reported(view, submission) else None
         via = _consent(manager, view, "reject", mode, confirm, document)
         _decide(manager, view, submission, "reject", decision_ref=decision_ref, reason=reason, via=via)
+        return _written(manager, view, lease)
+
+
+def abandon(manager, task_id, lease, *, decision_ref, reason, mode="codex_prompt", confirm=None):
+    """The author gives the task up at any point before a writeback. The project and every copy stay as they are."""
+    _require(re.fullmatch(r"final:[A-Za-z0-9_.-]{1,120}", decision_ref),
+             "請用 --decision-ref 填 final: 開頭的全新作者決定代號", code=2)
+    _require(reason.strip() and len(reason) <= 500, "請用 --reason 附上作者的回覆，最多 500 個字", code=2)
+    _no_secret("作者的回覆", reason, decision_ref)
+    with _holding(manager, task_id, lease, "記錄放棄", abandoned=True) as view:
+        if view.abandoned:
+            _require((view.abandoned["decision_ref"], view.abandoned["reason"]) == (decision_ref, reason),
+                     "這個任務已經結束（作者已放棄），不能換理由或代號再決定一次",
+                     next_step="mah relay status" + _flags(view.task_id))
+            return _written(manager, view, lease)
+        submission = _require_open(manager, view, lease)
+        with closing(connect_read_only(manager.database)) as db:
+            require_unused_ref(db, decision_ref)
+        via = _consent(manager, view, "abandon", mode, confirm, None)
+        if submission:  # Before the last row: afterwards nobody holds the task, and nothing could close it.
+            _retire(manager, submission)
+        journal.abandon(manager.ledger, view.task_id, lease, dict(
+            turn=view.turn, controller=view.controller, decision_ref=decision_ref, reason=reason, approved_via=via))
         return _written(manager, view, lease)
 
 
@@ -1803,6 +1843,9 @@ def add_commands(groups):
     end.add_argument("--state-sha256", required=True, help="作者看過的狀態，照 decision_steps 填")
     end.add_argument("--decision-ref", required=True, help="這次作者決定的唯一代號，final: 開頭")
     end.add_argument("--reason", required=True, help="作者的回覆")
+    stop = action("abandon", "作者明確說不做了時，結束這個接力。專案不會改變，副本留在原地")
+    stop.add_argument("--decision-ref", required=True, help="這次作者決定的唯一代號，final: 開頭")
+    stop.add_argument("--reason", required=True, help="作者的回覆")
 
 
 READ_ONLY = ("list", "status")
@@ -1851,6 +1894,9 @@ def _command(manager, args, mode, confirm):
     if name == "settle":
         return settle(manager, args.task_id, args.lease, state_sha256=args.state_sha256, decision_ref=args.decision_ref,
                       reason=args.reason, mode=mode, confirm=confirm), 0
+    if name == "abandon":
+        return abandon(manager, args.task_id, args.lease, decision_ref=args.decision_ref, reason=args.reason, mode=mode,
+                       confirm=confirm), 0
     decision = dict(report_sha256=args.report_sha256, decision_ref=args.decision_ref, reason=args.reason, mode=mode,
                     confirm=confirm)
     return (apply if name == "apply" else reject)(manager, args.task_id, args.lease, **decision), 0

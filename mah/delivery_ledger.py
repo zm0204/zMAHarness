@@ -95,7 +95,8 @@ def require_unused_ref(db, ref):
                          SELECT 1 FROM run_events WHERE actor='user'
                          AND json_extract(detail_json,'$.decision.decision_ref')=? LIMIT 1""",
                       (ref, ref)).fetchone()
-    _require(not used, USED_REF)
+    from .relay_ledger import used_ref
+    _require(not used and not used_ref(db, ref), USED_REF)
 
 
 def previous_decision(db, run_id, action, ref, reason, report_sha, *, conflict_code=10):

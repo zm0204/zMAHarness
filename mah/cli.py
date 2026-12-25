@@ -669,6 +669,8 @@ def _confirm_joint(action, task_id, repo, report, *, label="共同開發"):
         _confirm("確認採納這份報告並寫回專案", "APPLY", task_id)
     elif action == "settle":
         _confirm("確認不再撤回，用專案現在的樣子結束這次寫回", "SETTLE", task_id)
+    elif action == "abandon":
+        _confirm("確認放棄這個接力，專案不會改變，之後不能再接著做", "ABANDON", task_id)
     else:
         _confirm("確認拒絕這項交付、不寫回專案", "REJECT", task_id)
     return "interactive_terminal_confirmation"

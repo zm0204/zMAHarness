@@ -1,6 +1,6 @@
 """Old copies and starting points of finished relay tasks, for `mah cleanup`.
 
-Only a task that the author ended, by adopting or by refusing, can be cleaned. Everything else is work in
+Only a task that the author ended, by adopting, refusing or giving it up, can be cleaned. Everything else is work in
 progress and stays complete, however old it is. The ledger rows, the reports the author saw, their patches and
 the lists of given up edits stay for good.
 
@@ -95,7 +95,7 @@ def _handed_on(view):
 def unwritten(manager, view, folder, *, applied):
     """[(copy, path, why, digest)] for content that is neither from the project, nor adopted, nor handed on."""
     known, handed = _starts(folder, view), _handed_on(view)
-    for path, digest in _written(manager, view.submitted["run_id"], applied).items():
+    for path, digest in (_written(manager, view.submitted["run_id"], applied) if applied else {}).items():
         known.setdefault(path, set()).add(digest)
     rows, places = [], folder / "copies"
     names = {turn["copy"] for turn in view.turns} | {item["previous"]["copy"] for item in view.rebases}
@@ -151,8 +151,7 @@ def _assess(manager, task_id, *, cutoff, confirmed):
     with closing(connect_read_only(manager.database)) as db:
         runs = sorted(run for run, task in runs_of(db).items() if task == view.task_id)
         last = _last_event(db, view, runs)
-    submission = relay._submission(manager, view)
-    phase = submission and submission["phase"]
+    phase = relay._phase(view, relay._submission(manager, view))
     entry = dict(task_id=view.task_id, state=relay.LABELS[phase], project=view.start["repo"], last_event_at=last,
                  folder=str(folder), run_ids=runs)
     reason = _refusal(manager, view, phase, last, runs, cutoff)

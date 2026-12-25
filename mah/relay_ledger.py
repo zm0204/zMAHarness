@@ -20,7 +20,7 @@ from .ledger import (DELEGATE_TEMPLATE, IDENTIFIER, RELAY_EVIDENCE, RELAY_WRITER
 from .ledger_reader import connect_read_only
 from .time_display import display_time
 
-KINDS = {"started", "taken", "rebased", "tested", "noted", "submitted", "reported"}
+KINDS = {"started", "taken", "rebased", "tested", "noted", "submitted", "reported", "abandoned"}
 _TABLE = (
     """CREATE TABLE IF NOT EXISTS relay_events (
         task TEXT NOT NULL, seq INTEGER NOT NULL CHECK (seq > 0), ts TEXT NOT NULL, kind TEXT NOT NULL,
@@ -56,6 +56,7 @@ class View:
     submitted: dict | None
     reported: dict | None
     rebases: tuple
+    abandoned: dict | None
 
     @property
     def number(self):
@@ -96,6 +97,8 @@ def _project(rows):
             payload = json.loads(row["payload_json"])
             if row["seq"] != number or row["kind"] not in KINDS or (row["kind"] == "started") != (number == 1):
                 raise ValueError
+            if "abandoned" in latest:  # Nothing can follow the end.
+                raise ValueError
             if row["kind"] in ("started", "taken"):
                 if payload["turn"] != len(turns) + 1:
                     raise ValueError
@@ -113,7 +116,8 @@ def _project(rows):
         start, last = latest["started"], turns[-1]
         return View(start["task_id"], len(rows), last["turn"], last["controller"], last["since"],
                     last["lease_sha256"], last["copy"], start, tuple(turns),
-                    *(latest.get(name) for name in ("tested", "noted", "submitted", "reported")), tuple(rebases))
+                    *(latest.get(name) for name in ("tested", "noted", "submitted", "reported")), tuple(rebases),
+                    latest.get("abandoned"))
     except (KeyError, TypeError, ValueError, IndexError) as exc:
         raise LedgerError(20, "接力紀錄不完整或被改過，已停下。請先從備份還原完整帳本") from exc
 
@@ -169,7 +173,13 @@ def take(ledger, observed, payload):
         current = read(db, observed.task_id)
         if current is None or current.turn != observed.turn:
             raise Replaced(current or observed, race=True)
+        _require_not_abandoned(current)
         _insert(db, observed.task_id, current.seq + 1, timestamp(ledger.clock()), "taken", payload)
+
+
+def _require_not_abandoned(view):
+    if view.abandoned:
+        raise LedgerError(10, "這個任務已經結束（作者已放棄）")
 
 
 def _require_holder(db, task_id, lease):
@@ -178,6 +188,7 @@ def _require_holder(db, task_id, lease):
         raise LedgerError(2, f"找不到接力任務 {task_id}")
     if not view.holds(lease):
         raise Replaced(view)
+    _require_not_abandoned(view)
     return view
 
 
@@ -185,6 +196,21 @@ def append(ledger, task_id, lease, kind, payload):
     with transaction(ledger.database) as db:
         view = _require_holder(db, task_id, lease)
         _insert(db, task_id, view.seq + 1, timestamp(ledger.clock()), kind, payload)
+
+
+def abandon(ledger, task_id, lease, payload):
+    """The last row of a task. Its reference is as unique as that of every other decision of the author."""
+    from .delivery_ledger import require_unused_ref
+
+    with transaction(ledger.database) as db:
+        view = _require_holder(db, task_id, lease)
+        require_unused_ref(db, payload["decision_ref"])
+        _insert(db, task_id, view.seq + 1, timestamp(ledger.clock()), "abandoned", payload)
+
+
+def used_ref(db, ref):
+    """Whether the author's decision to give up a relay already used this reference."""
+    return any(json.loads(row["payload_json"])["decision_ref"] == ref for row in _rows(db, " WHERE kind='abandoned'"))
 
 
 @contextmanager
