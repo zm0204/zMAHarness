@@ -112,5 +112,26 @@ class SettleSecretTests(SettleCase):
         self.assertEqual(self.do("status")["state"], "寫回中斷")
 
 
+class LostLedgerTests(RelayCase):
+    """The ledger is gone or was restored from an older backup."""
+
+    def test_an_existing_folder_with_the_same_name_is_kept_and_named(self):
+        self.begin()
+        self.edit()
+        work = self.snapshot(self.state / "relay" / "pair-demo")
+        (self.state / "ledger.sqlite3").unlink()
+        started = self.begin()
+        kept = Path(started["kept_folder"])
+        self.assertIn(str(kept), started["message"])
+        self.assertEqual(self.snapshot(kept), work)
+        self.assertEqual((kept / "copies/turn-1/src/app.py").read_bytes(), b"VALUE = 2\n")
+        self.assertEqual((self.copy / "src/app.py").read_bytes(), b"VALUE = 1\n")
+        # Twice is not a problem either, and the usual start has nothing to say.
+        (self.state / "ledger.sqlite3").unlink()
+        self.assertNotEqual(self.begin()["kept_folder"], str(kept))
+        self.assertEqual(self.snapshot(kept), work)
+        self.assertNotIn("kept_folder", self.begin(task="other"))
+
+
 if __name__ == "__main__":
     unittest.main()

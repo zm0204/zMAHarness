@@ -362,9 +362,17 @@ def start(manager, repo, *, task_id, controller, task, files=(), folders=(), pla
                        reference=reference, max_files=limits.max_changed_paths, max_lines=limits.max_changed_lines,
                        baseline_sha256=sha256(baseline).hexdigest())
 
+        kept = []
+
         def publish():
-            # A folder without a recorded start is the rest of an interrupted one. Nobody ever saw it.
-            copies.remove(folder)
+            # The ledger knows nothing about this folder: a start that was interrupted, or a ledger that was lost
+            # or restored from an older backup. In the second case it can hold work, so it is never deleted.
+            if os.path.lexists(folder):
+                number = 1
+                while os.path.lexists(aside := storage / f"kept-{task_id}-{number}"):
+                    number += 1
+                folder.rename(aside)
+                kept.append(aside)
             staging.rename(folder)
         journal.start(manager.ledger, task_id, payload, publish)
     view, raised = journal.load(manager.database, task_id), _raised(payload)
@@ -375,8 +383,11 @@ def start(manager, repo, *, task_id, controller, task, files=(), folders=(), pla
         **(dict(limits_raised="變更上限" + raised) if raised else {}),
         acceptance=[dict(test_id=t["test_id"], argv=t["argv"], cwd=t["cwd_relative"]) for t in plan],
         existing_changes=_clip(record["existing"]), left_out=_clip(left_out), notices=notices,
-        message="專案在作者採納前不會改變。只在 workspace 裡修改，改完一段就執行 next_step 記下測試結果。"
-                "換 AI 時，把 takeover_command 整行給下一位",
+        **(dict(kept_folder=str(kept[0])) if kept else {}),
+        message=(f"這個代號原本就有資料夾，但帳本裡沒有紀錄。沒有刪掉它，改名保留在 {kept[0]}，"
+                 "裡面可能有還沒寫回的內容，請先告訴作者。" if kept else "")
+                + "專案在作者採納前不會改變。只在 workspace 裡修改，改完一段就執行 next_step 記下測試結果。"
+                  "換 AI 時，把 takeover_command 整行給下一位",
         takeover_command=takeover_command(view), next_step="mah relay test" + _flags(task_id, lease),
         **_codex_note(manager, controller))
 
