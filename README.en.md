@@ -1,10 +1,10 @@
 [中文](README.md) | English
 
-# zMAHarness
+# zMAHarness Skill
 
 Let the AI you already use get help from other models, or hand unfinished work to another AI. Work is delegated only with your consent, and you decide whether the result goes into your project.
 
-zMAHarness is a Skill plus a local CLI tool for Codex, Claude Code and Antigravity. The AI you are using is the controller. It normally finishes the work itself and shows you a card only when another model would help.
+zMAHarness Skill lives inside the AI you already use and comes with a local CLI tool. It works with Codex, Claude Code and Antigravity. The AI you are using is the controller. It normally finishes the work itself and shows you a card only when another model would help.
 
 ## What it can do
 

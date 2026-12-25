@@ -1,10 +1,10 @@
 English | [README.en.md](README.en.md)
 
-# zMAHarness
+# zMAHarness Skill
 
 讓你正在用的 AI 找別的模型幫忙，也能在做到一半時換另一個 AI 接手。派工要你同意，改好的內容也由你決定要不要採納。
 
-zMAHarness 是一套 Skill 加上本機 CLI 工具，可以搭配 Codex、Claude Code 和 Antigravity 使用。你正在用的 AI 是主控，平常自己把工作做完。找別的模型有幫助時，它才出示卡片問你。
+zMAHarness Skill 裝在你平常用的 AI 裡，另外附一個本機 CLI 工具，可以搭配 Codex、Claude Code 和 Antigravity 使用。你正在用的 AI 是主控，平常自己把工作做完。找別的模型有幫助時，它才出示卡片問你。
 
 ## 可以做什麼
 
