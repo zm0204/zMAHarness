@@ -29,6 +29,16 @@ REASONS = scope_files.REASONS | {
     "unreadable": "讀不到，可能正被其他程式使用",
 }
 
+# Why something stayed in the old copy when a new one was made.
+LEFT = {
+    "link": "是連結或特殊檔案",
+    "git": "是副本裡的 Git 專案",
+    "unsafe": "太大",
+    "ignored": "被專案的 .gitignore 排除，也不在可以改的範圍",
+    "many": f"被專案的 .gitignore 排除，而且這種檔案超過 {IGNORED_FILES} 個",
+    "large": "被專案的 .gitignore 排除，而且太大",
+}
+
 
 def fold(path):
     return unicodedata.normalize("NFC", unicodedata.normalize("NFC", path).casefold())
@@ -222,41 +232,53 @@ def write(root, blobs, modes):
 def clone(source, destination, repo, files=(), folders=()):
     """Carry the copy over exactly as it is now, wrong files included, so that the next AI can see them.
 
-    Links and tool caches stay behind, and so do ignored files unless they are small, few and in scope.
-    Return the names that were left.
+    Links and tool caches stay behind, and so do ignored files unless they are small, few and in scope. Return
+    {name: why} for everything that was left, a word of LEFT. A file that cannot be read stops all of it: the
+    next AI would take it for deleted, and the work in it would be gone without a word.
     """
-    limit = dw.SnapshotLimits().max_bytes
+    limits = dw.SnapshotLimits()
     destination.mkdir()
-    paths, left = [], []
+    paths, left, unread = [], {}, []
     for path, reason in _walk(dw._directory(source)):
-        if reason == "cache":
-            continue
-        (left if reason else paths).append(path)
+        if reason == "unreadable":
+            unread.append(path or "副本")
+        elif reason:
+            left.update({path: reason} if reason != "cache" else {})
+        else:
+            paths.append(path)
     ask = [path for path in paths if not _unsafe(path) and not dw._denied(path)]
-    ignored = _ignored(repo, ask)
     # A tracked file stays tracked even when a rule would ignore it now.
-    tracked = dw._trees(repo)[2]
-    ignored = {path for path in ignored if path not in tracked}
+    ignored = _ignored(repo, ask).difference(dw._trees(repo)[2])
     # Work and build output look alike here, so keep a normal amount of it rather than lose somebody's work.
     keep = {path for path in ignored if in_scope(path, files, folders)}
-    keep = keep if len(keep) <= IGNORED_FILES else set()
+    many = len(keep) > IGNORED_FILES
     for path in paths:
-        if path in ignored and (path not in keep or _size(source / path) > dw.SnapshotLimits().max_file_bytes):
-            left.append(path)
-            continue
+        if path in ignored:
+            reason = ("ignored" if path not in keep else "many" if many
+                      else "large" if _size(source / path) > limits.max_file_bytes else None)
+            if reason:
+                left[path] = reason
+                continue
         for attempt in range(3):
-            found, reason = _raw(source / path, limit)
+            found, reason = _raw(source / path, limits.max_bytes)
             if reason != "unreadable":
                 break
+        if reason == "unreadable":
+            unread.append(path)
+            continue
         if reason:
-            left.append(path)
+            left[path] = reason
             continue
         raw, info = found
         target = destination / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(raw)
         target.chmod(0o755 if os.name != "nt" and info.st_mode & 0o111 else 0o644)
-    return sorted(left)
+    if unread:
+        names = "、".join(map(scope_files._shown, unread[:8])) + (f" 等 {len(unread)} 個" if len(unread) > 8 else "")
+        raise LedgerError(20, f"副本裡的 {names} 讀不到，可能正被其他程式使用。這次沒有改變任何東西，"
+                              "請關掉使用它的程式，再執行一次同一個指令")
+    return dict(sorted(left.items()))
 
 
 def _size(path):

@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from mah import relay, relay_copy
 from relay_fixture import CHECK, FAKE_SECRET, RelayCase
+from test_relay_rebase import RebaseCase
 from test_settle import SettleCase
 
 
@@ -35,6 +36,78 @@ class InterruptedWritebackTests(SettleCase):
         (self.repo / "src/new/mine.py").unlink()
         self.assertEqual(self.do("recover")["state"], "寫回已撤回")
         self.assertEqual(self.snapshot(), self.before)
+
+
+class CarryTests(RebaseCase):
+    """Work never disappears between two copies without a word."""
+
+    def locked(self, path):
+        """Nobody can read the file, as when another program holds it for itself."""
+        if os.name != "nt":
+            path.chmod(0)
+            return lambda: path.chmod(0o644)
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                                       wintypes.DWORD, wintypes.HANDLE)
+        kernel.CreateFileW.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        handle = kernel.CreateFileW(str(path), 0x80000000, 0, None, 3, 0x80, None)
+        self.assertNotEqual(handle, wintypes.HANDLE(-1).value)
+        return lambda: kernel.CloseHandle(handle)
+
+    def test_a_file_that_cannot_be_read_stops_the_takeover_and_the_new_start(self):
+        self.begin()
+        self.edit()
+        self.put(self.copy, "src/util.py", b"def one():\n    return 11\n")
+        self.put(self.repo, "docs/guide.md", b"# New\n")
+        for name in ("src/util.py", "src/new/extra.py"):  # A changed file and a new one.
+            with self.subTest(name=name):
+                release = self.locked(self.copy / name)
+                try:
+                    stopped = self.take(1, code=20)
+                    again = self.do("rebase", "--reason", "go on", code=20)
+                finally:
+                    release()
+                for result in (stopped, again):
+                    self.assertIn(name, result["error"])
+                    self.assertIn("讀不到", result["error"])
+                    self.assertIn("再執行一次", result["error"])
+                self.assertIn(" relay takeover --task-id demo --from-turn 1", stopped["next_step"])
+                self.assertEqual((self.view().turn, self.view().number), (1, 1))
+                self.assertEqual([p.name for p in self.copy.parent.iterdir()], ["turn-1"])
+        self.take(1)
+        self.assertEqual((self.copy / "src/util.py").read_bytes(), b"def one():\n    return 11\n")
+
+    def test_every_file_left_behind_is_named_with_its_reason_and_its_place(self):
+        self.begin()
+        self.edit()
+        old = self.copy
+        for number in range(relay_copy.IGNORED_FILES):
+            self.put(old, f"src/a{number:03}.log", b"x\n")
+        self.put(old, "src/result.log", b"the result\n")
+        self.put(old, "other.log", b"x\n")
+        taken = self.take(1)
+        left = taken["not_carried_over"]
+        self.assertEqual(len(left["items"]) + left["omitted"], relay_copy.IGNORED_FILES + 2)
+        self.assertEqual(left["from"], str(old))
+        self.assertIn(str(old), taken["message"])
+        self.assertIn(f"{relay_copy.IGNORED_FILES + 1} 個", taken["message"])
+        self.assertIn(".gitignore", taken["message"])
+        full = Path(left["complete_list"]).read_text(encoding="utf-8")
+        for name in ("src/result.log", "src/a199.log", "other.log"):
+            self.assertIn(name, full)
+        # The next one can still find out, even when the answer of the takeover was never seen.
+        self.assertEqual(self.do("status")["not_carried_over"]["from"], str(old))
+
+    def test_a_normal_takeover_says_nothing_about_it(self):
+        self.begin()
+        self.edit()
+        self.put(self.copy, "src/__pycache__/app.pyc", b"\x00")
+        taken = self.take(1)
+        self.assertNotIn("not_carried_over", taken)
+        self.assertNotIn("沒有帶", taken["message"])
 
 
 class TestResultTests(RelayCase):

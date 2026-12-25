@@ -704,6 +704,12 @@ def progress(manager, view, lease=None):
             message += "。注意，舊副本 previous_workspace 在換到新的起點後又改過，那些修改不在現在的 workspace 裡，請自己搬過來"
         if moved or arrived:
             out["rebase_command"] = rebase_command(view, lease)
+        carried = _carried(view)
+        if carried and carried["left"]:
+            saved = _left_list(manager, view, view.copy)
+            out["not_carried_over"] = {"count": carried["left"], "from": str(
+                _folder(manager, view.task_id) / "copies" / carried["copy"])} | (
+                {"complete_list": str(saved)} if saved.is_file() else {})
         out.update(lease=lease, workspace=str(_copy(manager, view)), message=message, next_step=command)
         if (phase == "verified" and _reported(view, submission) and not moved and not result.problems
                 and submission["candidate_sha256"] == result.digest):
@@ -777,6 +783,38 @@ def listing(manager, *, everything=False):
 
 
 # ---- Taking over -------------------------------------------------------------------------------------
+def _left_list(manager, view, copy):
+    return _folder(manager, view.task_id) / f"not-carried-{copy}.txt"
+
+
+def _keep_left(manager, view, copy, left):
+    """The complete list beside the copies. It is there before the new copy counts, and it outlives the answer."""
+    if left:
+        text = "\n".join([f"接力 {view.task_id}　做出 {copy} 時，留在舊副本 {_copy(manager, view)} 的檔案", ""] + [
+            f"{_one_line(path)}　{copies.LEFT[reason]}" for path, reason in left.items()] + [""])
+        atomic_write(_left_list(manager, view, copy), text.encode("utf-8"))
+
+
+def _not_carried(manager, view, left):
+    """(details, sentence) for the answer. Names in scope come first, they may be somebody's work."""
+    start, old = view.start, _folder(manager, view.task_id) / "copies" / _carried(view)["copy"]
+    names = sorted(left, key=lambda path: (not copies.in_scope(path, start["files"], start["folders"]), path))
+    reasons = {}
+    for path in names:
+        reasons.setdefault(left[path], []).append(path)
+    details = _clip(names) | {"from": str(old), "complete_list": str(_left_list(manager, view, view.copy))}
+    return details, f"。有 {len(names)} 個檔案留在舊副本 {old}，沒有帶過來。" + "；".join(
+        f"{_names(paths, 3)} {copies.LEFT[reason]}" for reason, paths in reasons.items()
+    ) + "。裡面有這次的成果時，先告訴作者，再自己搬過來"
+
+
+def _carried(view):
+    """How the copy in use was made from the one before, or None for the first one."""
+    if view.rebases and view.rebases[-1]["turn"] == view.turn:
+        return view.rebases[-1]["previous"]
+    return view.turns[-1]["carried"]
+
+
 def takeover(manager, task_id, *, from_turn, controller=None):
     """The previous AI takes no part. It keeps its old copy, and every command it sends is refused."""
     observed = journal.load(manager.database, task_id)
@@ -798,8 +836,13 @@ def takeover(manager, task_id, *, from_turn, controller=None):
         copies.remove(staging)
         copies.remove(target)
         before = copies.fingerprint(_copy(manager, view))
-        left = copies.clone(_copy(manager, view), staging, dw._directory(view.start["repo"]),
-                            view.start["files"], view.start["folders"])
+        try:
+            left = copies.clone(_copy(manager, view), staging, dw._directory(view.start["repo"]),
+                                view.start["files"], view.start["folders"])
+        except LedgerError as exc:
+            copies.remove(staging)
+            raise RelayError(str(exc), code=exc.code, next_step=takeover_command(view)) from exc
+        _keep_left(manager, view, target.name, left)
         staging.rename(target)
         lease = journal.new_lease(turn)
         try:
@@ -818,7 +861,8 @@ def takeover(manager, task_id, *, from_turn, controller=None):
             out = dict(task_id=view.task_id, controller=name, turn=turn, lease=lease, message=str(exc),
                        workspace=str(_copy(manager, view)), next_step="mah relay status" + _flags(view.task_id, lease))
     if left:
-        out["not_carried_over"] = _clip(left)
+        out["not_carried_over"], sentence = _not_carried(manager, view, left)
+        out["message"] += sentence
     out["taken_from"] = observed.controller
     return out | _codex_note(manager, name)
 
@@ -1118,7 +1162,8 @@ def rebase(manager, task_id, lease, *, reason, merged=None, agreed=None):
             before = copies.fingerprint(current)
             left = copies.clone(current, copy, repo, start["files"], start["folders"])
             lost = [path for path in left if path in old["files"]]
-            _require(not lost, f"{_names(lost)} 讀不到或是連結，不能帶到新的副本。先處理好再執行一次，這次沒有改變任何東西", code=20)
+            _require(not lost, f"{_names(lost)} 是連結或太大，不能帶到新的副本。先處理好再執行一次，這次沒有改變任何東西", code=20)
+            _keep_left(manager, view, copy.name, left)
             take, conflicts = copies.compare(copy, old, new)
             given_up = _settle(manager, view, lease, old, new, blobs, copy, conflicts, merged, agreed)
             copies.advance(copy, take, blobs, new["modes"])
@@ -1141,7 +1186,7 @@ def rebase(manager, task_id, lease, *, reason, merged=None, agreed=None):
         except (LedgerError, OSError, ValueError, subprocess.SubprocessError):
             copies.remove(copy)
             copies.remove(base)
-            for name in (_record_name(number), f"not-kept-{number}.txt"):
+            for name in (_record_name(number), f"not-kept-{number}.txt", _left_list(manager, view, copy.name).name):
                 (folder / name).unlink(missing_ok=True)
             raise
         view = journal.load(manager.database, task_id)
@@ -1152,10 +1197,11 @@ def rebase(manager, task_id, lease, *, reason, merged=None, agreed=None):
                        next_step="mah relay status" + _flags(view.task_id, lease))
     changes = copies.moved(old, new)
     out["from_project"] = _clip([dict(path=path, change=changes[path]) for path in take])
-    if left:
-        out["not_carried_over"] = _clip(left)
     out["message"] = ("已換到新的起點，專案沒有被改動。從現在起只在新的 workspace 裡修改，舊副本不會再被採用。"
                       f"之前的測試、驗收和報告全部作廢，要重新做。{out['message']}")
+    if left:
+        out["not_carried_over"], sentence = _not_carried(manager, view, left)
+        out["message"] += sentence
     return out
 
 
