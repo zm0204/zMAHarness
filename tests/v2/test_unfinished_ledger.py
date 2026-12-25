@@ -10,9 +10,10 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from mah import db as database_module
+from mah import ledger_reader
 from mah.cli import main
-from mah.db import connect_read_only, transaction
+from mah.db import transaction
+from mah.ledger_reader import connect_read_only
 from relay_fixture import REPO, RelayCase
 
 # Runs one relay command. Its own record is in the open transaction, and more pages than SQLite keeps in memory
@@ -104,7 +105,7 @@ class UnfinishedLedgerTests(RelayCase):
 
     def test_a_writer_that_is_still_alive_is_never_disturbed(self):
         for torn in (False, True):  # Its first pages in the journal only, or a lot of them.
-            with self.subTest(torn=torn), patch.object(database_module, "_finish_recovery") as recovery:
+            with self.subTest(torn=torn), patch.object(ledger_reader, "_finish_recovery") as recovery:
                 with transaction(self.ledger) as writer:
                     writer.execute("CREATE TABLE later (raw BLOB)")
                     if torn:
@@ -144,7 +145,7 @@ class UnfinishedLedgerTests(RelayCase):
 
     def test_nothing_is_created_and_a_damaged_ledger_still_stops(self):
         missing = self.root / "missing.sqlite3"
-        for call in (lambda: connect_read_only(missing), lambda: database_module._finish_recovery(missing.as_uri())):
+        for call in (lambda: connect_read_only(missing), lambda: ledger_reader._finish_recovery(missing.as_uri())):
             with self.assertRaises(sqlite3.OperationalError):
                 call()
         self.assertFalse(missing.exists())

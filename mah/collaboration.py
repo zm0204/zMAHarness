@@ -24,7 +24,6 @@ from . import candidate_review, delegate_workspace as dw, delivery_artifact as a
 from .adapters.registry import WRITE_PROFILES
 from .atomic_io import atomic_write
 from .audit import audit_run
-from .db import connect_read_only
 from .delivery_artifact import DeliveryLimits, SealedDelivery
 from .delivery_ledger import _events as _delivery_events, project as _project_delivery
 from .delivery_protocol import runner as contained_runner
@@ -33,6 +32,7 @@ from .delivery_service import DeliveryService
 from .executable_path import refuse_inside_roots
 from .ledger import (DELEGATE_TEMPLATE, IDENTIFIER, RUN_ID, SHA256, LedgerError, _team_kind, bound_scope,
                      digest as ledger_digest, grant_failure, path_identity, timestamp, valid_id)
+from .ledger_reader import connect_read_only
 from .model_detect import parse_cli_version
 from .run_manager import (WriteReleaseDenied, _publish, _publish_round_posts, _result_document,
                           _write_tree_is_empty, check_write_task)

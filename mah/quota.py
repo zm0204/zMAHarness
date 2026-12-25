@@ -15,9 +15,9 @@ from .adapters.api_providers import LOCAL_PROVIDER_KINDS, split_provider_model
 from .adapters.cli_common import _json
 from .catalog import RoutingSettings, load_catalog, local_catalog_path
 from .config import adapter_enabled
-from .db import connect_read_only
 from .executable_path import inside_roots
 from .ledger import RUN_ID, LedgerError, valid_id
+from .ledger_reader import connect_read_only
 from .model_detect import (
     OVERALL_TIMEOUT_SECONDS,
     PARTIAL_TIMEOUT_WARNING,

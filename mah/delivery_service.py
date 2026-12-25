@@ -13,11 +13,12 @@ from uuid import uuid4
 
 from . import delegate_workspace as dw, delivery_artifact as artifact
 from .atomic_io import atomic_write
-from .db import connect, connect_read_only, transaction
+from .db import connect, transaction
 from .delivery_ledger import (CORE, FIELDS, ID, TEAM_ONLY, DeliveryLedger, _decision_grant, _events,
                               _payload, _require, joint_expiry, require_manual_discard, require_unused_ref)
 from .delivery_protocol import runner, validator
 from .ledger import SHA256, LedgerError, event, path_identity, timestamp, valid_id
+from .ledger_reader import connect_read_only
 from .process_identity import probe_process
 from .run_manager import _publish, _result_document
 from .worker_result import annotate

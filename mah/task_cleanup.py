@@ -15,9 +15,10 @@ import sqlite3
 from . import candidate_review, delegate_workspace as dw, delivery_ledger
 from . import import_context, joint_handoff, joint_report, team_stage
 from . import safe_apply, task_archive, task_files, team_discussion, team_plan
-from .db import connect_read_only, transaction
+from .db import transaction
 from .ledger import (EXECUTION_TERMINAL_STATES, IDENTIFIER, RUN_ID, SHA256, _approved_scope,
                      digest, dump, timestamp, valid_id)
+from .ledger_reader import connect_read_only
 from .retention_files import inspect_tree, present, remove_tree, require
 from .task_retention import retention_elapsed
 

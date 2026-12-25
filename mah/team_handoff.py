@@ -14,9 +14,10 @@ from types import SimpleNamespace
 from . import delivery_ledger, handoff_packet as packet, joint_checkpoint, joint_handoff as journal
 from . import joint_service, safe_apply, task_archive, team_delivery, team_dev_tests, team_plan, team_service as service
 from .controller_handoff import ControllerLease, check_team_progress, project_handoffs
-from .db import connect_read_only, transaction
+from .db import transaction
 from .delivery_service import DeliveryService
 from .ledger import LedgerError, digest, dump, timestamp
+from .ledger_reader import connect_read_only
 
 
 class ReplacedController(LedgerError):

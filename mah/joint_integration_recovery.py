@@ -4,8 +4,8 @@ import json
 import re
 
 from . import candidate_review, collaboration, joint_checkpoint
-from .db import connect_read_only
 from .ledger import LedgerError, _integration_origin, digest, dump, path_identity, timestamp, workspace_binding
+from .ledger_reader import connect_read_only
 
 
 def _require(ok):

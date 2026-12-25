@@ -19,9 +19,9 @@ from uuid import uuid4
 from . import delegate_workspace as dw, delivery_artifact as artifact, file_access, relay, relay_copy as copies
 from . import relay_ledger as journal, scope_files
 from .atomic_io import atomic_write
-from .db import connect_read_only
 from .joint_service import status_reader
 from .ledger import TERMINAL_STATES, LedgerError
+from .ledger_reader import connect_read_only
 
 SHOWN = 20
 TRASH, REPORTS = ".deleting", "reports"

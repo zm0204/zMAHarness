@@ -14,10 +14,11 @@ from time import monotonic, sleep
 
 from . import joint_checkpoint
 from .controller_handoff import ControllerLease, project_handoffs, validate_controller_lease
-from .db import connect_read_only, transaction
+from .db import transaction
 from .delivery_ledger import CLOCK_ERROR, SOURCE_CHANGED, previous_decision
 from .handoff_packet import HandoffError, build_handoff_packet, digest, identifier, require, verify_handoff_packet
 from .ledger import DELEGATE_TEMPLATE, IDENTIFIER, LedgerError, bound_scope, timestamp, valid_id
+from .ledger_reader import connect_read_only
 
 
 def add_commands(joint):

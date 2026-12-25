@@ -41,8 +41,8 @@ import stat
 from types import SimpleNamespace
 
 from .context_bundle import _git, _git_path, _head
-from .db import connect_read_only
 from .ledger import EXECUTION_TERMINAL_STATES, RUN_ID, TERMINAL_STATES, LedgerError, timestamp, utc_now, valid_id
+from .ledger_reader import connect_read_only
 from .run_manager import RunManager, _read
 
 UNACCEPTED_CLEANABLE = {"FAILED", "FAILED_PRE_SUBMIT", "CANCELLED", "ABANDONED"}

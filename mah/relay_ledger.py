@@ -14,9 +14,10 @@ import os
 import secrets
 from uuid import uuid4
 
-from .db import connect_read_only, transaction
+from .db import transaction
 from .ledger import (DELEGATE_TEMPLATE, IDENTIFIER, RELAY_EVIDENCE, RELAY_WRITER, LedgerError, bound_scope, dump,
                      timestamp, valid_id)
+from .ledger_reader import connect_read_only
 from .time_display import display_time
 
 KINDS = {"started", "taken", "rebased", "tested", "noted", "submitted", "reported"}

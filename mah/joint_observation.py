@@ -9,12 +9,12 @@ import re
 from . import collaboration, delegate_workspace as dw, delivery_artifact as artifact
 from . import candidate_review, joint_checkpoint, joint_report, joint_service, safe_apply
 from .controller_handoff import reconcile_takeover
-from .db import connect_read_only
 from .delivery_ledger import joint_expiry
 from .delivery_service import DeliveryService, checked_snapshot
 from .handoff_packet import (EVIDENCE, METRICS, OBSERVATION, RUN_STATES, HandoffError, digest, require,
                              verify_handoff_packet)
 from .ledger import DELEGATE_TEMPLATE, bound_scope
+from .ledger_reader import connect_read_only
 
 
 @dataclass(frozen=True)

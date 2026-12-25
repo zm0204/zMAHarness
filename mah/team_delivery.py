@@ -16,7 +16,6 @@ from uuid import uuid4
 from . import delegate_workspace as dw, delivery_artifact as artifact, joint_report, joint_service
 from . import import_echo, joint_recovery, safe_apply, settle as settling, team_dev_tests, team_discussion, team_plan, team_stage, worker_result
 from .adapters.registry import WRITE_PROFILES
-from .db import connect_read_only
 from .delivery_ledger import (CLOCK_ERROR, ENDED, TEAM_ONLY, TERMINAL_EVIDENCE, JointConfirmation,
                               _decision_grant, _events, _latest_joint_report, _require_joint_approval,
                               current_report, joint_expiry, previous_decision, project)
@@ -24,6 +23,7 @@ from .delivery_service import DeliveryService, digest
 from .handoff_packet import HandoffError
 from .joint_service import _require
 from .ledger import DESKTOP_APPROVAL_EVIDENCE, LedgerError, SHA256, dump, timestamp, valid_id
+from .ledger_reader import connect_read_only
 from .run_manager import _publish
 from .shared_discussion import DiscussionError
 

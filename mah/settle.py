@@ -15,9 +15,10 @@ import stat
 from uuid import uuid4
 
 from . import delegate_workspace as dw, safe_apply, scope_files
-from .db import connect_read_only, transaction
+from .db import transaction
 from .delivery_ledger import TERMINAL_EVIDENCE, _decision_grant, _managed_joint, require_unused_ref
 from .ledger import DESKTOP_APPROVAL_EVIDENCE, SHA256, LedgerError, event, timestamp, valid_id
+from .ledger_reader import connect_read_only
 
 PHASE = "settled"
 DECISION = "settle_writeback"

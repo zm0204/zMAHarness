@@ -26,13 +26,13 @@ from . import (acceptance_paths, collaboration, delegate_workspace as dw, delive
                joint_service, relay_copy as copies, relay_ledger as journal, relay_merge as merge, safe_apply,
                scope_files, settle as settling)
 from .atomic_io import atomic_write
-from .db import connect_read_only
 from .delivery_ledger import TERMINAL_EVIDENCE, joint_expiry, previous_decision
 from .delivery_service import DeliveryService, digest, snapshot_scope
 from .joint_handoff import Busy, _writer
 from .joint_messages import explain, reason_of
 from .ledger import (DELEGATE_TEMPLATE, IDENTIFIER, RELAY_WRITER, SHA256, LedgerError, execution_busy, path_identity,
                      timestamp, valid_id, workspace_binding)
+from .ledger_reader import connect_read_only
 from .run_manager import _publish, check_write_task
 from .time_display import display_time
 from .worker_result import _mask

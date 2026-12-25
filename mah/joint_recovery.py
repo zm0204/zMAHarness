@@ -4,10 +4,10 @@ import json
 
 from . import joint_observation as observation, joint_service, safe_apply
 from .controller_handoff import _ACTIONS
-from .db import connect_read_only
 from .delivery_service import DeliveryService, digest
 from .handoff_packet import require
 from .ledger import path_identity
+from .ledger_reader import connect_read_only
 
 
 def _journal(service, run_id, result):

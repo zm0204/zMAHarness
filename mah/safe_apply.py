@@ -33,10 +33,11 @@ from uuid import uuid4
 
 from . import delegate_workspace as dw, delivery_artifact as artifact, file_access
 from .atomic_io import atomic_write
-from .db import connect_read_only, transaction
+from .db import transaction
 from .delivery_ledger import _decision_grant, _latest_joint_report, _require
 from .delivery_service import digest
 from .ledger import RUN_ID, SHA256, LedgerError, event, path_identity, timestamp, valid_id
+from .ledger_reader import connect_read_only
 
 
 @dataclass(frozen=True)

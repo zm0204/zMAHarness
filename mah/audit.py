@@ -6,10 +6,10 @@ import json
 from pathlib import Path
 
 from . import delegate_workspace as dw
-from .db import connect_read_only
 from .delivery_artifact import SealedDelivery, verify_delivery
 from .delivery_ledger import DeliveryLedger, _events, project
 from .ledger import READ_ONLY_TEMPLATES, RUN_ID, LedgerError, valid_id, without_approval
+from .ledger_reader import connect_read_only
 from .run_manager import _read
 from .time_display import display_time
 from .worker_result import failure, failure_text, model_view, reported, usage, usage_text

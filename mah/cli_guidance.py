@@ -10,7 +10,7 @@ import re
 import shlex
 import sqlite3
 
-from .db import connect_read_only
+from .ledger_reader import connect_read_only
 
 _SUBCOMMANDS = (
     "team|joint|relay|grant|audit|card|isolation|dispatch|cleanup|import|delegate|"

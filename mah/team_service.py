@@ -20,7 +20,7 @@ from . import settle as settle_view
 from . import isolated_staging, task_archive, team_dev_tests, team_discussion, team_handoff, team_plan, team_posts, team_stage
 from . import import_echo, proposal, retention_files, worker_result
 from .adapters.registry import PROPOSAL_PROFILE, WRITE_PROFILES
-from .db import connect_read_only, transaction
+from .db import transaction
 from .delegate_card import delegate_card_view
 from .delegate_prepare import check_t5_cooldown, check_write_version, write_adapter
 from .delivery_service import DeliveryService
@@ -28,6 +28,7 @@ from .handoff_packet import identifier
 from .joint_handoff import _lease
 from .ledger import (DELEGATE_TEMPLATE, IDENTIFIER, LedgerError, _approved_scope, digest, dump,
                      path_identity, timestamp, valid_id)
+from .ledger_reader import connect_read_only
 from .preflight import require_unsandboxed_dispatch
 from .proposal import check_card as check_prompt_size
 from .run_manager import check_write_task

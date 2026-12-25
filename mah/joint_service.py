@@ -31,13 +31,13 @@ from .adapters.registry import PROPOSAL_PROFILE, WRITE_PROFILES
 from .atomic_io import atomic_write
 from .delegate_card import SHARED_QUOTA_NOTICE, delegate_card_text, delegate_card_view
 from .delegate_prepare import check_t5_cooldown, check_write_version, write_adapter
-from .db import connect_read_only
 from .delivery_artifact import DeliveryLimits, check_state_path, _modes, _authorization as artifact_authorization
 from .delivery_ledger import (CLOCK_ERROR, ENDED, bind_joint_verification, current_report, joint_expiry,
                               previous_decision)
 from .delivery_service import DeliveryService, digest as service_digest, snapshot_scope
 from .joint_integration_recovery import pending_proposal
 from .ledger import DELEGATE_TEMPLATE, IDENTIFIER, SHA256, TEMPLATE_TIMEOUTS, LedgerError, timestamp, valid_id
+from .ledger_reader import connect_read_only
 from .proposal import check_card as check_prompt_size
 from .run_manager import _publish, check_write_task
 from .worker_result import failure_text, masked_result, model_info, report_of

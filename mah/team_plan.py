@@ -17,13 +17,14 @@ from . import collaboration, delegate_workspace as dw, joint_service, team_dev_t
 from .adapters.claude_print import CLAUDE_EFFORTS
 from .adapters.codex_exec import CODEX_EFFORTS
 from .adapters.registry import PROPOSAL_PROFILE, WRITE_PROFILES, refused_model_reason
-from .db import connect_read_only, transaction
+from .db import transaction
 from .delegate_card import SHARED_QUOTA_NOTICE
 from .delivery_artifact import DeliveryLimits, SealedDelivery, verify_delivery
 from .ledger import (DELEGATE_TEMPLATE, DESKTOP_APPROVAL_EVIDENCE, EFFORT_LEVELS,
                      IDENTIFIER, RUN_ID, SHA256, TARGET_ID, TEMPLATE_TIMEOUTS,
                      LedgerError, _approved_scope, bound_scope, digest, dump, path_identity, timestamp,
                      execution_busy, inactive_team_reservations, valid_id, workspace_binding)
+from .ledger_reader import connect_read_only
 from .run_manager import check_write_task
 
 WORKERS = ("worker-1", "worker-2")

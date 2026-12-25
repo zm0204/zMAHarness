@@ -15,9 +15,10 @@ import json
 from pathlib import Path
 import sqlite3
 
-from .db import connect_read_only, transaction
+from .db import transaction
 from .handoff_packet import digest as is_digest, identifier, uint
 from .ledger import digest, dump, timestamp, utc_now
+from .ledger_reader import connect_read_only
 from .shared_discussion import Discussion, DiscussionError, _ISSUES, _OUTCOMES
 
 

@@ -17,9 +17,9 @@ from .adapters import registry
 from .atomic_io import atomic_write
 from .catalog import effective_efforts, load_catalog, local_catalog_path
 from .config import adapter_enabled
-from .db import connect_read_only
 from .executable_path import EXECUTABLE_INSIDE_PROJECT, inside_roots
 from .ledger import TARGET_ID, valid_id
+from .ledger_reader import connect_read_only
 from .login_status import claude_login_reasons
 
 DETECT_TIMEOUT_SECONDS = 10
