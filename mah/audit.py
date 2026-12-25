@@ -208,7 +208,7 @@ def _matches_writeback(root, writeback):
         if dw._identity(dw._directory(repo)) != snapshot["repo_identity"]:
             return False
         actual, blobs, modes = dw._source(repo, snapshot["read_scope"], snapshot["write_scope"],
-                                          dw._limits(snapshot["limits"]), source["excluded"])
+                                          dw._limits(snapshot["limits"]), source["excluded"], portable=source.get("portable_ignore"))
         for path, raw in blobs.items():
             source["files"][path]["worktree"] = dw._entry(raw) | {"mode": modes[path]}
         return (actual == source and modes == receipt["candidate_modes"]

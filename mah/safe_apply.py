@@ -515,7 +515,7 @@ def _source(repo, snapshot, source, *, scope=None):
              Path(dw._git(repo, 'rev-parse', '--show-toplevel').decode().strip()).resolve() == repo,
              'Source is no longer the original Git worktree root')
     actual, raw, modes = dw._source(repo, snapshot['read_scope'], snapshot['write_scope'],
-                                    dw._limits(snapshot['limits']), source['excluded'])
+                                    dw._limits(snapshot['limits']), source['excluded'], portable=source.get('portable_ignore'))
     _require(actual == source and modes == snapshot['modes']
              and digest({'files': {p: dw._entry(b) for p, b in raw.items()}}) == snapshot['base_manifest_sha256'],
              'Selected source, common base, HEAD or index changed')
@@ -686,7 +686,7 @@ def _guard(plan, source, count):
     repo = _target(plan)
     trees, _, _, rules = dw._trees(repo)
     _require(all(source[k] == v for k, v in trees.items())
-             and dw._ignore_fingerprint(repo, source['files'], rules) == source['ignore_rules_sha256'],
+             and dw._ignore_fingerprint(repo, source['files'], rules, portable=source.get('portable_ignore')) == source['ignore_rules_sha256'],
              'HEAD, index or ignore rules changed')
     changed = {item['path']: item['after' if i < count else 'before']
                for i, item in enumerate(plan['files'])}

@@ -643,7 +643,8 @@ class DeliveryService:
         if renew_joint is None:
             _require(run['state'] == 'DELIVERED', '交付狀態不允許驗收')
         else:
-            _require(scope.get('joint_task', {}).get('integrated') is True and run['state'] == 'SUCCEEDED'
+            _require((scope.get('relay_task') or scope.get('joint_task', {}).get('integrated') is True)
+                     and run['state'] == 'SUCCEEDED'
                      and view['verified'] and view['accepted'] == 'pending'
                      and timestamp(self.ledger.clock()) >= joint_expiry(view['verified_at'])
                      and self.history(delivery_id)[-1]['payload'].get('verification_receipt_sha256') == renew_joint,

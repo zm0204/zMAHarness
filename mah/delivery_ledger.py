@@ -481,7 +481,7 @@ class DeliveryLedger:
         if dw._identity(dw._directory(repo)) != snapshot['repo_identity']:
             raise SourceChanged(20, 'Source identity changed; invalidate')
         observed = dw._source(repo, snapshot['read_scope'], snapshot['write_scope'],
-                              dw._limits(snapshot['limits']), source['excluded'])[0]
+                              dw._limits(snapshot['limits']), source['excluded'], portable=source.get('portable_ignore'))[0]
         if observed != source:
             error = SourceChanged(20, 'Selected source or HEAD/index changed; invalidate')
             error.changed_files = sorted(path for path, entry in source["files"].items()
@@ -799,7 +799,10 @@ class DeliveryLedger:
                 _require_joint_execution(run['run_id'], p['review_sha256'])
         if renewal:
             previous = history[-1]['payload']
-            _require(joint.get('integrated') is True and 'joint_card_id' in joint and scope['acceptance_plan']
+            if relay:
+                _require_joint_execution(run['run_id'], p['review_sha256'])
+            _require((relay or (joint.get('integrated') is True and 'joint_card_id' in joint))
+                     and scope['acceptance_plan']
                      and run['state'] == 'SUCCEEDED' and run['acceptance_status'] == 'PENDING'
                      and history[-1]['kind'] == 'verified' and view['accepted'] == 'pending'
                      and previous['verification_receipt_sha256'] == p['previous_verification_sha256']

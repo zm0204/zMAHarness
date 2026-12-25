@@ -103,7 +103,7 @@ def _project(rows):
                 if payload["turn"] != len(turns) + 1:
                     raise ValueError
                 turns.append({name: payload[name] for name in ("turn", "controller", "copy", "lease_sha256")}
-                             | {"since": row["ts"], "carried": payload.get("carried")})
+                             | {"since": row["ts"], "carried": payload.get("carried"), "seq": number})
             if row["kind"] == "rebased":
                 if payload["number"] != len(rebases) + 2 or payload["turn"] != len(turns):
                     raise ValueError

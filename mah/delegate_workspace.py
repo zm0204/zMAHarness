@@ -572,7 +572,7 @@ def _user_config():
         return Path(os.environ["HOME"]) / ".config" if os.environ.get("HOME") else None
 
 
-def _ignore_fingerprint(repo, selected, rules):
+def _ignore_fingerprint(repo, selected, rules, *, portable=False):
     # Rules only, not a scan of ignored/unselected contents or the Git directory.
     paths = {repo / ".gitignore"}
     for name in selected:
@@ -581,17 +581,20 @@ def _ignore_fingerprint(repo, selected, rules):
     user = None if configured else _user_config()
     global_ignore = Path(configured) if configured else user and user / "git/ignore"
     paths.add(local)
+    inputs = {str(path): path for path in paths}
     if global_ignore:
-        paths.add(global_ignore if global_ignore.is_absolute() else repo / global_ignore)
-    result = {}
-    for path in sorted(paths):
+        path = global_ignore if global_ignore.is_absolute() else repo / global_ignore
+        inputs["global" if portable else str(path)] = path
+    # Relay controllers can have different homes. Bind the global rules by role and bytes.
+    result = {"global": None} if portable else {}
+    for key, path in sorted(inputs.items()):
         # A missing ancestor is a missing rule; existing ancestors must be safe.
         ancestor = path.parent
         while not os.path.lexists(ancestor):
             ancestor = ancestor.parent
         _directory(ancestor)
         raw = _read(path.parent, path.name) if os.path.lexists(path) else None
-        result[str(path)] = None if raw is None else _hash(raw)
+        result[key] = None if raw is None else _hash(raw)
     return _digest(result)
 
 
@@ -624,10 +627,12 @@ def expand_read_scope(repo):
     return _paths(included), excluded
 
 
-def _source(repo, reads, writes, limits, excluded=()):
+def _source(repo, reads, writes, limits, excluded=(), *, portable=False):
     state, heads, index, rules = _trees(repo)
     selected = _paths([*reads, *writes])
-    state["ignore_rules_sha256"] = _ignore_fingerprint(repo, selected, rules)
+    if portable:
+        state["portable_ignore"] = True
+    state["ignore_rules_sha256"] = _ignore_fingerprint(repo, selected, rules, portable=portable)
     if len(selected) > limits.max_files:
         _fail("Snapshot file count budget exceeded")
     ignored = _ignored(repo, selected)
@@ -925,7 +930,7 @@ def _publish_snapshot(workspace, control, receipt, source, base, blobs, limits, 
 
 
 def prepare_snapshot(repo, run_id, read_scope, write_scope, limits=None, *, worktree_root, runs_root, excluded=(),
-                     overlays=(), check_files=None):
+                     overlays=(), check_files=None, portable=False):
     """write_scope is a list of {path, action}; roots are explicit trusted storage.
 
     For a team Worker, pass one OverlaySource per accepted upstream and the
@@ -968,7 +973,7 @@ def prepare_snapshot(repo, run_id, read_scope, write_scope, limits=None, *, work
             or os.path.lexists(workspace) and not os.path.lexists(control.with_name("snapshot.pending"))):
         _fail("Snapshot already exists; refusing overwrite")
     repo_identity = _identity(repo)
-    source, blobs, modes = _source(repo, reads, writes, limits, excluded)
+    source, blobs, modes = _source(repo, reads, writes, limits, excluded, portable=portable)
     extra = {}
     if pinned:
         try:
@@ -989,7 +994,7 @@ def prepare_snapshot(repo, run_id, read_scope, write_scope, limits=None, *, work
         _validate_overlay(receipt, source, base)
 
     def check_inputs():
-        if (_identity(_directory(repo)) != repo_identity or _source(repo, reads, writes, limits, excluded)[0] != source):
+        if (_identity(_directory(repo)) != repo_identity or _source(repo, reads, writes, limits, excluded, portable=portable)[0] != source):
             _fail("Selected source changed during snapshot creation")
         if pinned:
             from .delivery_artifact import verify_delivery
@@ -1059,7 +1064,7 @@ def check_source(binding):
     receipt, source, _ = _load(binding)
     if (_identity(_directory(binding.repo)) != receipt["repo_identity"]
             or _source(binding.repo, receipt["read_scope"], receipt["write_scope"],
-                       _limits(receipt["limits"]), source["excluded"])[0] != source):
+                       _limits(receipt["limits"]), source["excluded"], portable=source.get("portable_ignore"))[0] != source):
         _fail("Selected source or HEAD/index tree is stale")
     return source
 
