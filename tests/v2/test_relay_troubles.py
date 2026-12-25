@@ -56,6 +56,9 @@ class ProjectTroubleTests(RelayCase):
         # The ignore rules still count: generated files stay behind as always.
         self.put(self.copy, "run.log", b"generated\n")
         self.assertEqual(self.take(2)["not_carried_over"]["items"], ["run.log"])
+        self.put(self.copy, "outside.txt", b"x\n")  # What is wrong with the copy itself is not hidden by it.
+        self.assertIn("outside.txt 不在可以改的範圍", self.do("status")["message"])
+        (self.copy / "outside.txt").unlink()
         self.git("merge", "--abort")
         self.do("rebase", "--reason", "go on")
         self.do("verify")
@@ -74,6 +77,17 @@ class ProjectTroubleTests(RelayCase):
         self.git("add", "-N", "docs/later.md")
         self.works("git add -N")
 
+    def test_a_damaged_git_index(self):
+        self.begin()
+        self.edit()
+        index = self.repo / ".git" / "index"
+        good = index.read_bytes()
+        index.write_bytes(b"not an index")
+        self.works("現在不能核對專案")
+        self.assertEqual((self.copy / "src/new/extra.py").read_bytes(), b"EXTRA = 1\nMORE = 2\n")
+        index.write_bytes(good)
+        self.do("verify")
+
     def test_a_project_folder_that_is_away_or_replaced(self):
         self.begin()
         self.edit()
@@ -82,7 +96,10 @@ class ProjectTroubleTests(RelayCase):
         self.works("找不到原本的專案")
         # Without the project nobody knows its ignore rules, so what may be work comes along.
         self.put(self.copy, "src/result.log", b"maybe work\n")
-        self.take(2)
+        self.put(self.copy, "run.log", b"generated\n")
+        taken = self.take(2)
+        self.assertEqual(taken["not_carried_over"]["items"], ["run.log"])
+        self.assertIn("分不出是不是自動產生的檔案", taken["message"])
         self.assertEqual((self.copy / "src/result.log").read_bytes(), b"maybe work\n")
         self.repo.mkdir()
         self.assertIn("已經換成另一個資料夾", self.do("status")["message"])

@@ -427,17 +427,24 @@ class _Project:
     trouble: str | None
 
 
-def _project(view):
-    """Look at the project. Trouble there never stops anything that only needs the copy and the records."""
+def _place_of(view):
+    """(the project folder or None, what is wrong with it or None)"""
     repo = Path(view.start["repo"])
     if not os.path.isdir(repo):
-        return _Project(None, None, f"找不到原本的專案 {repo}")
+        return None, f"找不到原本的專案 {repo}"
     try:
         repo = dw._directory(repo)
-        if dw._identity(repo) != view.start["repo_identity"]:
-            return _Project(None, None, f"{repo} 已經換成另一個資料夾，不是開始時的專案")
+        same = dw._identity(repo) == view.start["repo_identity"]
     except (LedgerError, OSError) as exc:
-        return _Project(None, None, f"讀不到專案 {repo}（{explain(reason_of(exc))}）")
+        return None, f"讀不到專案 {repo}（{explain(reason_of(exc))}）"
+    return (repo, None) if same else (None, f"{repo} 已經換成另一個資料夾，不是開始時的專案")
+
+
+def _project(view):
+    """Look at the project. Trouble there never stops anything that only needs the copy and the records."""
+    repo, trouble = _place_of(view)
+    if trouble:
+        return _Project(None, None, trouble)
     try:
         return _Project(repo, dw._trees(repo), None)
     except (LedgerError, OSError, ValueError) as exc:
@@ -745,7 +752,7 @@ def progress(manager, view, lease=None):
         out["project_problem"] = project.trouble
         if phase not in FINISHED + WRITING:
             message = (f"{project.trouble}。先告訴作者。副本和進度都是完整的，可以繼續在 workspace 裡做和測試，"
-                       "專案恢復正常後才能驗收和寫回")
+                       "專案恢復正常後才能驗收和寫回") + (f"。{message}" if result.problems else "")
             command = "mah relay test" + _flags(view.task_id, lease)
         else:
             message += f"。另外，{project.trouble}"
@@ -888,10 +895,13 @@ def takeover(manager, task_id, *, from_turn, controller=None):
         copies.remove(staging)
         copies.remove(target)
         before = copies.fingerprint(_copy(manager, view))
-        repo = _project(view).repo
+        try:  # Only for a project that cannot answer. A damaged record is reported below, with the lease.
+            known = _baseline(manager, view)["files"]
+        except LedgerError:
+            known = ()
         try:
-            left = copies.clone(_copy(manager, view), staging, repo, view.start["files"], view.start["folders"],
-                                known=() if repo else _baseline(manager, view)["files"])
+            left = copies.clone(_copy(manager, view), staging, _place_of(view)[0], view.start["files"],
+                                view.start["folders"], known=known)
         except LedgerError as exc:
             copies.remove(staging)
             raise RelayError(str(exc), code=exc.code, next_step=takeover_command(view)) from exc
@@ -1276,7 +1286,7 @@ def _mark(path, line):
 
 def _edits_in(start, project, mine, modes):
     """The author's edits from the last commit to the project that mine does not certainly hold, or None: no edits."""
-    if start and b"\r" not in start and project.count(b"\r\n") == project.count(b"\n"):
+    if start and b"\r" not in start and project.count(b"\r\n") == project.count(b"\n") > 0:
         start = start.replace(b"\n", b"\r\n")  # Git itself writes these endings when it checks a file out.
     before, now, after = modes
     changed_mode = before is not None and before != now
@@ -1343,7 +1353,9 @@ def _lost_lines(rows, limit):
 def _own_edits(manager, view, baseline, result, limit):
     """(report lines, edits that adopting removes). Edits that the author gave up before are not named twice."""
     kept, lost, unknown = _author_edits(manager, view, baseline, result)
-    agreed = Counter(mark for item in view.rebases for mark in item.get("given_up_marks", ()))
+    # An older version recorded only the first few of them.
+    agreed = Counter(mark for item in view.rebases for mark in item.get(
+        "given_up_marks", [_mark(row["path"], row["line"]) for row in item.get("given_up", ())]))
     rows = []
     for row in (row for path in sorted(lost) for row in lost[path]):
         mark = _mark(row["path"], row["line"])

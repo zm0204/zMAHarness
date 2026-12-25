@@ -38,6 +38,7 @@ LEFT = {
     "ignored": "被專案的 .gitignore 排除，也不在可以改的範圍",
     "many": f"被專案的 .gitignore 排除，而且這種檔案超過 {IGNORED_FILES} 個",
     "large": "被專案的 .gitignore 排除，而且太大",
+    "unknown": "是開始後新增的，現在不能核對專案，分不出是不是自動產生的檔案",
 }
 
 
@@ -241,7 +242,8 @@ def clone(source, destination, repo, files=(), folders=(), *, known=()):
     {name: why} for everything that was left, a word of LEFT. A file that cannot be read stops all of it: the
     next AI would take it for deleted, and the work in it would be gone without a word.
 
-    repo is None while the project is away. Then every file that is not known from the start may be ignored.
+    repo is None while the project is away. Then every file that is not known from the start may be ignored, and
+    the same goes for a project whose Git does not answer.
     """
     limits = dw.SnapshotLimits()
     destination.mkdir()
@@ -256,8 +258,13 @@ def clone(source, destination, repo, files=(), folders=(), *, known=()):
     ask = [path for path in paths if not _unsafe(path) and not dw._denied(path)]
     # A tracked file stays tracked even when a rule would ignore it now. The names alone can be listed at any
     # time, also in the middle of a merge.
-    ignored = (_ignored(repo, ask).difference(dw._git(repo, "ls-files", "-z").decode("utf-8").split("\0"))
-               if repo else set(paths).difference(known))
+    ignored, sure = set(paths).difference(known), False
+    if repo:
+        try:
+            tracked = dw._git(repo, "ls-files", "-z").decode("utf-8").split("\0")
+            ignored, sure = _ignored(repo, ask).difference(tracked), True
+        except (LedgerError, UnicodeDecodeError):
+            pass
     # Work and build output look alike here, so keep a normal amount of it rather than lose somebody's work.
     keep = {path for path in ignored if in_scope(path, files, folders)}
     many = len(keep) > IGNORED_FILES
@@ -266,7 +273,7 @@ def clone(source, destination, repo, files=(), folders=(), *, known=()):
             reason = ("ignored" if path not in keep else "many" if many
                       else "large" if _size(source / path) > limits.max_file_bytes else None)
             if reason:
-                left[path] = reason
+                left[path] = reason if sure else "unknown"
                 continue
         for attempt in range(3):
             found, reason = _raw(source / path, limits.max_bytes)
