@@ -3,6 +3,7 @@
 An AI edits a copy with ordinary tools, so nothing in it is trusted. Reading never follows a link, and a
 secret is reported by file name only. The snapshot checks run again on everything that is written back.
 """
+from collections import Counter
 from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
@@ -329,6 +330,44 @@ def moved(old, new):
             for path in sorted(old["files"].keys() | new["files"].keys()) if state(old, path) != state(new, path)}
 
 
+def _alike(one, other):
+    """How much of the larger file both have, line by line. Very short files prove nothing."""
+    a, b = (Counter(line.strip() for line in raw.splitlines() if line.strip()) for raw in (one, other))
+    common = (a & b).total()
+    return common / max(a.total(), b.total()) if common >= 3 else 0
+
+
+def renames(old, new, before, after):
+    """{new name: old name} for files that the project most likely renamed between two starting points.
+
+    Git records no renames either, so this is a guess that is only ever offered as one. The same name in
+    another case is certain, then comes the same content, then content that is at least half the same.
+    """
+    gone = sorted(old["files"].keys() - new["files"].keys())
+    come = sorted(new["files"].keys() - old["files"].keys())
+    compare, texts, found = len(gone) * len(come) <= 2000, {}, []
+
+    def text(name, read):
+        if name not in texts:
+            texts[name] = read(name) or b""
+        return texts[name]
+    for name in gone:
+        for other in come:
+            if fold(name) == fold(other):
+                score = 3
+            elif old["files"][name] == new["files"][other] and old["files"][name]["bytes"]:
+                score = 2 if name.rpartition("/")[2] == other.rpartition("/")[2] else 1
+            else:
+                score = _alike(text(name, before), text(other, after)) if compare else 0
+            if score >= 0.5:
+                found.append((-score, name, other))
+    result = {}
+    for _, name, other in sorted(found):
+        if other not in result and name not in result.values():
+            result[other] = name
+    return result
+
+
 def _prefixes(path):
     parts = path.split("/")
     return [("/".join(parts[:n]), n == len(parts)) for n in range(1, len(parts) + 1)]
@@ -387,7 +426,8 @@ def advance(root, take, blobs, modes):
     """Bring the project's own changes into the clone. Deletions first: a folder may have become a file."""
     for path in take:
         target = root / path
-        if path not in blobs and os.path.lexists(target):
+        # On Windows the old name also opens a file whose name differs only in case. That one is a new file.
+        if path not in blobs and exact(root, path):
             target.unlink()
             for parent in list(target.relative_to(root).parents)[:-1]:
                 try:

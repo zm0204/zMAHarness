@@ -12,6 +12,8 @@ from relay_fixture import CHECK, FAKE_SECRET, RelayCase
 from test_relay_rebase import RebaseCase
 from test_settle import SettleCase
 
+UTIL = b"import os\nimport sys\n\n\ndef one():\n    return 1\n\n\ndef two():\n    return 2\n"
+
 
 class ProjectTroubleTests(RelayCase):
     """Only acceptance and the writeback need the project itself."""
@@ -196,6 +198,78 @@ class CarryTests(RebaseCase):
         taken = self.take(1)
         self.assertNotIn("not_carried_over", taken)
         self.assertNotIn("沒有帶", taken["message"])
+
+
+class RenameTests(RebaseCase):
+    """The author renamed a file that the work had changed."""
+
+    def renamed(self, name, *, change=lambda raw: raw, commit=True):
+        self.put(self.repo, "src/util.py", UTIL)
+        self.git("add", "-A")
+        self.commit("util")
+        self.begin()
+        self.edit()
+        self.work = UTIL.replace(b"return 2", b"return 22")
+        self.put(self.copy, "src/util.py", self.work)
+        if commit:
+            self.git("mv", "src/util.py", name)
+        else:
+            (self.repo / "src/util.py").rename(self.repo / name)
+        now = change(UTIL)
+        self.put(self.repo, name, now)
+        if commit:
+            self.git("add", "-A")
+            self.commit("rename")
+        stopped = self.rebase(code=20)
+        row, = stopped["conflicts"]
+        self.assertEqual(row["path"], "src/util.py")
+        self.assertIn(name, row["project"])
+        self.assertIn("改名", row["project"])
+        self.assertIn(name, row["do"])
+        self.assertIn("搬", row["do"])
+        self.assertEqual(Path(row["project_file"]).read_bytes(), now)
+        return self.token(stopped["merged_command"], "--merged"), now
+
+    def moved_over(self, name, merged, now):
+        """What the AI does when it follows the text. Then nothing is lost and nobody is asked for nothing."""
+        (self.copy / "src/util.py").unlink()
+        self.put(self.copy, name, now.replace(b"return 2", b"return 22"))
+        self.rebase(*merged)
+        self.assertEqual((self.copy / name).read_bytes(), now.replace(b"return 2", b"return 22"))
+        text = self.finish()
+        self.assertIn(f"修改 {name}　+1 −1", text)
+        self.assertNotIn("採納後會消失", text)
+        self.assertEqual((self.repo / name).read_bytes(), now.replace(b"return 2", b"return 22"))
+
+    def test_the_same_content_under_a_new_name(self):
+        merged, now = self.renamed("src/helper.py")
+        self.assertIn("agreed_command", self.rebase(*merged, code=20))  # The old name is still in the copy.
+        self.moved_over("src/helper.py", merged, now)
+
+    def test_renamed_and_changed_and_not_committed(self):
+        merged, now = self.renamed("src/helper.py", change=lambda raw: raw + b"\n\ndef three():\n    return 3\n",
+                                   commit=False)
+        # Leaving out what the author added is still noticed.
+        (self.copy / "src/util.py").unlink()
+        self.put(self.copy, "src/helper.py", self.work)
+        lines = [row["line"].strip() for row in self.rebase(*merged, code=20)["not_kept"]]
+        self.assertIn("def three():", lines)
+        self.assertNotIn("return 2", lines)
+        (self.copy / "src/util.py").write_bytes(self.work)
+        self.moved_over("src/helper.py", merged, now)
+
+    def test_only_the_case_changed(self):
+        merged, now = self.renamed("src/Util.py")
+        self.moved_over("src/Util.py", merged, now)
+
+    def test_an_unrelated_new_file_is_no_new_name(self):
+        self.begin()
+        self.edit()
+        self.put(self.copy, "src/util.py", b"def one():\n    return 11\n")
+        (self.repo / "src/util.py").unlink()
+        self.put(self.repo, "src/different.py", b"class Different:\n    pass\n")
+        row, = self.rebase(code=20)["conflicts"]
+        self.assertEqual(row["project"], "刪掉了這個檔案")
 
 
 class TestResultTests(RelayCase):

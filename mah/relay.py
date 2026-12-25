@@ -1089,7 +1089,7 @@ def _retire(manager, submission):
 
 
 # ---- A new starting point ----------------------------------------------------------------------------
-def _conflict(manager, view, old, new, blobs, clone, row):
+def _conflict(manager, view, old, new, blobs, clone, row, renamed):
     """One file that both sides changed: what the project did, what to do, and what a merge would lose.
 
     blocked means it cannot go on like this. lost names edits of the author that only the author may give up.
@@ -1103,10 +1103,12 @@ def _conflict(manager, view, old, new, blobs, clone, row):
                                                        "把副本裡的這個檔案換一個名稱")
         blocked = True
     elif path in new["files"]:
-        out.update(project="改過這個檔案" if path in old["files"] else "也新增了同名的檔案", project_file=str(repo / path))
+        origin = path if path in old["files"] else renamed.get(path)
+        out.update(project="改過這個檔案" if path in old["files"] else f"可能是從 {origin} 改名來的" if origin
+                   else "也新增了同名的檔案", project_file=str(repo / path))
         if copies.in_scope(path, start["files"], start["folders"]):
             out["do"] = "把 project_file 現在的內容也放進副本的這個檔案，兩邊的修改都要留著"
-            before = dw._read(_base(manager, view), path) if path in old["files"] else None
+            before = dw._read(_base(manager, view), origin) if origin else None
             lost = merge.not_kept(before, blobs[path], (clone / path).read_bytes())
             mode = copies._mode((clone / path).lstat(), new["modes"][path])
             if path in old["files"] and old["modes"][path] != new["modes"][path] != mode:
@@ -1117,6 +1119,14 @@ def _conflict(manager, view, old, new, blobs, clone, row):
         out.update(project=f"現在的版本{left.get(path, copies.REASONS['ignored'])}，不能帶進副本",
                    do="請作者先處理專案裡的這個檔案，或把副本裡的內容改回 start_file 的樣子")
         blocked = True
+    elif path in renamed.values():
+        name = next(name for name, origin in renamed.items() if origin == path)
+        out.update(project=f"可能把這個檔案改名成 {name}", project_file=str(repo / name), do=(
+            f"把這次在這個檔案的修改搬到副本的 {name}，以 project_file 的內容為準再加進去，然後刪掉副本裡舊的這個檔案。"
+            "直接刪掉會失去這次的修改。看起來不是改名時先問作者"
+            if copies.in_scope(name, start["files"], start["folders"]) else
+            f"{name} 不在可以改的範圍，這次的修改搬不過去。先問作者要怎麼做"))
+        lost = [merge.edit("（整個檔案）", f"你可能改名成 {name}，副本裡還留著舊的檔案")]
     else:
         out.update(project="刪掉了這個檔案", do="把副本裡的這個檔案也刪掉。覺得應該留著時先問作者")
         lost = [merge.edit("（整個檔案）", "你刪掉了，副本裡還留著")]
@@ -1144,7 +1154,7 @@ def _place(row, project="換起點時專案", start="原本起點"):
     return text + (f"，現在在副本的第 {row['copy']} 行" if row["copy"] else "")
 
 
-def _settle(manager, view, lease, old, new, blobs, clone, conflicts, merged, agreed):
+def _settle(manager, view, lease, old, new, blobs, clone, conflicts, merged, agreed, renamed):
     """Stop until every file that both sides changed is merged. Return the author's edits that were given up."""
     if not conflicts:
         return []
@@ -1153,7 +1163,7 @@ def _settle(manager, view, lease, old, new, blobs, clone, conflicts, merged, agr
     command = f"mah relay rebase{_flags(view.task_id, lease)} --merged {seen}"
     rows, blocked, lost = [], [], {}
     for row in conflicts:
-        out, stuck, gone = _conflict(manager, view, old, new, blobs, clone, row)
+        out, stuck, gone = _conflict(manager, view, old, new, blobs, clone, row, renamed)
         rows.append(out)
         blocked += [row["path"]] if stuck else []
         if gone:
@@ -1218,7 +1228,8 @@ def rebase(manager, task_id, lease, *, reason, merged=None, agreed=None):
             _require(not lost, f"{_names(lost)} 是連結或太大，不能帶到新的副本。先處理好再執行一次，這次沒有改變任何東西", code=20)
             _keep_left(manager, view, copy.name, left)
             take, conflicts = copies.compare(copy, old, new)
-            given_up = _settle(manager, view, lease, old, new, blobs, copy, conflicts, merged, agreed)
+            renamed = copies.renames(old, new, lambda path: dw._read(_base(manager, view), path), blobs.get)
+            given_up = _settle(manager, view, lease, old, new, blobs, copy, conflicts, merged, agreed, renamed)
             copies.advance(copy, take, blobs, new["modes"])
             base.mkdir()
             copies.write(base, blobs, new["modes"])
@@ -1233,7 +1244,7 @@ def rebase(manager, task_id, lease, *, reason, merged=None, agreed=None):
                 number=number, turn=view.turn, controller=view.controller, copy=copy.name, reason=reason,
                 baseline_sha256=sha256(record).hexdigest(), previous=dict(
                     copy=view.copy, sha256=before, left=len(left)),
-                merged=sorted(row["path"] for row in conflicts), given_up_count=len(given_up),
+                merged=sorted(row["path"] for row in conflicts), renamed=renamed, given_up_count=len(given_up),
                 given_up_marks=[_mark(row["path"], row["line"]) for row in given_up],
                 given_up=given_up[:GIVEN_UP], given_up_file=saved))
         except (LedgerError, OSError, ValueError, subprocess.SubprocessError):
@@ -1275,6 +1286,13 @@ def _edits_in(start, project, mine, modes):
     return rows + ([merge.edit("（執行權限）", "你改過，合併後不一樣")] if changed_mode and after != now else [])
 
 
+def _first_name(view, path):
+    """What a file was called at the very start, when the author renamed it since."""
+    for item in reversed(view.rebases):
+        path = item.get("renamed", {}).get(path, path)
+    return path
+
+
 def _author_edits(manager, view, baseline, result):
     """(kept, lost, unknown) for the files that would be written: where the author's own edits are afterwards.
 
@@ -1288,7 +1306,7 @@ def _author_edits(manager, view, baseline, result):
     for path in result.changed:
         if path not in baseline["files"]:  # The project has nothing at a new name.
             continue
-        head = (first.get(path) or {}).get("head")
+        head = (first.get(_first_name(view, path)) or {}).get("head")
         if head and (head["sha256"], head["mode"]) == (baseline["files"][path]["sha256"], baseline["modes"][path]):
             continue  # The author never changed it.
         try:
