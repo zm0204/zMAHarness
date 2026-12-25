@@ -476,3 +476,4 @@
 !/tests/v2/test_relay_cleanup.py
 !/tests/v2/test_in_order.py
 !/tests/v2/test_input_errors.py
+!/tests/v2/test_unfinished_ledger.py

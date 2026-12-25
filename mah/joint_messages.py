@@ -299,6 +299,10 @@ def reason_of(exc):
     if isinstance(exc, UnicodeError):
         return "輸入檔不是 UTF-8 文字"
     if isinstance(exc, sqlite3.Error):
+        from .db import UNFINISHED
+
+        if getattr(exc, "sqlite_errorcode", None) in UNFINISHED:
+            return "上一個程序寫帳本寫到一半就結束了，這裡沒有寫入狀態資料夾的權限，不能復原。請允許寫入後再執行一次"
         return f"帳本暫時無法讀寫（{exc}）"
     return str(exc)
 
